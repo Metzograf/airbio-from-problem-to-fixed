@@ -622,11 +622,7 @@ export function recordReplannedChatTurn(params: {
     ...existing,
     causeFoundAt: existing.causeFoundAt ?? nowMs,
     dispatchedAt: existing.dispatchedAt,
-    repairedAt: params.replan.markReadyToConfirm
-      ? nowMs
-      : existing.resolved
-        ? undefined
-        : existing.repairedAt,
+    repairedAt: params.replan.markReadyToConfirm ? nowMs : undefined,
     guestConfirmedAt: undefined,
     lastGuestUpdateAt: nowMs,
     patternId: existing.planActivated ? existing.patternId : blueprint.patternId,

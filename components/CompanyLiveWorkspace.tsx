@@ -294,7 +294,11 @@ function LiveTicketCard({
   );
 }
 
-export function CompanyLiveWorkspace() {
+export function CompanyLiveWorkspace({
+  operatorToken,
+}: {
+  operatorToken?: string;
+} = {}) {
   const [liveCase, setLiveCase] = useState<LiveCaseState | null>(null);
   const [section, setSection] = useState<NavSection>("guest_comm");
   const [busy, setBusy] = useState(false);
@@ -303,7 +307,9 @@ export function CompanyLiveWorkspace() {
     try {
       const res = await fetch("/api/live-cases?scope=operator", {
         cache: "no-store",
-        headers: { "x-arbio-operator": "1" },
+        headers: operatorToken
+          ? { "x-arbio-operator-token": operatorToken }
+          : undefined,
       });
       if (!res.ok) return;
       const data = (await res.json()) as { liveCase: LiveCaseState | null };
@@ -311,7 +317,7 @@ export function CompanyLiveWorkspace() {
     } catch {
       // ignore transient errors
     }
-  }, []);
+  }, [operatorToken]);
 
   useEffect(() => {
     void fetchLive();
@@ -326,7 +332,7 @@ export function CompanyLiveWorkspace() {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "x-arbio-operator": "1",
+          ...(operatorToken ? { "x-arbio-operator-token": operatorToken } : {}),
         },
         body: JSON.stringify(payload),
       });

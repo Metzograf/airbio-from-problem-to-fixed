@@ -431,7 +431,7 @@ function CollapsibleSubTicket({
               </p>
 
               {ticket.adaptedReason ? (
-                <div className="rounded-[var(--radius-lg)] bg-brand px-3 py-1.5 font-mono text-label-s uppercase text-[var(--text-on-brand)]">
+                <div className="rounded-[var(--radius-lg)] bg-brand px-3 py-1.5 text-xs text-[var(--text-on-brand)]">
                   {ticket.adaptedReason}
                 </div>
               ) : null}
@@ -548,7 +548,9 @@ function PendingGuestDraftItem({
   return (
     <div className="flex flex-col gap-2 rounded-[var(--radius-xl)] border border-[var(--divider-medium)] bg-bg p-3">
       <div className="flex items-center justify-between gap-2">
-        <Badge variant="brand">DRAFT FROM {draft.department}</Badge>
+        <Badge variant="brand">
+          DRAFT · {ROLES.find((r) => r.id === draft.department)?.initials ?? "OPS"}
+        </Badge>
         <span className="font-mono text-label-s uppercase text-fg-muted tabular-nums">
           {draft.createdAt}
         </span>
@@ -589,7 +591,7 @@ function PendingGuestDraftItem({
               {confirmDismiss ? "Confirm dismiss" : "Dismiss"}
             </Button>
             <Button
-              variant="highlight"
+              variant="primary"
               size="sm"
               disabled={!text.trim()}
               onClick={() => onApprove(text)}
@@ -615,10 +617,18 @@ export interface CompanyInboxWorkspaceProps {
 
 export function CompanyInboxWorkspace({
   initialSessionId,
-  operatorToken: _operatorToken,
-  requiresOperatorUnlock: _requiresOperatorUnlock,
+  operatorToken: initialOperatorToken,
+  requiresOperatorUnlock = false,
 }: CompanyInboxWorkspaceProps = {}) {
   const router = useRouter();
+  const [operatorToken, setOperatorToken] = useState<string>(
+    initialOperatorToken ?? ""
+  );
+  const [locked, setLocked] = useState<boolean>(
+    requiresOperatorUnlock && !initialOperatorToken
+  );
+  const [unlockInput, setUnlockInput] = useState("");
+  const [unlockError, setUnlockError] = useState<string | null>(null);
   const [allCases, setAllCases] = useState<LiveCaseState[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
     initialSessionId ?? null
@@ -770,14 +780,23 @@ export function CompanyInboxWorkspace({
     panel.style.setProperty("--popover-left", `${left}px`);
   }, []);
 
+  const operatorHeaders = useMemo(
+    () =>
+      operatorToken
+        ? ({ "x-arbio-operator-token": operatorToken } as Record<string, string>)
+        : ({} as Record<string, string>),
+    [operatorToken]
+  );
+
   const fetchLearning = useCallback(async (unitFilter?: string) => {
+    if (locked) return;
     try {
       const qs = unitFilter
         ? `?unitName=${encodeURIComponent(unitFilter)}`
         : "";
       const res = await fetch(`/api/learning${qs}`, {
         cache: "no-store",
-        headers: { "x-arbio-operator": "1" },
+        headers: operatorHeaders,
       });
       if (!res.ok) return;
       const data = (await res.json()) as { entries?: LearnedMemoryEntry[] };
@@ -785,7 +804,7 @@ export function CompanyInboxWorkspace({
     } catch {
       // ignore transient errors
     }
-  }, []);
+  }, [locked, operatorHeaders]);
 
   async function postLearningAction(
     payload: Record<string, unknown>,
@@ -797,7 +816,7 @@ export function CompanyInboxWorkspace({
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "x-arbio-operator": "1",
+          ...operatorHeaders,
         },
         body: JSON.stringify(payload),
       });
@@ -815,10 +834,11 @@ export function CompanyInboxWorkspace({
   }
 
   const fetchCases = useCallback(async () => {
+    if (locked) return;
     try {
       const res = await fetch("/api/live-cases?scope=operator", {
         cache: "no-store",
-        headers: { "x-arbio-operator": "1" },
+        headers: operatorHeaders,
       });
       if (!res.ok) return;
       const data = (await res.json()) as { cases?: LiveCaseState[] };
@@ -849,7 +869,7 @@ export function CompanyInboxWorkspace({
     } catch {
       // ignore transient errors
     }
-  }, [initialSessionId]);
+  }, [initialSessionId, locked, operatorHeaders]);
 
   useEffect(() => {
     void fetchCases();
@@ -905,7 +925,7 @@ export function CompanyInboxWorkspace({
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "x-arbio-operator": "1",
+          ...operatorHeaders,
         },
         body: JSON.stringify(payload),
       });
@@ -1060,7 +1080,7 @@ export function CompanyInboxWorkspace({
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "x-arbio-operator": "1",
+          ...operatorHeaders,
         },
         body: JSON.stringify({
           instruction: refinePrompt.trim(),
@@ -1106,6 +1126,74 @@ export function CompanyInboxWorkspace({
     if (ok) {
       setDirectChatInput("");
     }
+  }
+
+  async function handleOperatorUnlock() {
+    if (!unlockInput.trim()) return;
+    setBusy(true);
+    setUnlockError(null);
+    try {
+      const res = await fetch("/api/operator-session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ secret: unlockInput.trim() }),
+      });
+      if (!res.ok) {
+        setUnlockError("Invalid operator token.");
+        return;
+      }
+      const data = (await res.json()) as { operatorToken?: string };
+      if (data.operatorToken) {
+        setOperatorToken(data.operatorToken);
+      }
+      setUnlockInput("");
+      setLocked(false);
+    } catch {
+      setUnlockError("Could not verify operator token.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (locked) {
+    return (
+      <div className="flex min-h-screen w-full items-center justify-center bg-bg p-8 text-fg">
+        <Card surface="secondary" density="default" className="flex w-full max-w-md flex-col gap-3">
+          <span className="font-mono text-label-s uppercase text-fg-muted">
+            OPERATOR ACCESS
+          </span>
+          <h1 className="font-display text-h3 font-normal text-fg">
+            Enter operator token
+          </h1>
+          <input
+            type="password"
+            value={unlockInput}
+            onChange={(e) => setUnlockInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                void handleOperatorUnlock();
+              }
+            }}
+            placeholder="ARBIO_OPERATOR_TOKEN"
+            className="h-10 rounded-[var(--radius-lg)] border border-divider bg-bg px-3 text-sm text-fg focus:border-[var(--divider-strong)] focus:outline-none"
+          />
+          {unlockError ? (
+            <p className="text-xs text-[var(--status-high-fg)]">{unlockError}</p>
+          ) : null}
+          <div className="flex justify-end">
+            <Button
+              variant="highlight"
+              size="sm"
+              disabled={!unlockInput.trim() || busy}
+              onClick={() => void handleOperatorUnlock()}
+            >
+              Unlock workspace
+            </Button>
+          </div>
+        </Card>
+      </div>
+    );
   }
 
   return (
@@ -1603,7 +1691,7 @@ export function CompanyInboxWorkspace({
                           </Button>
                           {entry.status === "proposed" ? (
                             <Button
-                              variant="highlight"
+                              variant="primary"
                               size="sm"
                               disabled={busy}
                               onClick={() =>
@@ -1814,7 +1902,7 @@ export function CompanyInboxWorkspace({
                         )
                       }
                     >
-                      Take over & create tickets
+                      Create tickets
                     </Button>
                   ) : (
                     <span className="font-mono text-label-s uppercase opacity-75">
@@ -2286,7 +2374,7 @@ export function CompanyInboxWorkspace({
                           Discard
                         </Button>
                         <Button
-                          variant="highlight"
+                          variant="primary"
                           size="sm"
                           disabled={busy}
                           onClick={() => {
@@ -2622,7 +2710,7 @@ export function CompanyInboxWorkspace({
                       className="flex-1 resize-none bg-transparent py-1.5 text-sm text-fg placeholder:text-fg-muted focus:outline-none"
                     />
                     <Button
-                      variant="highlight"
+                      variant="primary"
                       size="sm"
                       disabled={!directChatInput.trim() || busy}
                       onClick={() => void handleDirectSend()}

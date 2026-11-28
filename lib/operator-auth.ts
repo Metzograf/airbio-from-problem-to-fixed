@@ -28,11 +28,11 @@ export function isOperatorSecretConfigured(): boolean {
  * or verified `/api/operator-session` unlocks.
  */
 export function issueServerOperatorToken(): string {
-  const secret = getBootSecret();
-  const scope = getConfiguredOperatorSecret() || "arbio-local-operator-session";
+  const configured = getConfiguredOperatorSecret();
+  const key = configured || getBootSecret();
   return crypto
-    .createHmac("sha256", secret)
-    .update(`operator:${scope}`)
+    .createHmac("sha256", key)
+    .update("arbio-operator-session-v1")
     .digest("hex");
 }
 

@@ -167,7 +167,7 @@ function runDeterministicReplan(
         track: "internal",
         team: "Guest Experience",
         owner: "Priya Menon",
-        title: "Approve heating outage compensation (confirm only after fix)",
+        title: "Approve stay outage compensation (confirm only after fix)",
         detail,
         status: "in_progress",
         dueLabel: "AFTER FIX CONFIRMED",

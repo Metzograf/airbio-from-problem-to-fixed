@@ -282,15 +282,24 @@ export async function POST(request: Request) {
 
   // 4. FINISH: Enqueue optional tail bytes, close stream, and await fast (~350ms) final flush
   if (action === "finish") {
+    const finishDeclaredLength = Number(
+      request.headers.get("content-length") || "0"
+    );
     try {
-      const ab = await request.arrayBuffer();
       if (
-        ab.byteLength > 0 &&
-        !session.closed &&
-        session.bytesReceived + ab.byteLength <= MAX_STREAM_PCM_BYTES
+        !Number.isFinite(finishDeclaredLength) ||
+        finishDeclaredLength <= 0 ||
+        session.bytesReceived + finishDeclaredLength <= MAX_STREAM_PCM_BYTES
       ) {
-        session.bytesReceived += ab.byteLength;
-        session.controller.enqueue(new Uint8Array(ab));
+        const ab = await request.arrayBuffer();
+        if (
+          ab.byteLength > 0 &&
+          !session.closed &&
+          session.bytesReceived + ab.byteLength <= MAX_STREAM_PCM_BYTES
+        ) {
+          session.bytesReceived += ab.byteLength;
+          session.controller.enqueue(new Uint8Array(ab));
+        }
       }
       if (!session.closed) {
         session.closed = true;

@@ -427,20 +427,31 @@ export function DemoChatApp({
     if (!hydrated) return;
     try {
       const updatedAt = Date.now();
-      window.localStorage.setItem(
-        getStorageKey(sessionId),
-        JSON.stringify({
-          messages,
-          liveStatus,
-          activeWizard,
-          wizardHistory,
-          activeQuestions,
-          diagnosticConfidence,
-          diagnosticThreshold,
-          pendingHandover,
-          updatedAt,
-        })
-      );
+      const payload = {
+        messages,
+        liveStatus,
+        activeWizard,
+        wizardHistory,
+        activeQuestions,
+        diagnosticConfidence,
+        diagnosticThreshold,
+        pendingHandover,
+        updatedAt,
+      };
+      try {
+        window.localStorage.setItem(
+          getStorageKey(sessionId),
+          JSON.stringify(payload)
+        );
+      } catch {
+        const compactMessages = messages.map(
+          ({ imageDataUrl: _img, ...rest }) => rest
+        );
+        window.localStorage.setItem(
+          getStorageKey(sessionId),
+          JSON.stringify({ ...payload, messages: compactMessages })
+        );
+      }
       const nextHistory = readAllGuestHistoryFromStorage(
         sessionId,
         messages,
