@@ -35,6 +35,11 @@ export interface WizardMatchResult {
   introReply: string;
   sources: string[];
   wizard: WizardStepPayload;
+  /**
+   * True when the team is notified as soon as the wizard opens (locked out,
+   * building emergency). The wizard still runs as self-help in parallel.
+   */
+  handover?: boolean;
 }
 
 export interface WizardAdvanceResult {
@@ -67,6 +72,8 @@ interface InternalWizardTree {
   title: BilingualText;
   intro: BilingualText;
   introSources: string[];
+  /** Notify the team when the wizard opens (see WizardMatchResult.handover). */
+  introHandover?: boolean;
   steps: Record<string, InternalStep>;
   initialStepId: string;
   totalSteps: number;
@@ -98,6 +105,49 @@ function t(text: BilingualText, lang: WizardLanguage): string {
   return lang === "de" ? text.de : text.en;
 }
 
+/**
+ * Arbio's exact handover sentence. Kept identical to ARBIO_HANDOVER_EN/DE in
+ * lib/arbio-system-prompt.ts (a contract test checks this). Duplicated here so
+ * this module stays free of runtime imports.
+ */
+export const WIZARD_HANDOVER_EN =
+  "I have passed this on to my colleagues, they will get back to you shortly.";
+export const WIZARD_HANDOVER_DE =
+  "Ich habe das an meine Kolleginnen und Kollegen weitergegeben, sie melden sich in Kürze.";
+
+function handover(lang: WizardLanguage): string {
+  return lang === "de" ? WIZARD_HANDOVER_DE : WIZARD_HANDOVER_EN;
+}
+
+/*
+ * Guest safety rules for every string in this file (the /demo guest is anonymous
+ * and unverified, and is always bound to Lindenhof Loft 31, rsv-3eeb36b503f1):
+ * - Never print door codes, key box codes, PINs or wifi passwords. Access
+ *   problems hand over to the team (HOW_WE_WORK 6.1 / 6.2), wifi credentials are
+ *   re-sent by the team (HOW_WE_WORK 8.1).
+ * - Only Loft 31 / Lindenhof Hinterhaus / Berlin facts. No facts of other units
+ *   (Studio 11, Kanalblick, Hofgarten, ...).
+ * - No internal team names, staff names, vendor or technician company names.
+ *   Say "our team", "a technician", "our cleaning partner".
+ * - German copy uses "du" (DESIGN.md).
+ * - Sources are exact HOW_WE_WORK subsections, knowledge entry titles, or the
+ *   named data field ("Lindenhof Loft 31 unit data: ...").
+ */
+
+const SRC_BOILER = "Gastherme Vaillant ecoTEC: reset and error codes";
+const SRC_LINDENHOF_HEATING = "Lindenhof: heating and hot water";
+const SRC_HOUSE_MANUAL = "Lindenhof house manual";
+const SRC_UNIT_FAQ_HEATING = "Lindenhof Loft 31 unit data: FAQ Heating not warm";
+const SRC_UNIT_ELECTRICAL = "Lindenhof Loft 31 unit data: technical.electrical";
+const SRC_UNIT_WIFI = "Lindenhof Loft 31 unit data: wifiDetails";
+const SRC_STEP_GATE = "Lindenhof check-in step: Courtyard gate";
+const SRC_STEP_BACK_DOOR = "Lindenhof check-in step: Back building door";
+const SRC_STEP_APARTMENT = "Lindenhof Loft 31 check-in step: Apartment door";
+const SRC_STEP_BACKUP_KEY = "Lindenhof Loft 31 check-in step: Backup key";
+const SRC_EMERGENCY = "Lindenhof house rules: fireSafetyInstructions (Emergency)";
+const SRC_PARKING = "Lindenhof access info: parking";
+const SRC_AUTO_REPLY = "What the automatic replies answer";
+
 const WIZARD_TREES: Record<string, InternalWizardTree> = {
   heating_boiler: {
     id: "heating_boiler",
@@ -106,13 +156,10 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
       de: "HEATING CHECK",
     },
     intro: {
-      en: "I can help troubleshoot your heating and hot water using our property manual. Please select what you see on the heating system.",
-      de: "Ich helfe Ihnen gern bei Heizung und Warmwasser anhand unseres Haus-Handbuchs. Bitte wählen Sie aus, was Sie an der Anlage sehen.",
+      en: "I can help with heating and hot water using the manual for your boiler. Please select what the boiler display shows.",
+      de: "Ich helfe dir gern bei Heizung und Warmwasser anhand der Anleitung für deine Therme. Bitte wähle aus, was das Display der Therme anzeigt.",
     },
-    introSources: [
-      "Gastherme Vaillant ecoTEC: reset and error codes",
-      "Lindenhof: heating and hot water",
-    ],
+    introSources: [SRC_BOILER, SRC_LINDENHOF_HEATING],
     initialStepId: "display_state",
     totalSteps: 2,
     steps: {
@@ -135,7 +182,7 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
             id: "f22_f75",
             label: { en: "Error F.22 or F.75", de: "Fehler F.22 oder F.75" },
             hint: {
-              en: "Low water pressure indicator",
+              en: "Water pressure too low",
               de: "Wasserdruck zu niedrig",
             },
           },
@@ -148,14 +195,14 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
             },
           },
           {
-            id: "central_heating",
+            id: "no_error_still_cold",
             label: {
-              en: "Central heating (no boiler in flat)",
-              de: "Zentralheizung (keine Therme in der Wohnung)",
+              en: "No error, but the flat is cold",
+              de: "Kein Fehler, aber die Wohnung ist kalt",
             },
             hint: {
-              en: "Front building flats 11 and 21",
-              de: "Vorderhaus Wohnungen 11 und 21",
+              en: "Check the wall thermostat",
+              de: "Thermostat an der Wand prüfen",
             },
           },
         ],
@@ -164,15 +211,15 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
         id: "reset_tried",
         question: {
           en: "Have you tried pressing the round reset button (flame symbol) for about 3 seconds and waiting 2 minutes?",
-          de: "Haben Sie die runde Reset-Taste (Flammensymbol) bereits etwa 3 Sekunden gedrückt und 2 Minuten gewartet?",
+          de: "Hast du die runde Reset-Taste (Flammensymbol) schon etwa 3 Sekunden gedrückt und 2 Minuten gewartet?",
         },
         options: [
           {
             id: "not_tried",
             label: { en: "Not yet", de: "Noch nicht" },
             hint: {
-              en: "Show exact reset steps",
-              de: "Genaue Reset-Schritte anzeigen",
+              en: "Show the reset steps",
+              de: "Reset-Schritte anzeigen",
             },
           },
           {
@@ -182,8 +229,8 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
               de: "Ja, hat nicht geholfen oder Fehler kam zurück",
             },
             hint: {
-              en: "Escalate to technician",
-              de: "An Techniker eskalieren",
+              en: "Our team takes over",
+              de: "Unser Team übernimmt",
             },
           },
         ],
@@ -198,12 +245,13 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
       de: "DOOR ACCESS",
     },
     intro: {
-      en: "Let us get you inside right away. Tell me which door is not opening so I can share the exact access steps.",
-      de: "Wir sorgen dafür, dass Sie schnell hineinkommen. Bitte wählen Sie aus, welche Tür sich nicht öffnen lässt.",
+      en: `I am sorry you cannot get in. ${WIZARD_HANDOVER_EN} Meanwhile, please tell me which door does not open.`,
+      de: `Das tut mir leid, dass du nicht hineinkommst. ${WIZARD_HANDOVER_DE} Bitte wähle in der Zwischenzeit aus, welche Tür sich nicht öffnen lässt.`,
     },
-    introSources: ["HOW_WE_WORK 6", "Studio 11: door and keypad"],
+    introSources: ["HOW_WE_WORK 6.1", SRC_HOUSE_MANUAL],
+    introHandover: true,
     initialStepId: "which_door",
-    totalSteps: 3,
+    totalSteps: 2,
     steps: {
       which_door: {
         id: "which_door",
@@ -213,14 +261,6 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
         },
         options: [
           {
-            id: "apartment_door",
-            label: { en: "Apartment door", de: "Wohnungstür" },
-            hint: {
-              en: "Smart lock with keypad",
-              de: "Smart Lock mit Tastenfeld",
-            },
-          },
-          {
             id: "courtyard_gate",
             label: { en: "Courtyard gate", de: "Hoftor" },
             hint: {
@@ -229,11 +269,19 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
             },
           },
           {
-            id: "building_entrance",
-            label: { en: "Building entrance door", de: "Hauseingangstür" },
+            id: "back_building_door",
+            label: { en: "Back building door", de: "Tür zum Hinterhaus" },
             hint: {
-              en: "Siedle keypad next to the bells",
-              de: "Siedle-Tastenfeld neben den Klingeln",
+              en: "Keypad on the right",
+              de: "Tastenfeld rechts",
+            },
+          },
+          {
+            id: "apartment_door",
+            label: { en: "Apartment door", de: "Wohnungstür" },
+            hint: {
+              en: "Keypad next to the door",
+              de: "Tastenfeld neben der Tür",
             },
           },
         ],
@@ -241,17 +289,13 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
       keypad_state: {
         id: "keypad_state",
         question: {
-          en: "What does the keypad do when you enter your code?",
-          de: "Was macht das Tastenfeld, wenn Sie Ihren Code eingeben?",
+          en: "What happens when you enter your code?",
+          de: "Was passiert, wenn du deinen Code eingibst?",
         },
         options: [
           {
             id: "red_blink_3x",
-            label: { en: "Blinks red 3 times", de: "Blinkt 3 Mal rot" },
-            hint: {
-              en: "Lock not reached or low battery",
-              de: "Schloss nicht erreichbar oder Batterie schwach",
-            },
+            label: { en: "The light blinks red", de: "Das Licht blinkt rot" },
           },
           {
             id: "no_light",
@@ -259,28 +303,7 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
           },
           {
             id: "code_rejected",
-            label: { en: "Code does not unlock", de: "Code öffnet nicht" },
-          },
-        ],
-      },
-      inside_now: {
-        id: "inside_now",
-        question: {
-          en: "Backup keybox is in the bike room (courtyard, left side; Studio 11 code 1937). Were you able to get inside?",
-          de: "Der Ersatzschlüssel ist in der Schlüsselbox im Fahrradraum (Innenhof links; Studio 11 Code 1937). Sind Sie jetzt in der Wohnung?",
-        },
-        options: [
-          {
-            id: "yes_inside",
-            label: { en: "Yes, I am inside", de: "Ja, ich bin drin" },
-          },
-          {
-            id: "still_locked_out",
-            label: { en: "Still locked out", de: "Noch ausgesperrt" },
-            hint: {
-              en: "Escalate to Property Management on call",
-              de: "Notdienst Property Management einschalten",
-            },
+            label: { en: "The door stays locked", de: "Die Tür bleibt zu" },
           },
         ],
       },
@@ -294,23 +317,23 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
       de: "WI-FI CHECK",
     },
     intro: {
-      en: "I can walk through our Wi-Fi troubleshooting steps with you. What issue are you seeing?",
-      de: "Ich gehe gern unsere WLAN-Prüfschritte mit Ihnen durch. Welches Problem tritt auf?",
+      en: "I can go through our wifi steps with you. What issue are you seeing?",
+      de: "Ich gehe gern unsere WLAN-Schritte mit dir durch. Welches Problem hast du?",
     },
-    introSources: ["HOW_WE_WORK 8", "Kanalblick 1.2 internet"],
+    introSources: ["HOW_WE_WORK 8.1", "HOW_WE_WORK 8.2"],
     initialStepId: "wifi_issue",
     totalSteps: 3,
     steps: {
       wifi_issue: {
         id: "wifi_issue",
         question: {
-          en: "Which Wi-Fi issue are you experiencing?",
-          de: "Welches WLAN-Problem haben Sie?",
+          en: "Which wifi issue are you experiencing?",
+          de: "Welches WLAN-Problem hast du?",
         },
         options: [
           {
             id: "need_credentials",
-            label: { en: "Need Wi-Fi name and password", de: "WLAN-Name und Passwort benötigt" },
+            label: { en: "Need wifi name and password", de: "WLAN-Name und Passwort benötigt" },
           },
           {
             id: "no_internet",
@@ -325,8 +348,8 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
       router_restarted: {
         id: "router_restarted",
         question: {
-          en: "Have you restarted the router (unplug the black cable at the back, wait 30 seconds, plug in again, wait about 5 minutes for white lights)?",
-          de: "Haben Sie den Router bereits neu gestartet (schwarzes Kabel hinten abziehen, 30 Sekunden warten, wieder einstecken, ca. 5 Minuten bis die Lichter weiß sind)?",
+          en: "Have you restarted the router? It is in the gallery, on the floor next to the stairs.",
+          de: "Hast du den Router schon neu gestartet? Er steht in der Galerie auf dem Boden neben der Treppe.",
         },
         options: [
           {
@@ -343,7 +366,7 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
         id: "urgency_stay",
         question: {
           en: "Are you working from the flat or staying 3 or more nights?",
-          de: "Arbeiten Sie aus der Wohnung oder bleiben Sie 3 oder mehr Nächte?",
+          de: "Arbeitest du aus der Wohnung oder bleibst du 3 oder mehr Nächte?",
         },
         options: [
           {
@@ -369,10 +392,11 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
       de: "SAFETY TRIAGE",
     },
     intro: {
-      en: "I will help prioritize this immediately using our emergency procedure. First, please confirm safety.",
-      de: "Ich priorisiere das sofort nach unserem Notfall-Ablauf. Bitte bestätigen Sie zuerst die Sicherheit.",
+      en: `I will help you with this right away. ${WIZARD_HANDOVER_EN} First, please confirm that everyone is safe.`,
+      de: `Ich helfe dir sofort. ${WIZARD_HANDOVER_DE} Bitte bestätige zuerst, dass alle in Sicherheit sind.`,
     },
-    introSources: ["HOW_WE_WORK 11", "Hofgarten: smoke detectors"],
+    introSources: ["HOW_WE_WORK 11.1", "HOW_WE_WORK 11.3"],
+    introHandover: true,
     initialStepId: "immediate_danger",
     totalSteps: 2,
     steps: {
@@ -380,15 +404,15 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
         id: "immediate_danger",
         question: {
           en: "Is anyone in immediate danger right now?",
-          de: "Besteht im Moment akute Gefahr für Personen?",
+          de: "Ist gerade jemand in akuter Gefahr?",
         },
         options: [
           {
             id: "yes_danger",
             label: { en: "Yes, immediate danger", de: "Ja, akute Gefahr" },
             hint: {
-              en: "Call emergency services first",
-              de: "Zuerst Notruf wählen",
+              en: "Call 112 first",
+              de: "Zuerst 112 anrufen",
             },
           },
           {
@@ -407,15 +431,15 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
           {
             id: "smoke_detector_beep",
             label: {
-              en: "Smoke detector short beep every 40 seconds",
-              de: "Rauchmelder piept alle 40 Sekunden kurz",
+              en: "A smoke detector is beeping",
+              de: "Ein Rauchmelder piept",
             },
           },
           {
             id: "whole_building",
             label: {
-              en: "Whole building (ceiling leak, lift, house door, neighbours)",
-              de: "Ganzes Gebäude (Wasser von der Decke, Lift, Haustür, Nachbarn)",
+              en: "Whole building (ceiling leak, house door, neighbours)",
+              de: "Ganzes Gebäude (Wasser von der Decke, Haustür, Nachbarn)",
             },
           },
           {
@@ -437,10 +461,16 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
       de: "STAY REQUEST",
     },
     intro: {
-      en: "I can explain how Arbio handles stay requests and what our team checks next. Choose the request type below.",
-      de: "Ich erkläre gern, wie Arbio Aufenthaltsanfragen bearbeitet und was unser Team als Nächstes prüft. Bitte wählen Sie Ihr Anliegen.",
+      en: "I can explain how we handle stay requests and what our team checks next. Please choose your request.",
+      de: "Ich erkläre dir gern, wie wir Anfragen rund um deinen Aufenthalt bearbeiten und was unser Team als Nächstes prüft. Bitte wähle dein Anliegen.",
     },
-    introSources: ["HOW_WE_WORK 1", "HOW_WE_WORK 2", "HOW_WE_WORK 3", "HOW_WE_WORK 4", "HOW_WE_WORK 5"],
+    introSources: [
+      "HOW_WE_WORK 1.2",
+      "HOW_WE_WORK 2.2",
+      "HOW_WE_WORK 3.1",
+      "HOW_WE_WORK 4.1",
+      "HOW_WE_WORK 5.1",
+    ],
     initialStepId: "request_type",
     totalSteps: 1,
     steps: {
@@ -448,7 +478,7 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
         id: "request_type",
         question: {
           en: "Which stay request do you need help with?",
-          de: "Bei welcher Anfrage rund um den Aufenthalt kann ich helfen?",
+          de: "Bei welcher Anfrage rund um deinen Aufenthalt kann ich helfen?",
         },
         options: [
           {
@@ -465,7 +495,7 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
           },
           {
             id: "parking",
-            label: { en: "Parking space or garage", de: "Parkplatz oder Garage" },
+            label: { en: "Parking", de: "Parken" },
           },
           {
             id: "baby_cot_item",
@@ -521,6 +551,22 @@ function buildSummary(
   return summary;
 }
 
+/**
+ * Human-readable label of a wizard option, used to log the guest's choice in
+ * /company instead of the internal option id. Returns null for unknown ids.
+ */
+export function getWizardOptionLabel(
+  wizardId: string,
+  stepId: string,
+  optionId: string,
+  language: WizardLanguage
+): string | null {
+  const option = WIZARD_TREES[wizardId]?.steps[stepId]?.options.find(
+    (o) => o.id === optionId
+  );
+  return option ? t(option.label, language) : null;
+}
+
 export function matchWizardForMessage(
   message: string,
   language?: WizardLanguage
@@ -539,6 +585,7 @@ export function matchWizardForMessage(
       introReply: t(tree.intro, lang),
       sources: tree.introSources,
       wizard: buildStepPayload(tree, tree.initialStepId, 0, {}, lang),
+      handover: tree.introHandover ?? false,
     };
   }
 
@@ -553,12 +600,13 @@ export function matchWizardForMessage(
       introReply: t(tree.intro, lang),
       sources: tree.introSources,
       wizard: buildStepPayload(tree, tree.initialStepId, 0, {}, lang),
+      handover: tree.introHandover ?? false,
     };
   }
 
   // 3. Smart Lock / Door Access
   if (
-    /(locked out|ausgesperrt|smart lock|keypad|tastenfeld|türschloss|tuerschloss|\bschloss\b|door won't open|door does not open|cannot get in|can't get in|tür geht nicht auf|tuer geht nicht auf|komme nicht rein|red light|blinks.{0,12}red|blinkt.{0,12}rot|keybox|schlüsselbox|gate code|hoftor)/i.test(
+    /(locked out|ausgesperrt|smart lock|keypad|tastenfeld|türschloss|tuerschloss|\bschloss\b|door won't open|door does not open|cannot get in|can't get in|tür geht nicht auf|tuer geht nicht auf|komme nicht rein|red light|blinks.{0,12}red|blinkt.{0,12}rot|keybox|key box|schlüsselbox|gate code|door code|hoftor)/i.test(
       lower
     )
   ) {
@@ -567,6 +615,7 @@ export function matchWizardForMessage(
       introReply: t(tree.intro, lang),
       sources: tree.introSources,
       wizard: buildStepPayload(tree, tree.initialStepId, 0, {}, lang),
+      handover: tree.introHandover ?? false,
     };
   }
 
@@ -581,6 +630,7 @@ export function matchWizardForMessage(
       introReply: t(tree.intro, lang),
       sources: tree.introSources,
       wizard: buildStepPayload(tree, tree.initialStepId, 0, {}, lang),
+      handover: tree.introHandover ?? false,
     };
   }
 
@@ -595,10 +645,21 @@ export function matchWizardForMessage(
       introReply: t(tree.intro, lang),
       sources: tree.introSources,
       wizard: buildStepPayload(tree, tree.initialStepId, 0, {}, lang),
+      handover: tree.introHandover ?? false,
     };
   }
 
   return null;
+}
+
+function handoverOnly(lang: WizardLanguage): WizardAdvanceResult {
+  return {
+    reply: handover(lang),
+    sources: [SRC_AUTO_REPLY],
+    handover: true,
+    wizard: null,
+    wizardCompletedSummary: null,
+  };
 }
 
 export function advanceWizard(input: WizardAnswerInput): WizardAdvanceResult {
@@ -606,31 +667,13 @@ export function advanceWizard(input: WizardAnswerInput): WizardAdvanceResult {
   const lang = input.language;
 
   if (!tree) {
-    return {
-      reply:
-        lang === "de"
-          ? "Ich habe dieses Anliegen an mein Team weitergegeben. Wir melden uns in Kürze."
-          : "I have passed this on to my colleagues, they will get back to you shortly.",
-      sources: ["What the automatic replies answer"],
-      handover: true,
-      wizard: null,
-      wizardCompletedSummary: null,
-    };
+    return handoverOnly(lang);
   }
 
   const step = tree.steps[input.stepId];
   const validOption = step?.options.some((opt) => opt.id === input.optionId);
   if (!step || !validOption) {
-    return {
-      reply:
-        lang === "de"
-          ? "Ich habe dieses Anliegen an mein Team weitergegeben. Wir melden uns in Kürze."
-          : "I have passed this on to my colleagues, they will get back to you shortly.",
-      sources: ["What the automatic replies answer"],
-      handover: true,
-      wizard: null,
-      wizardCompletedSummary: null,
-    };
+    return handoverOnly(lang);
   }
 
   const nextAnswers: Record<string, string> = {
@@ -638,402 +681,308 @@ export function advanceWizard(input: WizardAnswerInput): WizardAdvanceResult {
     [input.stepId]: input.optionId,
   };
 
-  // --- 1. Heating / Boiler ---
+  const done = (
+    reply: string,
+    sources: string[],
+    isHandover: boolean
+  ): WizardAdvanceResult => ({
+    reply,
+    sources,
+    handover: isHandover,
+    wizard: null,
+    wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
+  });
+
+  const next = (
+    reply: string,
+    sources: string[],
+    nextStepId: string,
+    nextStepIndex: number
+  ): WizardAdvanceResult => ({
+    reply,
+    sources,
+    handover: false,
+    wizard: buildStepPayload(tree, nextStepId, nextStepIndex, nextAnswers, lang),
+    wizardCompletedSummary: null,
+  });
+
+  // --- 1. Heating / Boiler (Loft 31: own Vaillant ecoTEC in the bathroom) ---
   if (tree.id === "heating_boiler") {
     if (input.stepId === "display_state") {
       if (input.optionId === "f28_f29") {
-        return {
-          reply:
-            lang === "de"
-              ? "F.28 bedeutet keine Zündung und F.29 bedeutet, dass die Flamme im Betrieb ausgegangen ist. Bitte bestätigen Sie den nächsten Schritt."
-              : "F.28 means no ignition and F.29 means the flame went out while running. Please confirm the next step.",
-          sources: ["Gastherme Vaillant ecoTEC: reset and error codes"],
-          handover: false,
-          wizard: buildStepPayload(tree, "reset_tried", 1, nextAnswers, lang),
-          wizardCompletedSummary: null,
-        };
+        return next(
+          lang === "de"
+            ? "F.28 bedeutet keine Zündung, F.29 bedeutet, dass die Flamme im Betrieb ausgegangen ist. Bitte bestätige den nächsten Schritt."
+            : "F.28 means no ignition and F.29 means the flame went out while running. Please confirm the next step.",
+          [SRC_BOILER],
+          "reset_tried",
+          1
+        );
       }
 
       if (input.optionId === "f22_f75") {
-        return {
-          reply:
-            lang === "de"
-              ? "F.22 oder F.75 bedeutet, dass der Wasserdruck zu niedrig ist (Normalbereich 1,0 bis 2,0 bar). Bitte füllen Sie das Wasser nicht selbst nach. Ich habe den Fall für unseren Techniker beziehungsweise Property Management zur Prüfung vorgemerkt."
-              : "F.22 or F.75 means water pressure is too low (normal range is 1.0 to 2.0 bar). Please do not refill the boiler yourself. I have escalated this to our technician and Property Management team.",
-          sources: [
-            "Gastherme Vaillant ecoTEC: reset and error codes",
-            "HOW_WE_WORK 7.2",
-          ],
-          handover: true,
-          wizard: null,
-          wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
-        };
+        return done(
+          lang === "de"
+            ? `F.22 oder F.75 bedeutet, dass der Wasserdruck zu niedrig ist (normal sind 1,0 bis 2,0 bar). Bitte fülle kein Wasser selbst nach, das macht ein Techniker. ${WIZARD_HANDOVER_DE}`
+            : `F.22 or F.75 means the water pressure is too low (normal is 1.0 to 2.0 bar). Please do not refill the boiler yourself, a technician needs to do this. ${WIZARD_HANDOVER_EN}`,
+          [SRC_BOILER, "HOW_WE_WORK 7.2"],
+          true
+        );
       }
 
       if (input.optionId === "no_display") {
-        return {
-          reply:
-            lang === "de"
-              ? "Wenn das Display komplett dunkel ist, prüfen Sie bitte die Sicherung mit der Beschriftung \"Therme\" im Sicherungskasten. Falls die Anzeige danach weiter aus bleibt, geben Sie uns bitte kurz Bescheid, damit wir einen Techniker beauftragen."
-              : "When there is no display at all, please check the fuse labelled \"Therme\" in the fuse box. If the display stays dark after checking the fuse, let us know and we will arrange a technician.",
-          sources: [
-            "Gastherme Vaillant ecoTEC: reset and error codes",
-            "HOW_WE_WORK 7.1",
-          ],
-          handover: false,
-          wizard: null,
-          wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
-        };
+        return done(
+          lang === "de"
+            ? "Wenn das Display komplett dunkel ist, prüfe bitte die Sicherung „Therme“ im Sicherungskasten neben dem Eingang. Bleibt die Anzeige danach dunkel, schreib uns kurz, dann übernimmt unser Team."
+            : "When there is no display at all, please check the fuse labelled \"Therme\" in the fuse box next to the entrance. If the display stays dark, let us know and our team will take over.",
+          [SRC_BOILER, SRC_UNIT_ELECTRICAL, "HOW_WE_WORK 7.1"],
+          false
+        );
       }
 
-      // central_heating
-      return {
-        reply:
-          lang === "de"
-            ? "Im Vorderhaus (Wohnungen 11 und 21) laufen Zentralheizung und Warmwasser über HV Brandl. Durch die langen Leitungen dauert es etwa 1 Minute, bis das Wasser warm wird. Wenn Heizkörper und Warmwasser weiterhin kalt bleiben, eskalieren wir an die Wochenend-Notfallnummer von HV Brandl (030 23125 299)."
-            : "In the front building (flats 11 and 21), central heating and hot water are run by HV Brandl. Because the pipes are long, please let the water run for about 1 minute. If radiators and hot water remain cold, we escalate to the HV Brandl weekend emergency line (030 23125 299).",
-        sources: ["Lindenhof: heating and hot water", "HOW_WE_WORK 11.2"],
-        handover: true,
-        wizard: null,
-        wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
-      };
+      // no_error_still_cold
+      return done(
+        lang === "de"
+          ? "Bitte prüfe das Thermostat an der Wand im Wohnzimmer: Es sollte auf dem Sonnensymbol stehen. Bleibt es kalt, schreib uns kurz, dann übernimmt unser Team."
+          : "Please check the thermostat on the wall in the living room: it should be on the sun symbol. If the flat stays cold, let us know and our team will take over.",
+        [SRC_UNIT_FAQ_HEATING, "HOW_WE_WORK 7.1"],
+        false
+      );
     }
 
     if (input.stepId === "reset_tried") {
       if (input.optionId === "not_tried") {
-        return {
-          reply:
-            lang === "de"
-              ? "Bitte drücken Sie die runde Reset-Taste mit dem Flammensymbol etwa 3 Sekunden lang und warten Sie 2 Minuten. Wenn die Therme wieder anläuft, ist alles in Ordnung. Kommt F.28 oder F.29 innerhalb einer Stunde zurück, melden Sie sich bitte direkt bei uns für den Techniker."
-              : "Please press the round reset button with the flame symbol for about 3 seconds and wait 2 minutes. If it starts again, you are all set. If F.28 or F.29 returns within the hour, reply here and we will dispatch a technician.",
-          sources: [
-            "Gastherme Vaillant ecoTEC: reset and error codes",
-            "HOW_WE_WORK 7.1",
-          ],
-          handover: false,
-          wizard: null,
-          wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
-        };
+        return done(
+          lang === "de"
+            ? "Bitte drücke die runde Reset-Taste mit dem Flammensymbol etwa 3 Sekunden lang und warte 2 Minuten. Wenn die Therme wieder anläuft, ist alles in Ordnung. Kommt F.28 oder F.29 innerhalb einer Stunde zurück, schreib uns bitte hier, dann übernimmt unser Team mit einem Techniker."
+            : "Please press the round reset button with the flame symbol for about 3 seconds and wait 2 minutes. If it starts again, you are all set. If F.28 or F.29 returns within the hour, reply here and our team will arrange a technician.",
+          [SRC_BOILER, "HOW_WE_WORK 7.1"],
+          false
+        );
       }
 
-      return {
-        reply:
-          lang === "de"
-            ? "Vielen Dank für die Rückmeldung. Da der Reset nicht geholfen hat, übergebe ich den Fall sofort an unser Team für den Techniker (Haustechnik Kowalczyk). Unsere Kollegen melden sich in Kürze bei Ihnen."
-            : "Thank you for trying the reset. Because the fault returned, I have passed this on to our team to dispatch the technician (Haustechnik Kowalczyk). My colleagues will get back to you shortly.",
-        sources: [
-          "Gastherme Vaillant ecoTEC: reset and error codes",
-          "Lindenhof: heating and hot water",
-          "HOW_WE_WORK 7.2",
-        ],
-        handover: true,
-        wizard: null,
-        wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
-      };
+      // tried_failed
+      return done(
+        lang === "de"
+          ? `Danke, dass du den Reset ausprobiert hast. Für diesen Fehler braucht es einen Techniker. ${WIZARD_HANDOVER_DE}`
+          : `Thank you for trying the reset. This fault needs a technician. ${WIZARD_HANDOVER_EN}`,
+        [SRC_BOILER, "HOW_WE_WORK 7.1", "HOW_WE_WORK 7.2"],
+        true
+      );
     }
   }
 
-  // --- 2. Smart Lock / Door Access ---
+  // --- 2. Door access (Loft 31: gate, back building door, apartment door) ---
+  // No codes are ever shown here: the guest is unverified. The team opens
+  // remotely or gives a backup code (HOW_WE_WORK 6.1).
   if (tree.id === "smart_lock_access") {
     if (input.stepId === "which_door") {
       if (input.optionId === "courtyard_gate") {
-        return {
-          reply:
-            lang === "de"
-              ? "Das Hoftor ist das große Holztor neben der Bäckerei. Das Tastenfeld sitzt links und nutzt denselben persönlichen Code wie Ihre Wohnung. Falls es weiterhin nicht öffnet, teilen Sie mir bitte mit, was das Tastenfeld anzeigt."
-              : "The courtyard gate is the large wooden gate next to the bakery. The keypad is on the left and uses the same personal code as your apartment. If it still does not open, tell me what the keypad shows.",
-          sources: ["Lindenhof house manual", "HOW_WE_WORK 6.1"],
-          handover: false,
-          wizard: null,
-          wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
-        };
+        return next(
+          lang === "de"
+            ? "Das Tastenfeld ist links neben dem großen Holztor neben der Bäckerei. Es gilt derselbe persönliche Code wie für deine Wohnung; danach die Schlüsseltaste drücken, dann öffnet sich die kleine Tür im Tor."
+            : "The keypad is on the left of the big wooden gate next to the bakery. It uses the same personal code as your apartment; then press the key symbol and the small door in the gate opens.",
+          [SRC_HOUSE_MANUAL, SRC_STEP_GATE],
+          "keypad_state",
+          1
+        );
       }
 
-      return {
-        reply:
+      if (input.optionId === "back_building_door") {
+        return next(
           lang === "de"
-            ? "Prüfen wir das Verhalten des Tastenfelds. Hinweis für Kanalblick: Der Haustür-Code (Siedle neben den Klingeln) für November 2026 lautet 4471#."
-            : "Let us check the keypad response. Note for Kanalblick: the building door Siedle keypad code for November 2026 is 4471#.",
-        sources: ["Studio 11: door and keypad", "Kanalblick: building door code"],
-        handover: false,
-        wizard: buildStepPayload(tree, "keypad_state", 1, nextAnswers, lang),
-        wizardCompletedSummary: null,
-      };
-    }
-
-    if (input.stepId === "keypad_state") {
-      if (input.optionId === "red_blink_3x") {
-        return {
-          reply:
-            lang === "de"
-              ? "Dreimal rotes Blinken bedeutet meist, dass das Schloss nicht erreicht wird oder die Batterie im Schloss (4x AA innen am Schloss) schwach ist. Bitte nutzen Sie die Ersatzschlüssel-Box im Fahrradraum (Innenhof links; für Studio 11 Code 1937)."
-              : "Blinking red 3 times usually means the lock cannot be reached or the lock battery (4x AA inside the lock) is low. Please use the backup keybox in the bike room (courtyard, left side; Studio 11 code 1937).",
-          sources: [
-            "Studio 11: door and keypad",
-            "Lindenhof house manual",
-            "HOW_WE_WORK 6.2",
-          ],
-          handover: false,
-          wizard: buildStepPayload(tree, "inside_now", 2, nextAnswers, lang),
-          wizardCompletedSummary: null,
-        };
+            ? "Die Tür zum Hinterhaus ist auf der anderen Seite des Innenhofs, das Tastenfeld ist rechts. Es gilt derselbe Code wie am Tor."
+            : "The back building door is across the courtyard, with the keypad on the right. It uses the same code as the gate.",
+          [SRC_STEP_BACK_DOOR],
+          "keypad_state",
+          1
+        );
       }
 
-      return {
-        reply:
-          lang === "de"
-            ? "Bitte nutzen Sie den Ersatzschlüssel aus der Schlüsselbox im Fahrradraum (Innenhof links; für Studio 11 Code 1937) und bestätigen Sie, ob Sie in der Wohnung sind."
-            : "Please use the backup key from the keybox in the bike room (courtyard, left side; Studio 11 code 1937) and confirm whether you are inside.",
-        sources: ["HOW_WE_WORK 6.2", "Studio 11: door and keypad"],
-        handover: false,
-        wizard: buildStepPayload(tree, "inside_now", 2, nextAnswers, lang),
-        wizardCompletedSummary: null,
-      };
+      // apartment_door
+      return next(
+        lang === "de"
+          ? "Das Tastenfeld ist neben der Tür von Wohnung 31: Code eingeben und das Häkchen drücken, dann dreht das Schloss von selbst."
+          : "The keypad is next to the door of apartment 31: type your code and press the check mark, then the lock turns by itself.",
+        [SRC_STEP_APARTMENT],
+        "keypad_state",
+        1
+      );
     }
 
-    if (input.stepId === "inside_now") {
-      if (input.optionId === "yes_inside") {
-        return {
-          reply:
-            lang === "de"
-              ? "Gut, dass Sie in der Wohnung sind. Wir lassen einen offenen Auftrag für die Schlüsselrückgabe und die Batterieprüfung bestehen; unser Reinigungspartner prüft den Schlüssel beim nächsten Termin."
-              : "Glad you are inside. We will keep an open job for the backup key and lock battery check; our cleaning partner verifies the key at the next cleaning.",
-          sources: ["HOW_WE_WORK 6.3", "Studio 11: door and keypad"],
-          handover: false,
-          wizard: null,
-          wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
-        };
-      }
-
-      return {
-        reply:
-          lang === "de"
-            ? "Ich eskaliere sofort an Property Management im Bereitschaftsdienst für Schlüsseldienst oder einen Wohnungswechsel. Falls ein Wechsel nötig ist, bieten wir eine Ersatzwohnung an; sollten Sie diese ablehnen, erhalten Sie eine volle Rückerstattung."
-            : "I am escalating immediately to Property Management on call for a locksmith or a move to another flat. A replacement flat will be offered; if you decline, you receive a full refund.",
-        sources: ["HOW_WE_WORK 6.4"],
-        handover: true,
-        wizard: null,
-        wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
-      };
-    }
+    // keypad_state: any answer ends in a safe handover, never in a code.
+    return done(
+      lang === "de"
+        ? `Danke. Ich teile in diesem Chat keine Codes. Meine Kolleginnen und Kollegen helfen dir hinein, zum Beispiel indem sie die Tür aus der Ferne öffnen oder dir den Code für den Ersatzschlüssel geben. ${WIZARD_HANDOVER_DE}`
+        : `Thank you. I do not share codes in this chat. My colleagues will help you get in, for example by opening the door remotely or giving you the code for the backup key. ${WIZARD_HANDOVER_EN}`,
+      ["HOW_WE_WORK 6.1", "HOW_WE_WORK 6.2", SRC_STEP_BACKUP_KEY],
+      true
+    );
   }
 
-  // --- 3. Wi-Fi / Internet ---
+  // --- 3. Wi-Fi / Internet (Loft 31 router: gallery, next to the stairs) ---
   if (tree.id === "wifi_internet") {
     if (input.stepId === "wifi_issue") {
       if (input.optionId === "need_credentials") {
-        return {
-          reply:
-            lang === "de"
-              ? "Für Kanalblick 1.2 lautet das WLAN \"Kanalblick-12\" mit dem Passwort \"Neukoelln2020\" (Vodafone Station im Flurschrank, oberstes Fach). Für Lindenhof Studio 11 lautet das WLAN \"Lindenhof-11\" mit dem Passwort \"Kastanie-2203\" (Router im Regal neben dem TV). Für andere Wohnungen schickt Guest Communication die Zugangsdaten erneut zu."
-              : "For Kanalblick 1.2, the Wi-Fi network is \"Kanalblick-12\" with password \"Neukoelln2020\" (Vodafone Station in the hallway cupboard, top shelf). For Lindenhof Studio 11, the network is \"Lindenhof-11\" with password \"Kastanie-2203\" (router on the shelf next to the TV). For other flats, Guest Communication can resend your unit credentials.",
-          sources: ["Kanalblick 1.2 internet", "HOW_WE_WORK 8.1"],
-          handover: false,
-          wizard: null,
-          wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
-        };
+        return done(
+          lang === "de"
+            ? `Das WLAN von Loft 31 heißt „Lindenhof-31“, der Router steht in der Galerie auf dem Boden neben der Treppe. Aus Sicherheitsgründen teile ich in diesem Chat keine Passwörter. ${WIZARD_HANDOVER_DE}`
+            : `The wifi network of Loft 31 is "Lindenhof-31", and the router is in the gallery, on the floor next to the stairs. For your safety, I do not share passwords in this chat. ${WIZARD_HANDOVER_EN}`,
+          [SRC_UNIT_WIFI, "HOW_WE_WORK 8.1"],
+          true
+        );
       }
 
-      return {
-        reply:
-          lang === "de"
-            ? "Prüfen wir als Nächstes den Router-Neustart."
-            : "Let us check whether the router has been restarted.",
-        sources: ["HOW_WE_WORK 8.2", "Kanalblick 1.2 internet"],
-        handover: false,
-        wizard: buildStepPayload(tree, "router_restarted", 1, nextAnswers, lang),
-        wizardCompletedSummary: null,
-      };
+      return next(
+        lang === "de"
+          ? "Prüfen wir zuerst den Router."
+          : "Let us check the router first.",
+        ["HOW_WE_WORK 8.2", SRC_UNIT_WIFI],
+        "router_restarted",
+        1
+      );
     }
 
     if (input.stepId === "router_restarted") {
       if (input.optionId === "not_yet") {
-        return {
-          reply:
-            lang === "de"
-              ? "Bitte ziehen Sie das schwarze Stromkabel an der Rückseite des Routers (z. B. Vodafone Station im Flurschrank, oberstes Fach) ab, warten Sie 30 Sekunden und stecken Sie es wieder ein. Nach etwa 5 Minuten sollten die Lichter weiß leuchten. Geben Sie anschließend das Passwort erneut ein."
-              : "Please unplug the black power cable at the back of the router (for example, the Vodafone Station in the hallway cupboard, top shelf), wait 30 seconds, and plug it back in. Wait about 5 minutes until the lights turn white, then enter the password again.",
-          sources: ["Kanalblick 1.2 internet", "HOW_WE_WORK 8.2"],
-          handover: false,
-          wizard: null,
-          wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
-        };
+        return done(
+          lang === "de"
+            ? "Bitte starte den Router neu und gib danach das WLAN-Passwort erneut ein. Wenn es weiter nicht klappt, schreib mir kurz."
+            : "Please restart the router, then enter the wifi password again. If it still does not work, let me know.",
+          ["HOW_WE_WORK 8.2", SRC_UNIT_WIFI],
+          false
+        );
       }
 
-      return {
-        reply:
-          lang === "de"
-            ? "Verstanden. Noch eine kurze Frage zur Priorisierung für unser Team."
-            : "Understood. One quick question so our team can prioritize your case.",
-        sources: ["HOW_WE_WORK 8"],
-        handover: false,
-        wizard: buildStepPayload(tree, "urgency_stay", 2, nextAnswers, lang),
-        wizardCompletedSummary: null,
-      };
+      return next(
+        lang === "de"
+          ? "Verstanden. Noch eine kurze Frage, damit unser Team deinen Fall richtig einordnen kann."
+          : "Understood. One quick question so our team can prioritise your case.",
+        ["HOW_WE_WORK 8 (What often goes wrong)"],
+        "urgency_stay",
+        2
+      );
     }
 
-    if (input.stepId === "urgency_stay") {
-      const isUrgent = input.optionId === "urgent_work_3plus";
-      return {
-        reply:
-          lang === "de"
-            ? isUrgent
-              ? "Ich übergebe Ihren Fall mit erhöhter Priorität an Guest Communication. Wo möglich teilen wir vorübergehend das WLAN einer Nachbarwohnung und melden die Störung dem lokalen Reparaturteam (Behebung in der Regel am nächsten Werktag, am Wochenende ab Montag)."
-              : "Ich habe die Störung an Guest Communication und das lokale Reparaturteam weitergegeben. Wo möglich teilen wir vorübergehend das WLAN einer Nachbarwohnung; die Behebung erfolgt in der Regel am nächsten Werktag."
-            : isUrgent
-              ? "I have escalated your case with higher priority to Guest Communication. Where possible, we will share the Wi-Fi of a neighbouring flat and report the outage to the local repair team (repairs are typically next working day, or Monday on weekends)."
-              : "I have passed this to Guest Communication and the local repair team. Where possible, we can share the Wi-Fi of a neighbouring flat while the repair job is scheduled for the next working day.",
-        sources: ["HOW_WE_WORK 8.3", "HOW_WE_WORK 8.4"],
-        handover: true,
-        wizard: null,
-        wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
-      };
-    }
+    // urgency_stay
+    const isUrgent = input.optionId === "urgent_work_3plus";
+    return done(
+      lang === "de"
+        ? `${isUrgent ? "Danke. Ich habe das mit erhöhter Priorität an unser Team weitergegeben." : "Danke. Ich habe das an unser Team weitergegeben."} Wo es möglich ist, teilen wir das WLAN einer Nachbarwohnung, und wir melden die Störung zur Reparatur. Eine Reparatur am selben Tag ist meist nicht möglich: in der Regel am nächsten Werktag, am Wochenende am Montag.`
+        : `${isUrgent ? "Thank you. I have passed this on to our team with higher priority." : "Thank you. I have passed this on to our team."} Where possible, we share the wifi of a neighbouring flat, and we report the fault for repair. Repairs are usually not same day: next working day, or Monday on weekends.`,
+      ["HOW_WE_WORK 8.3", "HOW_WE_WORK 8.4", "HOW_WE_WORK 8 (What often goes wrong)"],
+      true
+    );
   }
 
   // --- 4. Building Emergency & Smoke Detector ---
   if (tree.id === "building_emergency") {
     if (input.stepId === "immediate_danger") {
       if (input.optionId === "yes_danger") {
-        return {
-          reply:
-            lang === "de"
-              ? "Bitte rufen Sie sofort den örtlichen Notruf an und bringen Sie sich in Sicherheit. Ich eskaliere diesen Fall umgehend an die Leitung Property Management im Dienst."
-              : "Please call emergency services immediately and move to a safe place. I am escalating this immediately to the Property Management lead on duty.",
-          sources: ["HOW_WE_WORK 11.1"],
-          handover: true,
-          wizard: null,
-          wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
-        };
+        return done(
+          lang === "de"
+            ? "Bitte ruf jetzt die 112 an und bring dich in Sicherheit. Ich informiere sofort unser Team im Dienst."
+            : "Please call 112 now and move to a safe place. I am alerting our team on duty right away.",
+          ["HOW_WE_WORK 11.1", SRC_EMERGENCY],
+          true
+        );
       }
 
-      return {
-        reply:
-          lang === "de"
-            ? "Danke für die Rückmeldung. Bitte wählen Sie aus, was genau betroffen ist."
-            : "Thank you for confirming. Please select what is affected.",
-        sources: ["HOW_WE_WORK 11.2"],
-        handover: false,
-        wizard: buildStepPayload(tree, "issue_scope", 1, nextAnswers, lang),
-        wizardCompletedSummary: null,
-      };
+      return next(
+        lang === "de"
+          ? "Danke. Bitte wähle aus, was betroffen ist."
+          : "Thank you for confirming. Please select what is affected.",
+        ["HOW_WE_WORK 11.2"],
+        "issue_scope",
+        1
+      );
     }
 
-    if (input.stepId === "issue_scope") {
-      if (input.optionId === "smoke_detector_beep") {
-        return {
-          reply:
-            lang === "de"
-              ? "Ein kurzer Piepton alle 40 Sekunden bei den Ei-Electronics-Rauchmeldern (10-Jahres-Batterie, nicht wechselbar) zeigt Lebensdauerende oder eine Störung an. Sie dürfen den Melder vorsichtig von der Deckenhalterung abdrehen, damit das Piepen aufhört. Unser Team organisiert den Austausch, da der Melder gesetzlich wieder angebracht werden muss."
-              : "A short beep every 40 seconds on the Ei Electronics smoke detectors (sealed 10-year battery, not replaceable) signals end of life or a fault. You may twist the detector off the ceiling mount to stop the beep. Our team will arrange a replacement, as the detector must be reinstalled by law.",
-          sources: ["Hofgarten: smoke detectors"],
-          handover: true,
-          wizard: null,
-          wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
-        };
-      }
-
-      if (input.optionId === "whole_building") {
-        return {
-          reply:
-            lang === "de"
-              ? "Bei einem Gebäude-Notfall eröffnet Guest Communication sofort einen Fall, kontaktiert die Notfallnummer der Hausverwaltung und hält Sie mindestens alle 30 Minuten auf dem Laufenden. Hinweis: Bei Ausfall der Gebäudeheizung in der Nacht ist meist erst am Morgen mit einer Behebung zu rechnen."
-              : "For a whole-building emergency, Guest Communication opens a case immediately, calls the building management emergency line, and updates you at least every 30 minutes. Note that if whole-building heating fails at night, a fix is typically not available before morning.",
-          sources: ["HOW_WE_WORK 11.3", "HOW_WE_WORK 11.4"],
-          handover: true,
-          wizard: null,
-          wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
-        };
-      }
-
-      return {
-        reply:
-          lang === "de"
-            ? "Da nur Ihre Wohnung betroffen ist, behandeln wir das über unseren regulären Reparaturablauf. Bitte beschreiben Sie kurz das Problem oder senden Sie ein Foto, damit wir einen Reparaturauftrag erstellen können."
-            : "Because only your apartment is affected, we handle this through our standard repair workflow. Please describe the issue or attach a photo so we can create a repair job.",
-        sources: ["HOW_WE_WORK 11.2", "HOW_WE_WORK 7.2"],
-        handover: true,
-        wizard: null,
-        wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
-      };
+    // issue_scope
+    if (input.optionId === "smoke_detector_beep") {
+      return done(
+        lang === "de"
+          ? `Danke für deine Nachricht. ${WIZARD_HANDOVER_DE}`
+          : `Thank you for letting us know. ${WIZARD_HANDOVER_EN}`,
+        [SRC_AUTO_REPLY],
+        true
+      );
     }
+
+    if (input.optionId === "whole_building") {
+      return done(
+        lang === "de"
+          ? "Danke. Unser Team öffnet sofort einen Fall, kontaktiert die Hausverwaltung und hält dich mindestens alle 30 Minuten auf dem Laufenden. Fällt die Heizung des ganzen Gebäudes nachts aus, ist eine Behebung meist erst am Morgen möglich."
+          : "Thank you. Our team opens a case right away, contacts the building management and updates you at least every 30 minutes. If the heating of the whole building fails at night, a fix is usually not possible before the morning.",
+        ["HOW_WE_WORK 11.3", "HOW_WE_WORK 11.4", "HOW_WE_WORK 11 (What often goes wrong)"],
+        true
+      );
+    }
+
+    // only_apartment
+    return done(
+      lang === "de"
+        ? "Da nur deine Wohnung betroffen ist, kümmert sich unser Team darum wie um eine normale Reparatur. Bitte beschreib kurz das Problem oder schick ein Foto."
+        : "Because only your apartment is affected, our team handles this as a normal repair. Please describe the issue or attach a photo.",
+      ["HOW_WE_WORK 11.2", "HOW_WE_WORK 7.1"],
+      true
+    );
   }
 
   // --- 5. Stay Requests ---
   if (tree.id === "stay_requests") {
     if (input.optionId === "late_checkout") {
-      return {
-        reply:
-          lang === "de"
-            ? "Guest Communication prüft den Reinigungsplan und fragt vor einer Zusage beim Reinigungspartner nach; Sie erhalten noch am selben Tag eine Antwort. Ein später Check-out bis in den Nachmittag ist nur möglich, wenn am selben Tag keine neuen Gäste anreisen."
-            : "Guest Communication checks the cleaning plan and confirms with the cleaning partner before promising a late check-out, and replies the same day. A late check-out into the afternoon is only possible when no new guest arrives that day.",
-        sources: ["HOW_WE_WORK 1"],
-        handover: true,
-        wizard: null,
-        wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
-      };
+      return done(
+        lang === "de"
+          ? "Unser Team prüft den Reinigungsplan und fragt beim Reinigungspartner nach, bevor wir etwas zusagen. Du bekommst noch am selben Tag eine Antwort, auch wenn sie nein lautet. Ein später Check-out bis in den Nachmittag geht nur, wenn an dem Tag keine neuen Gäste anreisen."
+          : "Our team checks the cleaning plan and asks our cleaning partner before promising anything. You get an answer the same day, also when it is no. A late check-out into the afternoon only works when no new guest arrives that day.",
+        ["HOW_WE_WORK 1.2", "HOW_WE_WORK 1.3"],
+        true
+      );
     }
 
     if (input.optionId === "early_checkin") {
-      return {
-        reply:
-          lang === "de"
-            ? "Am Anreisetag erhalten Sie automatisch eine Nachricht, sobald die Abreisereinigung abgeschlossen und keine Reparatur geplant ist (vor 12:00 Uhr: bereit ab 12:00 Uhr; nach 12:00 Uhr: sofort bezugsfertig). Bei einer Anfrage per Nachricht prüft Guest Communication den Reinigungsplan und antwortet am selben Tag."
-            : "On your arrival day, once departure cleaning is closed and no repair is planned, you receive an automatic message (before noon: ready from 12:00; after noon: ready now). For message requests, Guest Communication checks the cleaning plan and replies the same day.",
-        sources: ["HOW_WE_WORK 2"],
-        handover: true,
-        wizard: null,
-        wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
-      };
+      return done(
+        lang === "de"
+          ? "Am Anreisetag bekommst du automatisch eine Nachricht, sobald die Reinigung abgeschlossen und keine Reparatur geplant ist: vor 12:00 Uhr steht darin, dass die Wohnung ab 12:00 Uhr bereit ist, nach 12:00 Uhr, dass du sofort kommen kannst. Fragst du per Nachricht, prüft unser Team den Reinigungsplan und antwortet am selben Tag."
+          : "On your arrival day, once the departure cleaning is done and no repair is planned, you get an automatic message: before noon it says the flat is ready from 12:00, after noon that you can come now. If you ask by message, our team checks the cleaning plan and replies the same day.",
+        ["HOW_WE_WORK 2.1", "HOW_WE_WORK 2.2"],
+        true
+      );
     }
 
     if (input.optionId === "extend_stay") {
-      return {
-        reply:
-          lang === "de"
-            ? "Guest Communication prüft die Verfügbarkeit und antwortet noch am selben Tag. Falls die Wohnung frei ist, stellen Sie die Verlängerung am besten direkt über Ihre Buchungsplattform; falls sie belegt ist, bieten wir Alternativen an."
-            : "Guest Communication checks availability and replies the same day. If the flat is free, you can request the extension on the platform you booked on; if it is taken, we will offer alternatives.",
-        sources: ["HOW_WE_WORK 3"],
-        handover: true,
-        wizard: null,
-        wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
-      };
+      return done(
+        lang === "de"
+          ? "Unser Team prüft die Verfügbarkeit und antwortet noch am selben Tag. Ist die Wohnung frei, stellst du die Verlängerung meist direkt über deine Buchungsplattform; ist sie belegt, bieten wir dir Alternativen an."
+          : "Our team checks availability and replies the same day. If the flat is free, you can usually request the extension on the platform you booked on; if it is taken, we offer alternatives.",
+        ["HOW_WE_WORK 3.1", "HOW_WE_WORK 3.2"],
+        true
+      );
     }
 
     if (input.optionId === "parking") {
-      return {
-        reply:
-          lang === "de"
-            ? "Guest Communication prüft den Parkplatzkalender. Ist ein Platz frei, reservieren wir ihn mit Ihrer Buchungsnummer und senden einen Zahlungslink (z. B. Kanalblick Garage über Kanalgasse, Stellplatz 17 für Loft 4.1, 15 EUR pro Nacht, Höhenlimit 2,00 m). Die Zufahrtsinfos folgen nach Zahlungseingang."
-            : "Guest Communication checks the parking calendar. If a space is free, we hold it with your reservation number and send a payment link (for example, Kanalblick garage entry from Kanalgasse, space 17 for Loft 4.1, 15 EUR per night, height limit 2.00 m). Access details follow once payment arrives.",
-        sources: ["HOW_WE_WORK 4", "Kanalblick: garage"],
-        handover: true,
-        wizard: null,
-        wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
-      };
+      return done(
+        lang === "de"
+          ? "Am Lindenhof gibt es keine Parkplätze auf dem Grundstück. In der Straße kannst du kostenpflichtig parken (Parkzone 50, Montag bis Samstag von 9 bis 20 Uhr)."
+          : "Lindenhof has no parking on site. There is paid street parking (Parkzone 50, Monday to Saturday 9 to 20).",
+        [SRC_PARKING],
+        false
+      );
     }
 
     // baby_cot_item
-    return {
-      reply:
-        lang === "de"
-          ? "Für Zusatzartikel wie ein Babybett gibt es keine Selbstbedienung. Guest Communication prüft, ob der Artikel im Gebäude vorhanden ist (z. B. Top 7 im Abstellraum im Flur), und beauftragt den Reinigungspartner mit dem Bereitstellen."
-          : "There is no self-service for extra items like a baby cot. Guest Communication checks whether the building has the item (for example, Top 7 keeps a baby cot in the hallway storage room) and schedules the cleaning partner to bring or set it up.",
-      sources: ["HOW_WE_WORK 5", "Top 7: dog and baby cot"],
-      handover: true,
-      wizard: null,
-      wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
-    };
+    return done(
+      lang === "de"
+        ? "Für Zusatzartikel wie ein Babybett gibt es keine Selbstbedienung. Unser Team prüft, ob der Artikel im Gebäude vorhanden ist, und bittet unseren Reinigungspartner, ihn zu bringen."
+        : "There is no self-service for extra items like a baby cot. Our team checks whether the building has the item and asks our cleaning partner to bring it.",
+      ["HOW_WE_WORK 5.1", "HOW_WE_WORK 5.2", "HOW_WE_WORK 5.3"],
+      true
+    );
   }
 
   return {
-    reply:
-      lang === "de"
-        ? "Ich habe Ihre Angaben an mein Team weitergegeben. Wir melden uns in Kürze."
-        : "I have passed your details on to my colleagues, they will get back to you shortly.",
-    sources: ["What the automatic replies answer"],
-    handover: true,
-    wizard: null,
+    ...handoverOnly(lang),
     wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
   };
 }

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
+  findCaseIdWithConversation,
   loadGuestCaseBundle,
   loadUnitWithInheritance,
   type KnowledgeEntry,
@@ -23,7 +24,9 @@ export default async function DemoPage({ searchParams }: DemoPageProps) {
   const params = await searchParams;
   const showQuickPrompts =
     params.demo !== undefined || params.pre !== undefined;
-  const caseId = params.case?.trim().toUpperCase() || "S01";
+  // Unknown ?case= values fall back to S01: loadGuestCaseBundle throws
+  // CaseNotFoundError for unknown ids, which would crash the page.
+  const caseId = findCaseIdWithConversation(params.case ?? "") ?? "S01";
 
   const unit = loadUnitWithInheritance();
   const knowledgeCount = countAiEligibleKnowledge();

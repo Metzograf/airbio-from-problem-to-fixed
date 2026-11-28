@@ -116,9 +116,12 @@ export function DemoChatApp({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const seenTeamMsgIdsRef = useRef<Set<string>>(new Set());
 
-  // Poll /api/live-cases every 2s so replies approved in /company arrive live in /demo
+  // Poll /api/live-cases every 2s so replies approved in /company arrive live in /demo.
+  // The effect only depends on whether a conversation exists, so the interval
+  // starts once and is not torn down and recreated on every new message.
+  const hasConversation = messages.length > 0;
   useEffect(() => {
-    if (messages.length === 0) return;
+    if (!hasConversation) return;
     let active = true;
 
     const poll = async () => {
@@ -146,7 +149,7 @@ export function DemoChatApp({
             ...prev,
             ...fresh.map((m) => ({
               id: m.id,
-              role: "assistant" as const,
+              role: "team" as const,
               text: m.text,
               timestamp: m.timestamp,
               handover: false,
@@ -164,7 +167,7 @@ export function DemoChatApp({
       active = false;
       clearInterval(interval);
     };
-  }, [messages.length]);
+  }, [hasConversation]);
   const [inputText, setInputText] = useState("");
   const [pendingImage, setPendingImage] = useState<PendingImage | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -428,6 +431,16 @@ export function DemoChatApp({
         }),
       });
 
+      // Check 413 before parsing: a platform body-size limit can answer with a
+      // non-JSON page, which would otherwise surface as a generic error.
+      if (res.status === 413) {
+        setBanner({
+          tone: "warning",
+          label: "PHOTO TOO LARGE",
+          message: "The photo could not be sent. Please try a smaller photo.",
+        });
+        return;
+      }
       const data = (await res.json()) as ChatApiResponse;
       if (!res.ok) {
         throw new Error(data.error || "CHAT_REQUEST_FAILED");

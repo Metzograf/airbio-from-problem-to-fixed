@@ -12,7 +12,8 @@ import {
 
 export interface DemoChatMessage {
   id: string;
-  role: "user" | "assistant";
+  /** "team" = a message written or approved by a person in /company. */
+  role: "user" | "assistant" | "team";
   text: string;
   imageDataUrl?: string;
   sources?: string[];
@@ -33,10 +34,15 @@ interface MessageThreadProps {
   onWizardSkip: () => void;
 }
 
-const HIDDEN_META_SOURCES = new Set([
-  "HOW_WE_WORK",
-  "What the automatic replies answer",
-]);
+const HIDDEN_META_SOURCES = new Set(["What the automatic replies answer"]);
+
+/**
+ * Sources stay in the API response and in /company, but internal process
+ * references (HOW_WE_WORK sections) are not shown to guests.
+ */
+function isGuestVisibleSource(source: string): boolean {
+  return !HIDDEN_META_SOURCES.has(source) && !source.startsWith("HOW_WE_WORK");
+}
 
 export function MessageThread({
   messages,
@@ -103,8 +109,9 @@ export function MessageThread({
 
           {messages.map((msg) => {
             const isUser = msg.role === "user";
+            const isTeam = msg.role === "team";
             const visibleSources = (msg.sources ?? []).filter(
-              (s) => !HIDDEN_META_SOURCES.has(s)
+              isGuestVisibleSource
             );
 
             return (
@@ -120,7 +127,9 @@ export function MessageThread({
                     "min-w-0 max-w-[85%] break-words rounded-[var(--radius-card)] px-4 py-3 text-[15px] leading-[1.5]",
                     isUser
                       ? "rounded-br-[var(--radius-md)] bg-inverse text-fg-inverse"
-                      : "rounded-bl-[var(--radius-md)] bg-bg-secondary text-fg",
+                      : isTeam
+                        ? "rounded-bl-[var(--radius-md)] border border-divider bg-bg-raised text-fg"
+                        : "rounded-bl-[var(--radius-md)] bg-bg-secondary text-fg",
                   ].join(" ")}
                 >
                   {msg.imageDataUrl ? (
@@ -169,7 +178,11 @@ export function MessageThread({
                 </div>
 
                 <span className="px-1 font-mono text-label-s uppercase tabular-nums text-fg-muted">
-                  {isUser ? msg.timestamp : `ARBIO · ${msg.timestamp}`}
+                  {isUser
+                    ? msg.timestamp
+                    : isTeam
+                      ? `ARBIO TEAM · ${msg.timestamp}`
+                      : `ARBIO · ${msg.timestamp}`}
                 </span>
               </div>
             );
