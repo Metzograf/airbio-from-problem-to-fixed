@@ -1,6 +1,6 @@
 export { Badge } from "./Badge";
 export type { BadgeProps, BadgeVariant, StatusTone } from "./Badge";
-export { Button } from "./Button";
+export { Button, buttonClasses } from "./Button";
 export type { ButtonProps, ButtonSize, ButtonVariant } from "./Button";
 export { Card } from "./Card";
 export type { CardDensity, CardProps, CardSurface } from "./Card";

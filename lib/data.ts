@@ -102,7 +102,15 @@ export interface PropertyLayerRecord {
   };
   houseRules?: {
     checkOutTime?: string;
-  };
+    checkOutInstructions?: Array<{ name: string; description: string }> | null;
+    garbageDisposal?: {
+      collectionSchedule?: string | null;
+      wasteSeparationInfo?: string | null;
+      trashLocationInstructions?: Array<{ name: string; description: string }> | null;
+    } | null;
+    fireSafetyInstructions?: Array<{ name: string; description: string }> | null;
+    firstAidInstructions?: Array<{ name: string; description: string }> | null;
+  } | null;
   operationalInfo?: {
     notes?: string | null;
     faqs?: Array<{ title: string; description: string; category: string }>;
@@ -149,6 +157,23 @@ export interface UnitRecord {
   accessInfo: {
     checkInSteps: CheckInStep[];
   };
+  equipmentAndAmenities?: UnitEquipmentItem[];
+}
+
+export interface UnitEquipmentItem {
+  resourceId: string;
+  type: string;
+  name: string;
+  description: string | null;
+  location: string | null;
+  brand: string | null;
+  model: string | null;
+  status: string;
+  statusNote: string | null;
+  availabilityType: string;
+  isOnDemand: boolean;
+  notes: string | null;
+  suppressed: boolean;
 }
 
 export interface ResolvedUnit extends UnitRecord {
@@ -256,6 +281,12 @@ export interface PersonOnDuty {
   languages: string[];
   contacts: Array<{ type: string; value: string }>;
   dutyWindow: "now" | "later_today" | "on_call" | "emergency_surcharge";
+  /**
+   * "central": team works remotely for Germany and Austria (Guest Communication,
+   * Central Ops, Guest Experience, FinOps). "local": on-site partner or local
+   * team, only valid for units in `city`.
+   */
+  coverage?: "central" | "local";
 }
 
 export interface SituationEvent {
@@ -308,21 +339,50 @@ export interface GuestCaseBundle {
   knowledge: KnowledgeEntry[];
 }
 
-export interface S01CaseContext {
+export interface HowWeWorkSection {
+  /** "Rules", "1" ... "11", or "Not covered here". */
+  id: string;
+  /** Canonical citation, e.g. "HOW_WE_WORK 7" or "HOW_WE_WORK Rules". */
+  citation: string;
+  /** Heading text without the leading "## ". */
+  heading: string;
+  /** Number of numbered steps; "HOW_WE_WORK 7.2" is valid when 2 <= stepCount. */
+  stepCount: number;
+  /** Bold rule names (only in the general rules section), e.g. "When a case is done". */
+  ruleNames: string[];
+  /** Full section markdown including the heading. */
+  markdown: string;
+}
+
+export interface CaseContextForInterpret {
+  caseId: string;
+  title: string;
+  whatIsGoingOn: string;
   now: string;
   reservation: Reservation;
   unit: ResolvedUnit;
   conversation: Conversation;
+  /**
+   * All knowledge entries linked to the unit or its building, property, city.
+   * Includes entries that are not AI-eligible or not published: the
+   * interpretation is agent-facing and annotates each entry's status.
+   */
   knowledge: KnowledgeEntry[];
   openRepairs: CleaningOrRepairJob[];
   recentRepairs: CleaningOrRepairJob[];
   peopleOnDuty: PersonOnDuty[];
-  howWeWorkSections: {
-    generalRules: string;
-    section7: string;
-    section11: string;
+  howWeWork: {
+    /** "Rules that hold for most cases" (always included). */
+    general: HowWeWorkSection;
+    /** Case-relevant numbered sections (and "Not covered here" when relevant). */
+    sections: HowWeWorkSection[];
+    /** Every section of HOW_WE_WORK.md, used to verify citations. */
+    all: HowWeWorkSection[];
   };
 }
+
+/** @deprecated Use CaseContextForInterpret. Kept as an alias for compatibility. */
+export type S01CaseContext = CaseContextForInterpret;
 
 // --- Loaders ---
 
@@ -392,8 +452,20 @@ export function loadConversation(reservationId: string = S01_RESERVATION_ID): Co
   return found;
 }
 
-export function loadLinkedKnowledge(unit: ResolvedUnit): KnowledgeEntry[] {
-  const entries = readJsonFile<KnowledgeEntry[]>("knowledge.json");
+/**
+ * True when the automatic reply may use the entry: published and marked
+ * AI eligible (knowledge entry "What the automatic replies answer").
+ */
+export function isAiUsableKnowledge(entry: KnowledgeEntry): boolean {
+  return entry.status === "published" && entry.aiEligible === true;
+}
+
+export function loadLinkedKnowledge(
+  unit: ResolvedUnit,
+  options: { aiUsableOnly?: boolean } = {}
+): KnowledgeEntry[] {
+  const all = readJsonFile<KnowledgeEntry[]>("knowledge.json");
+  const entries = options.aiUsableOnly ? all.filter(isAiUsableKnowledge) : all;
   const linkedIds = new Set(
     [
       unit.resourceId,
@@ -425,12 +497,32 @@ export function loadUnitRepairs(unitId: string = S01_UNIT_ID): {
   return { openRepairs, recentRepairs };
 }
 
+/** Teams that work remotely for Germany and Austria (not tied to a city). */
+const CENTRAL_TEAM_NAMES = new Set([
+  "guest_comm_de_at",
+  "central_ops",
+  "guest_experience",
+  "finops",
+]);
+
+function teamDisplayName(team: PersonRecord): string {
+  // Machine ids like "guest_comm_de_at" carry their readable name in the
+  // first sentence of the description ("Guest Communication. Answers ...").
+  // The country suffix ("Property Management Germany") is dropped so the
+  // name matches the team keys the UI uses; the roster shows the city.
+  if (team.name.includes("_")) {
+    const firstSentence = team.description.split(".")[0]?.trim();
+    if (firstSentence) return firstSentence.replace(/\s+(Germany|Austria)$/, "");
+  }
+  return team.name;
+}
+
 export function loadPeopleOnDutySaturday(city: string = "Berlin"): PersonOnDuty[] {
   const people = readJsonFile<PersonRecord[]>("people.json");
-  const teamById = new Map<string, string>();
+  const teamById = new Map<string, PersonRecord>();
   for (const record of people) {
     if (record.type === "Team") {
-      teamById.set(record._id, record.name);
+      teamById.set(record._id, record);
     }
   }
 
@@ -442,8 +534,11 @@ export function loadPeopleOnDutySaturday(city: string = "Berlin"): PersonOnDuty[
       continue;
     }
 
+    const team = p.parent ? teamById.get(p.parent) ?? null : null;
+    const isCentral = team ? CENTRAL_TEAM_NAMES.has(team.name) : false;
+
     const personCity = p.attributes?.city ?? null;
-    if (personCity && personCity !== city && personCity !== "Remote") {
+    if (!isCentral && personCity && personCity !== city && personCity !== "Remote") {
       continue;
     }
 
@@ -465,7 +560,7 @@ export function loadPeopleOnDutySaturday(city: string = "Berlin"): PersonOnDuty[
 
     if (lower.includes("weekend emergency")) {
       dutyWindow = "emergency_surcharge";
-    } else if (lower.includes("on call sat 28.11")) {
+    } else if (lower.includes("on call sat 28.11") || lower.includes("on call this weekend")) {
       dutyWindow = "on_call";
     } else if (lower.includes("07:00 to 15:00") || lower.includes("sat 09:00 to 17:00")) {
       dutyWindow = "now";
@@ -473,14 +568,14 @@ export function loadPeopleOnDutySaturday(city: string = "Berlin"): PersonOnDuty[
       dutyWindow = "now";
     } else if (lower.includes("late shift 15:00 to 23:00") || lower.includes("night phone 23:00")) {
       dutyWindow = "later_today";
-    } else if (lower.includes("sat")) {
+    } else if (lower.includes("sat") || lower === "weekends") {
       dutyWindow = "now";
     }
 
     if (!dutyWindow) continue;
 
-    const teamName = p.parent
-      ? teamById.get(p.parent) ?? p.description
+    const teamName = team
+      ? teamDisplayName(team)
       : p.type === "Technician"
         ? "External Technician"
         : p.description;
@@ -496,33 +591,281 @@ export function loadPeopleOnDutySaturday(city: string = "Berlin"): PersonOnDuty[
       languages: p.attributes?.languages ?? [],
       contacts: p.contacts ?? [],
       dutyWindow,
+      coverage: isCentral ? "central" : "local",
     });
   }
 
   return results;
 }
 
-export function loadHowWeWorkSections(): {
-  generalRules: string;
-  section7: string;
-  section11: string;
-} {
-  const md = fs.readFileSync(path.join(ROOT_DIR, "HOW_WE_WORK.md"), "utf8");
+/**
+ * Names and phone numbers of owners and technicians. A guest-facing reply
+ * that contains one of them is not sent (auto-reply leak guard).
+ */
+export function loadInternalTermsForGuestReplies(): string[] {
+  const people = readJsonFile<PersonRecord[]>("people.json");
+  const terms = new Set<string>();
+  for (const p of people) {
+    if (p.type !== "Owner" && p.type !== "Technician") continue;
+    terms.add(p.name);
+    for (const c of p.contacts ?? []) {
+      if (c.type === "phone" && c.value) terms.add(c.value);
+    }
+    if (p.type === "Owner" && !/\b(GmbH|AG|KG|Ltd)\b/.test(p.name)) {
+      const surname = p.name.trim().split(/\s+/).pop();
+      if (surname) {
+        terms.add(`Herr ${surname}`);
+        terms.add(`Frau ${surname}`);
+      }
+    }
+    const contact = /Contact person ((?:Frau|Herr) [\p{L}-]+)/u.exec(p.description ?? "");
+    if (contact) terms.add(contact[1]);
+  }
+  return [...terms];
+}
 
-  const extractSection = (headingPattern: RegExp): string => {
-    const startMatch = headingPattern.exec(md);
-    if (!startMatch) return "";
-    const startIdx = startMatch.index;
-    const rest = md.slice(startIdx + startMatch[0].length);
-    const nextHeading = rest.search(/\n##\s+/);
-    const body = nextHeading === -1 ? rest : rest.slice(0, nextHeading);
-    return `${startMatch[0]}${body}`.trim();
+// --- HOW_WE_WORK: parsing, per-case selection, citation checks ---
+
+export const HOW_WE_WORK_PREFIX = "HOW_WE_WORK";
+
+/** Parses HOW_WE_WORK.md into its "## " sections with exact citation ids. */
+export function loadHowWeWork(): HowWeWorkSection[] {
+  const md = fs.readFileSync(path.join(ROOT_DIR, "HOW_WE_WORK.md"), "utf8");
+  const chunks = md.split(/^## /m).slice(1);
+
+  return chunks.map((chunk) => {
+    const newline = chunk.indexOf("\n");
+    const heading = (newline === -1 ? chunk : chunk.slice(0, newline)).trim();
+    const body = (newline === -1 ? "" : chunk.slice(newline + 1))
+      .replace(/\n-{3,}\s*$/, "")
+      .trim();
+
+    const numbered = /^(\d+)\.\s+/.exec(heading);
+    const id = numbered
+      ? numbered[1]
+      : /^Rules that hold for most cases/i.test(heading)
+        ? "Rules"
+        : heading;
+
+    const stepCount = (body.match(/^\d+\.\s/gm) ?? []).length;
+    const ruleNames = [...body.matchAll(/^- \*\*(.+?)\*\*/gm)].map((m) =>
+      m[1].replace(/\.$/, "").trim()
+    );
+
+    return {
+      id,
+      citation: `${HOW_WE_WORK_PREFIX} ${id}`,
+      heading,
+      stepCount,
+      ruleNames,
+      markdown: `## ${heading}\n\n${body}`.trim(),
+    };
+  });
+}
+
+/**
+ * Keyword triggers per HOW_WE_WORK section. They are matched against the
+ * situation title, its description, the guest conversation and the guest
+ * messages that can still arrive, so a case keeps the same rule set for the
+ * whole replay. Matching is word-bounded and case-insensitive.
+ */
+const HOW_WE_WORK_TRIGGERS: Array<{ id: string; pattern: RegExp }> = [
+  { id: "1", pattern: /\b(late check-?out|check(?:ing)? out later?|stay until \d{1,2}[:.]\d{2}|later check-?out)\b/i },
+  { id: "2", pattern: /\b(early check-?in|check(?:ing)? in early|come earlier|arrive earlier|earlier arrival|arrive early)\b/i },
+  { id: "3", pattern: /\b(stay longer|one more (?:week|night)|extend(?:ed|ing)?|extension)\b/i },
+  { id: "4", pattern: /\b(parking|park (?:the|a|our|my) car|garage|by car|rental car)\b/i },
+  { id: "5", pattern: /\b(cot|travel cot|baby cot|crib|high chair|washing machine|towels|missing item)\b/i },
+  { id: "6", pattern: /\b(cannot get in|can't get in|locked out|does not open|doesn't open|keypad|key ?box|backup key|door code|smart lock|blinks red)\b/i },
+  { id: "7", pattern: /\b(broken|not working|does not work|doesn't work|out of order|defect(?:ive)?|boiler|gastherme|heating|hot water|cold shower|ice cold|radiators?|smoke detector|beeps?|beeping|mou?ld|leak(?:s|ing)?|repair|technician|F\.?\d{2})\b/i },
+  { id: "8", pattern: /\b(wi-?fi|internet|router|wlan|fritz!?box|vodafone)\b/i },
+  { id: "9", pattern: /\b(not clean|dirty|unclean|stains?)\b/i },
+  { id: "10", pattern: /\b(move to another|another (?:flat|apartment)|relocat\w*|double booking|hotel|move us|moving out)\b/i },
+  { id: "11", pattern: /\b(no heating|heating|hot water|radiators?|no water|power cut|power outage|lift|elevator|house door|whole building|water from the ceiling|central heating)\b/i },
+  { id: "Not covered here", pattern: /\b(bed ?bugs?|bites|pests?|insects?|cockroach(?:es)?|mice|noise|loud|music|party|police|dogs?|pets?)\b/i },
+];
+
+/**
+ * Picks the HOW_WE_WORK sections relevant to a case (by keyword triggers). The general rules are
+ * always returned separately. When no trigger matches, every section is
+ * returned so the model is never left without rules.
+ */
+export function selectHowWeWorkSections(caseText: string): {
+  general: HowWeWorkSection;
+  sections: HowWeWorkSection[];
+  all: HowWeWorkSection[];
+} {
+  const all = loadHowWeWork();
+  const general = all.find((s) => s.id === "Rules");
+  if (!general) {
+    throw new Error("HOW_WE_WORK.md: section 'Rules that hold for most cases' not found");
+  }
+
+  const matchedIds = new Set(
+    HOW_WE_WORK_TRIGGERS.filter((t) => t.pattern.test(caseText)).map((t) => t.id)
+  );
+
+  const others = all.filter((s) => s.id !== "Rules");
+  const matched = others.filter((s) => matchedIds.has(s.id));
+  const sections = matched.length > 0 ? matched : others;
+
+  return { general, sections, all };
+}
+
+export interface CitationSources {
+  howWeWork: HowWeWorkSection[];
+  knowledgeTitles: string[];
+  unit: ResolvedUnit;
+}
+
+export interface CitationCheckResult {
+  valid: boolean;
+  /** Canonical form of the citation(s), joined with "; ". */
+  normalized: string;
+  /** Parts that could not be matched to a source. */
+  invalidParts: string[];
+}
+
+function normalizeWhitespace(value: string): string {
+  return value.replace(/\s+/g, " ").trim();
+}
+
+function stripQuotes(value: string): string {
+  return value.replace(/^["'\u201c\u201e\u2018]+|["'\u201d\u2019]+$/g, "").trim();
+}
+
+/**
+ * Checks that a rule citation names an existing source:
+ * - "HOW_WE_WORK 7" or "HOW_WE_WORK 7.2" (section and step must exist)
+ * - "HOW_WE_WORK Rules" or "HOW_WE_WORK Rules: <bold rule name>"
+ * - "HOW_WE_WORK Not covered here"
+ * - the exact title of a knowledge entry passed in `knowledgeTitles`
+ * - "Operational notes: <unit|building|property|city> (<resourceId>)" for a
+ *   layer of this unit that has notes
+ * Several citations may be separated by ";".
+ */
+export function checkRuleCitation(rule: string, sources: CitationSources): CitationCheckResult {
+  // Split on ";" always, and on "," / " and " only right before another
+  // "HOW_WE_WORK" (knowledge titles and rule names contain commas).
+  const parts = rule
+    .split(";")
+    .flatMap((p) => p.split(/\s*,\s*(?=HOW[_ ]WE[_ ]WORK\b)|\s+and\s+(?=HOW[_ ]WE[_ ]WORK\b)/i))
+    .map((p) => stripQuotes(normalizeWhitespace(p)))
+    .filter(Boolean);
+
+  const normalized: string[] = [];
+  const invalidParts: string[] = [];
+
+  const sectionById = new Map(sources.howWeWork.map((s) => [s.id.toLowerCase(), s]));
+  const titleByLower = new Map(
+    sources.knowledgeTitles.map((t) => [normalizeWhitespace(t).toLowerCase(), t])
+  );
+  const layers: Record<string, { resourceId: string; hasNotes: boolean } | null> = {
+    unit: { resourceId: sources.unit.resourceId, hasNotes: Boolean(sources.unit.operationalInfo?.notes) },
+    building: sources.unit.hierarchy.building
+      ? {
+          resourceId: sources.unit.hierarchy.building.resourceId,
+          hasNotes: Boolean(sources.unit.hierarchy.building.operationalInfo?.notes),
+        }
+      : null,
+    property: sources.unit.hierarchy.property
+      ? {
+          resourceId: sources.unit.hierarchy.property.resourceId,
+          hasNotes: Boolean(sources.unit.hierarchy.property.operationalInfo?.notes),
+        }
+      : null,
+    city: sources.unit.hierarchy.city
+      ? {
+          resourceId: sources.unit.hierarchy.city.resourceId,
+          hasNotes: Boolean(sources.unit.hierarchy.city.operationalInfo?.notes),
+        }
+      : null,
   };
 
+  for (const part of parts) {
+    const hww = /^HOW[_ ]WE[_ ]WORK\s*(?:§|section)?\s*(.+)$/i.exec(part);
+    if (hww) {
+      // "HOW_WE_WORK 7.2 (Template 7)" -> drop a trailing parenthetical.
+      const ref = hww[1].replace(/\s*\([^)]*\)\s*$/, "").trim();
+
+      // "7", "7.2", "7.2 and 7.3", "7.2, 7.3", optionally ": <section heading>".
+      const list =
+        /^(\d+(?:\.\d+)?(?:\s*(?:,|\band\b|&|\/)\s*\d+(?:\.\d+)?)*)\s*(?:[:\-\u2013\u2014]\s*(.+))?$/i.exec(ref);
+      if (list) {
+        const refs = list[1].split(/\s*(?:,|\band\b|&|\/)\s*/i).filter(Boolean);
+        const headingText = list[2] ? stripQuotes(list[2]).replace(/[.:]$/, "").toLowerCase() : null;
+        const resolved: string[] = [];
+        let ok = true;
+        for (const r of refs) {
+          const [sectionId, stepText] = r.split(".");
+          const section = sectionById.get(sectionId);
+          const step = stepText ? Number(stepText) : null;
+          if (!section || (step !== null && !(step >= 1 && step <= section.stepCount))) {
+            ok = false;
+            break;
+          }
+          if (headingText) {
+            const title = section.heading.replace(/^\d+\.\s*/, "").toLowerCase();
+            const matches =
+              headingText.length >= 4 && (title.includes(headingText) || headingText.includes(title));
+            if (!matches) {
+              ok = false;
+              break;
+            }
+          }
+          resolved.push(`${HOW_WE_WORK_PREFIX} ${sectionId}${step !== null ? `.${step}` : ""}`);
+        }
+        if (ok && resolved.length > 0) normalized.push(...resolved);
+        else invalidParts.push(part);
+        continue;
+      }
+
+      const rules = /^(?:general\s+)?rules(?:\s+that hold for most cases)?(?:\s*[:\-\u2013\u2014]\s*(.+))?$/i.exec(ref);
+      if (rules) {
+        const general = sectionById.get("rules");
+        const name = rules[1] ? stripQuotes(rules[1]).replace(/\.$/, "").toLowerCase() : null;
+        if (!general) {
+          invalidParts.push(part);
+        } else if (!name) {
+          normalized.push(`${HOW_WE_WORK_PREFIX} Rules`);
+        } else {
+          const canonical = general.ruleNames.find((r) => r.toLowerCase() === name);
+          if (canonical) normalized.push(`${HOW_WE_WORK_PREFIX} Rules: ${canonical}`);
+          else invalidParts.push(part);
+        }
+        continue;
+      }
+
+      const named = sectionById.get(ref.toLowerCase());
+      if (named && !/^\d+$/.test(named.id)) {
+        normalized.push(named.citation);
+        continue;
+      }
+      invalidParts.push(part);
+      continue;
+    }
+
+    const title = titleByLower.get(part.toLowerCase());
+    if (title) {
+      normalized.push(title);
+      continue;
+    }
+
+    const notes = /^Operational notes:\s*(unit|building|property|city)\s*\(([a-z]{3}-[0-9a-f]+)\)$/i.exec(part);
+    if (notes) {
+      const layer = layers[notes[1].toLowerCase()];
+      if (layer && layer.resourceId === notes[2] && layer.hasNotes) {
+        normalized.push(`Operational notes: ${notes[1].toLowerCase()} (${layer.resourceId})`);
+        continue;
+      }
+    }
+
+    invalidParts.push(part);
+  }
+
   return {
-    generalRules: extractSection(/^## Rules that hold for most cases/m),
-    section7: extractSection(/^## 7\. Something in the flat is broken/m),
-    section11: extractSection(/^## 11\. A building emergency at night or on a weekend/m),
+    valid: parts.length > 0 && invalidParts.length === 0,
+    normalized: normalized.join("; "),
+    invalidParts,
   };
 }
 
@@ -558,6 +901,20 @@ export function listCasesWithConversations(): CaseSummary[] {
   return summaries;
 }
 
+/**
+ * Thrown when a case id names no situation, or a situation without a guest
+ * conversation. Callers must validate ids (see findCaseIdWithConversation)
+ * or pick an explicit default; there is no silent fallback to S01.
+ */
+export class CaseNotFoundError extends Error {
+  readonly caseId: string;
+  constructor(caseId: string, detail: string) {
+    super(`Case not found: ${caseId} (${detail})`);
+    this.name = "CaseNotFoundError";
+    this.caseId = caseId;
+  }
+}
+
 function resolveSituation(caseId: string): {
   situation: SituationRecord;
   reservationId: string;
@@ -568,12 +925,16 @@ function resolveSituation(caseId: string): {
   const convByRsv = new Map(conversations.map((c) => [c.reservationResourceId, c]));
 
   const normalized = caseId.trim().toUpperCase();
-  const situation =
-    situations.find((s) => s.id.toUpperCase() === normalized) ?? situations[0];
+  const situation = situations.find((s) => s.id.toUpperCase() === normalized);
+  if (!situation) {
+    throw new CaseNotFoundError(caseId, "unknown case id");
+  }
 
   const rsvIds = situation.refs?.reservationResourceIds ?? [];
-  const reservationId =
-    rsvIds.find((id) => convByRsv.has(id)) ?? S01_RESERVATION_ID;
+  const reservationId = rsvIds.find((id) => convByRsv.has(id));
+  if (!reservationId) {
+    throw new CaseNotFoundError(caseId, "case has no guest conversation");
+  }
   const reservation = loadReservation(reservationId);
   const unitId =
     situation.refs?.unitResourceIds?.[0] ?? reservation.unitResourceId;
@@ -675,17 +1036,47 @@ export function loadGuestCaseBundle(
   };
 }
 
-export function loadCaseContextForInterpret(caseId: string = "S01"): S01CaseContext {
-  const { reservationId, unitId } = resolveSituation(caseId);
+/**
+ * Returns the canonical situation id (e.g. "S03") when the case exists and
+ * has a guest conversation, otherwise null. Unlike the internal resolver it
+ * never falls back to S01.
+ */
+export function findCaseIdWithConversation(caseId: string): string | null {
+  const normalized = caseId.trim().toUpperCase();
+  const match = listCasesWithConversations().find((c) => c.id.toUpperCase() === normalized);
+  return match ? match.id : null;
+}
+
+export function loadCaseContextForInterpret(
+  caseId: string = "S01",
+  extraCaseText: string[] = []
+): CaseContextForInterpret {
+  const { situation, reservationId, unitId } = resolveSituation(caseId);
   const reservation = loadReservation(reservationId);
   const unit = loadUnitWithInheritance(unitId);
   const conversation = loadConversation(reservationId);
   const knowledge = loadLinkedKnowledge(unit);
   const { openRepairs, recentRepairs } = loadUnitRepairs(unitId);
   const peopleOnDuty = loadPeopleOnDutySaturday(unit.inherited.cityName);
-  const howWeWorkSections = loadHowWeWorkSections();
+
+  const caseText = [
+    situation.title,
+    situation.whatIsGoingOn,
+    // Automated messages (booking confirmation, check-in guide with door and
+    // wifi details) would match almost every section, so only human and
+    // guest messages count.
+    ...conversation.messages.filter((m) => !m.isAutomation).map((m) => m.body),
+    ...(situation.whatCanStillHappen ?? [])
+      .filter((ev) => ev.kind === "guest_message")
+      .map((ev) => ev.text),
+    ...extraCaseText,
+  ].join("\n");
+  const howWeWork = selectHowWeWorkSections(caseText);
 
   return {
+    caseId: situation.id,
+    title: situation.title,
+    whatIsGoingOn: situation.whatIsGoingOn,
     now: FIXED_NOW_ISO,
     reservation,
     unit,
@@ -694,10 +1085,6 @@ export function loadCaseContextForInterpret(caseId: string = "S01"): S01CaseCont
     openRepairs,
     recentRepairs,
     peopleOnDuty,
-    howWeWorkSections,
+    howWeWork,
   };
-}
-
-export function loadS01Context(): S01CaseContext {
-  return loadCaseContextForInterpret("S01");
 }

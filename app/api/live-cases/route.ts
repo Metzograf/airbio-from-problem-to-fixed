@@ -12,11 +12,19 @@ import {
   updateLiveTicketStatus,
 } from "@/lib/live-demo-store";
 
+/*
+ * Live demo case API. One in-memory case shared by everyone who can reach this
+ * route (no authentication, no persistence; see lib/live-demo-store.ts). On a
+ * serverless host each instance holds its own copy, so state can differ or
+ * vanish between requests. Demo use only.
+ */
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const ActionSchema = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("reset") }),
+  // Explicit action is required. `ifUpdatedAt` (optional) makes the reset
+  // conditional on the case not having changed since the caller last saw it.
+  z.object({ action: z.literal("reset"), ifUpdatedAt: z.string().optional() }),
   z.object({ action: z.literal("generate_plan") }),
   z.object({ action: z.literal("approve_dispatch") }),
   z.object({
@@ -61,9 +69,19 @@ export async function POST(request: Request) {
 
     const data = parsed.data;
     switch (data.action) {
-      case "reset":
-        resetLiveCase();
+      case "reset": {
+        const didReset = resetLiveCase(data.ifUpdatedAt);
+        if (!didReset) {
+          return NextResponse.json(
+            {
+              error: "Live case changed since it was loaded. Reload before resetting.",
+              liveCase: getLiveCase(),
+            },
+            { status: 409 }
+          );
+        }
         return NextResponse.json({ liveCase: null });
+      }
       case "generate_plan":
         return NextResponse.json({ liveCase: generateLivePlanManually() });
       case "approve_dispatch":

@@ -1,9 +1,17 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import type { CaseSummary, ConversationMessage } from "@/lib/data";
+import type { CaseInterpretation, TaskItem } from "@/lib/schemas";
 import type {
   LiveCaseState,
   LivePendingGuestDraft,
@@ -13,6 +21,8 @@ import {
   approveAllTicketsDispatch,
   approveGuestUpdateDraft,
   dismissGuestUpdateDraft,
+  getCaseStoreState,
+  recordCaseInterpretation,
   submitDepartmentReply,
   updateTicketStatusInStore,
   useCaseStore,
@@ -27,6 +37,7 @@ import {
 import {
   Badge,
   Button,
+  buttonClasses,
   Card,
   ChannelBadge,
   GUEST_ROADMAP_STEPS,
@@ -57,25 +68,45 @@ const STATUS_BADGE_MAP: Record<
   done: { label: "DONE", tone: "done" },
 };
 
-const QUICK_REPLIES_BY_TEAM: Record<ArbioTeam, string[]> = {
+/**
+ * Preset department updates for the S01 heating case only. Every line restates
+ * a fact from data/ (events, people.json, unit notes) or HOW_WE_WORK; nothing
+ * beyond that. Other cases get no presets, because a preset written for one
+ * case would put wrong facts into another.
+ * Guest Experience is Mon–Fri only (people.json), so it has no Saturday preset.
+ */
+const S01_CASE_ID = "S01";
+const S01_UNIT_NAME = "Lindenhof Loft 31";
+const S01_QUICK_REPLIES_BY_TEAM: Record<ArbioTeam, string[]> = {
   "Property Management": [
-    "Delivered second portable heater to Loft 31.",
-    "Haustechnik Kowalczyk confirmed 16:00 today (180 EUR weekend surcharge).",
-    "Ignition electrode broken, part arrives Monday. Backup flat ready at 17:30.",
+    "Haustechnik Kowalczyk can come today at 16:00 with the weekend surcharge (180 EUR call-out plus hours), or Monday 08:00 at the normal rate.",
+    "Ignition electrode broken, part arrives Monday. No safe temporary fix.",
+    "Owner out of office until Monday 30 November. Owner wants a call before any repair over 300 EUR.",
   ],
-  "Central Ops": [
-    "Backup apartment in Berlin held and ready for move-in at 17:30.",
-    "Relocation completed and new door codes activated.",
-  ],
-  "Guest Communication": [
-    "Confirmed entry window with guest, no entry without approval.",
-  ],
-  "Guest Experience": [
-    "Approved fair partial refund within weekend guidelines.",
-  ],
+  "Central Ops": ["Availability check: no free Berlin unit for tonight."],
+  "Guest Communication": [],
+  "Guest Experience": [],
 };
 
-function SeverityDot({ severity }: { severity: "urgent" | "high" | "medium" | "low" }) {
+type Severity = CaseInterpretation["severity"];
+
+/**
+ * Severity dot. `null` means no triage exists yet: situations.json carries no
+ * priority, so severity only comes from a case interpretation (or the live
+ * case object). Without one the dot is an empty ring, not an invented level.
+ */
+function SeverityDot({ severity }: { severity: Severity | null }) {
+  if (!severity) {
+    return (
+      <span
+        role="img"
+        aria-label="Triage pending"
+        title="Triage pending"
+        className="inline-block h-2.5 w-2.5 shrink-0 rounded-full border border-[var(--divider-strong)] bg-bg"
+      />
+    );
+  }
+
   const colorClass =
     severity === "urgent"
       ? "bg-[var(--status-urgent-fg)]"
@@ -85,28 +116,41 @@ function SeverityDot({ severity }: { severity: "urgent" | "high" | "medium" | "l
 
   return (
     <span
-      aria-label={severity}
+      role="img"
+      aria-label={`Severity ${severity}`}
       title={severity.toUpperCase()}
       className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${colorClass}`}
     />
   );
 }
 
+function SeverityBadge({ severity }: { severity: Severity | null }) {
+  if (!severity) {
+    return <Badge variant="neutral">TRIAGE PENDING</Badge>;
+  }
+  return (
+    <Badge variant="status" status={severity}>
+      {severity}
+    </Badge>
+  );
+}
+
 function CollapsibleSubTicket({
   ticket,
   dispatchApproved,
+  presets,
   onSetStatus,
   onSubmitReply,
 }: {
   ticket: ParallelTicket;
   dispatchApproved: boolean;
+  presets: string[];
   onSetStatus: (status: TicketStatus) => void;
   onSubmitReply: (replyText: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [replyText, setReplyText] = useState("");
   const statusMeta = STATUS_BADGE_MAP[ticket.status];
-  const presets = QUICK_REPLIES_BY_TEAM[ticket.team] ?? [];
 
   return (
     <div
@@ -119,6 +163,7 @@ function CollapsibleSubTicket({
       <button
         type="button"
         onClick={() => setExpanded((prev) => !prev)}
+        aria-expanded={expanded}
         className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left cursor-pointer hover:bg-bg-tint rounded-[var(--radius-xl)]"
       >
         <div className="flex min-w-0 items-center gap-2.5">
@@ -127,7 +172,7 @@ function CollapsibleSubTicket({
             <p className="truncate text-sm font-medium text-fg">
               {ticket.title}
             </p>
-            <p className="mt-0.5 font-mono text-label-s uppercase text-fg-muted truncate">
+            <p className="mt-0.5 truncate text-xs leading-4 text-fg-muted">
               {ticket.team} · {ticket.owner} · {ticket.dueLabel}
             </p>
           </div>
@@ -150,7 +195,7 @@ function CollapsibleSubTicket({
           </p>
 
           {ticket.adaptedReason ? (
-            <div className="rounded-[var(--radius-lg)] bg-brand px-3 py-1.5 font-mono text-label-s uppercase text-[var(--text-on-brand)]">
+            <div className="rounded-[var(--radius-lg)] bg-brand px-3 py-1.5 text-xs leading-4 text-[var(--text-on-brand)]">
               {ticket.adaptedReason}
             </div>
           ) : null}
@@ -174,7 +219,7 @@ function CollapsibleSubTicket({
           {dispatchApproved ? (
             <div className="flex flex-col gap-2 rounded-[var(--radius-xl)] bg-bg-secondary p-3">
               <span className="font-mono text-label-s uppercase text-fg-muted">
-                DEPARTMENT UPDATE ({ticket.team})
+                TEAM UPDATE
               </span>
               {presets.length > 0 ? (
                 <div className="flex flex-wrap gap-1.5">
@@ -252,7 +297,12 @@ function PendingGuestDraftItem({
   return (
     <div className="flex flex-col gap-2 rounded-[var(--radius-xl)] border border-[var(--divider-medium)] bg-bg p-3">
       <div className="flex items-center justify-between gap-2">
-        <Badge variant="brand">DRAFT FROM {draft.department}</Badge>
+        <div className="flex min-w-0 items-center gap-2">
+          <Badge variant="brand">GUEST DRAFT</Badge>
+          <span className="truncate text-xs text-fg-subtle">
+            from {draft.department}
+          </span>
+        </div>
         <span className="font-mono text-label-s uppercase text-fg-muted tabular-nums">
           {draft.createdAt}
         </span>
@@ -277,6 +327,523 @@ function PendingGuestDraftItem({
         </Button>
       </div>
     </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Case interpretation (/api/interpret)                                */
+/* ------------------------------------------------------------------ */
+
+type InterpretFetchState =
+  | { state: "loading" }
+  | { state: "unavailable"; reason: string | null }
+  | { state: "error"; reason: string | null };
+
+/**
+ * Request state per case as a small subscribable store (same pattern as
+ * lib/case-store.ts). It lives at module level, so it survives client-side
+ * navigation between /guest and /company, and every mounted instance reads it
+ * through useSyncExternalStore. A request that settles after its component
+ * unmounted still updates whichever instance is mounted now, so "loading"
+ * cannot get stuck. It also stops the auto-request firing twice per case.
+ * A full page reload clears it (and lib/case-store), so the next visit to a
+ * case triggers a new /api/interpret call.
+ */
+const interpretFetchCache = new Map<string, InterpretFetchState>();
+const interpretFetchListeners = new Set<() => void>();
+
+function setInterpretFetchState(
+  caseId: string,
+  next: InterpretFetchState | null
+): void {
+  if (next) interpretFetchCache.set(caseId, next);
+  else interpretFetchCache.delete(caseId);
+  for (const listener of interpretFetchListeners) listener();
+}
+
+function subscribeInterpretFetch(listener: () => void): () => void {
+  interpretFetchListeners.add(listener);
+  return () => {
+    interpretFetchListeners.delete(listener);
+  };
+}
+
+function useInterpretFetchState(
+  caseId: string
+): InterpretFetchState | undefined {
+  return useSyncExternalStore(
+    subscribeInterpretFetch,
+    () => interpretFetchCache.get(caseId),
+    () => undefined
+  );
+}
+
+/**
+ * Calls /api/interpret for one case. Module-level on purpose: it writes to
+ * lib/case-store and the store above, never to component state.
+ */
+async function requestInterpretation(
+  caseId: string,
+  history: ConversationMessage[]
+): Promise<void> {
+  if (interpretFetchCache.get(caseId)?.state === "loading") return;
+  setInterpretFetchState(caseId, { state: "loading" });
+  try {
+    const res = await fetch("/api/interpret", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        caseId,
+        messages: history.map((m) => ({
+          date: m.date,
+          isIncoming: m.isIncoming,
+          isAutomation: m.isAutomation,
+          sentBy: m.sentBy,
+          body: m.body,
+        })),
+      }),
+    });
+    let payload: unknown = null;
+    try {
+      payload = await res.json();
+    } catch {
+      payload = null;
+    }
+    const result = readInterpretPayload(payload, caseId);
+    if (result.kind === "ok") {
+      recordCaseInterpretation(caseId, result.interpretation, result.source);
+      setInterpretFetchState(caseId, null);
+    } else if (
+      res.ok ||
+      (payload as { available?: unknown } | null)?.available === false
+    ) {
+      setInterpretFetchState(caseId, {
+        state: "unavailable",
+        reason: result.reason,
+      });
+    } else {
+      setInterpretFetchState(caseId, {
+        state: "error",
+        reason: result.reason ?? `Request failed with status ${res.status}.`,
+      });
+    }
+  } catch {
+    setInterpretFetchState(caseId, { state: "error", reason: null });
+  }
+}
+
+/** Prefix the interpret route adds to rules that cite no known source. */
+const UNVERIFIED_RULE_PREFIX = "Unverified source:";
+
+const SEVERITIES: readonly Severity[] = ["urgent", "high", "medium", "low"];
+const SCOPES: readonly CaseInterpretation["scope"][] = [
+  "reservation",
+  "unit",
+  "building",
+];
+
+function toStringList(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter(
+        (v): v is string => typeof v === "string" && v.trim().length > 0
+      )
+    : [];
+}
+
+function toTaskList(value: unknown): TaskItem[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((raw): TaskItem[] => {
+    if (!raw || typeof raw !== "object") return [];
+    const t = raw as Record<string, unknown>;
+    if (typeof t.action !== "string" || !t.action.trim()) return [];
+    return [
+      {
+        action: t.action,
+        team: typeof t.team === "string" ? t.team : "",
+        person: typeof t.person === "string" ? t.person : null,
+        dueInMinutes: typeof t.dueInMinutes === "number" ? t.dueInMinutes : 0,
+        rule: typeof t.rule === "string" ? t.rule : "",
+      },
+    ];
+  });
+}
+
+/** Lenient structural check, so schema additions do not blank the panel. */
+function normalizeInterpretation(value: unknown): CaseInterpretation | null {
+  if (!value || typeof value !== "object") return null;
+  const o = value as Record<string, unknown>;
+  if (typeof o.summary !== "string") return null;
+  if (!SEVERITIES.includes(o.severity as Severity)) return null;
+  if (!SCOPES.includes(o.scope as CaseInterpretation["scope"])) return null;
+  return {
+    caseType: typeof o.caseType === "string" ? o.caseType : "",
+    severity: o.severity as Severity,
+    scope: o.scope as CaseInterpretation["scope"],
+    summary: o.summary,
+    alreadyTried: toStringList(o.alreadyTried),
+    escalate: o.escalate === true,
+    escalationReasons: toStringList(o.escalationReasons),
+    missingInfo: toStringList(o.missingInfo),
+    mitigate: toTaskList(o.mitigate),
+    repair: toTaskList(o.repair),
+    guestMessageDraft:
+      typeof o.guestMessageDraft === "string" ? o.guestMessageDraft : "",
+  };
+}
+
+/**
+ * Reads an /api/interpret response defensively. Matches InterpretResponse in
+ * lib/schemas.ts (`available: true` with an interpretation, or
+ * `available: false` with `reason` and a short English `message`) and also
+ * tolerates other "unavailable" flags (`ok:false`, `unavailable:true`,
+ * `status:"unavailable"`, `source:"unavailable"`, or no interpretation).
+ */
+function readInterpretPayload(
+  payload: unknown,
+  caseId: string
+):
+  | {
+      kind: "ok";
+      interpretation: CaseInterpretation;
+      source: "gemini" | "fixture";
+    }
+  | { kind: "unavailable"; reason: string | null } {
+  if (!payload || typeof payload !== "object") {
+    return { kind: "unavailable", reason: null };
+  }
+  const p = payload as Record<string, unknown>;
+  const reason =
+    [p.message, p.reason, p.error].find(
+      (v): v is string => typeof v === "string" && v.trim().length > 0
+    ) ?? null;
+
+  if (
+    p.ok === false ||
+    p.available === false ||
+    p.unavailable === true ||
+    p.status === "unavailable" ||
+    p.source === "unavailable"
+  ) {
+    return { kind: "unavailable", reason };
+  }
+
+  // A response for another case (stale request) is not shown.
+  if (typeof p.caseId === "string" && p.caseId !== caseId) {
+    return { kind: "unavailable", reason: null };
+  }
+
+  const interpretation = normalizeInterpretation(p.interpretation);
+  if (!interpretation) return { kind: "unavailable", reason };
+
+  const source = p.source === "gemini" ? "gemini" : "fixture";
+  // The offline fixture describes S01. Never show it on another case.
+  if (source === "fixture" && caseId !== S01_CASE_ID) {
+    return {
+      kind: "unavailable",
+      reason: "The offline sample interpretation covers S01 only.",
+    };
+  }
+  return { kind: "ok", interpretation, source };
+}
+
+function InterpretationList({
+  label,
+  items,
+  empty,
+}: {
+  label: string;
+  items: string[];
+  empty: string;
+}) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      <span className="font-mono text-label-s uppercase text-fg-muted">
+        {label}
+      </span>
+      {items.length === 0 ? (
+        <p className="text-xs leading-4 text-fg-muted">{empty}</p>
+      ) : (
+        <ul className="flex flex-col gap-1">
+          {items.map((item, idx) => (
+            <li
+              key={`${idx}-${item}`}
+              className="flex items-start gap-2 text-sm leading-[20px] text-fg"
+            >
+              <span
+                aria-hidden="true"
+                className="mt-2 h-1 w-1 shrink-0 rounded-full bg-[var(--text-muted)]"
+              />
+              <span>{item}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function InterpretationPanel({
+  caseId,
+  interpretation,
+  source,
+  fetchState,
+  onRequest,
+  onUseDraft,
+}: {
+  caseId: string;
+  interpretation: CaseInterpretation | null;
+  source: "gemini" | "fixture" | null;
+  fetchState: InterpretFetchState | undefined;
+  onRequest: () => void;
+  onUseDraft: (text: string) => void;
+}) {
+  const [draftText, setDraftText] = useState(
+    interpretation?.guestMessageDraft ?? ""
+  );
+  const [draftMoved, setDraftMoved] = useState(false);
+
+  // Reset the editable draft whenever a new interpretation arrives.
+  useEffect(() => {
+    setDraftText(interpretation?.guestMessageDraft ?? "");
+    setDraftMoved(false);
+  }, [interpretation, caseId]);
+
+  const header = (
+    <div className="flex items-center justify-between gap-2 flex-wrap">
+      <h2 className="font-display text-h3 font-normal text-fg">
+        Case interpretation
+      </h2>
+      {interpretation ? (
+        <Badge variant="neutral">
+          {source === "gemini" ? "GEMINI" : "OFFLINE SAMPLE"}
+        </Badge>
+      ) : null}
+    </div>
+  );
+
+  if (!interpretation) {
+    const state = fetchState?.state;
+    return (
+      <section
+        aria-label="Case interpretation"
+        aria-busy={state === "loading"}
+        className="flex flex-col gap-3 rounded-[var(--radius-card)] bg-bg-secondary p-5"
+      >
+        {header}
+        {state === "loading" ? (
+          <div className="flex items-center gap-2" role="status">
+            <span className="h-1.5 w-1.5 rounded-full bg-[var(--text-muted)] animate-pulse" />
+            <span className="h-1.5 w-1.5 rounded-full bg-[var(--text-muted)] animate-pulse [animation-delay:150ms]" />
+            <span className="h-1.5 w-1.5 rounded-full bg-[var(--text-muted)] animate-pulse [animation-delay:300ms]" />
+            <span className="text-sm text-fg-subtle">
+              Reading the conversation and case data.
+            </span>
+          </div>
+        ) : state === "unavailable" || state === "error" ? (
+          <div className="flex flex-col gap-2">
+            <Badge variant="neutral" className="self-start">
+              UNAVAILABLE
+            </Badge>
+            <p className="text-sm leading-[21px] text-fg-subtle">
+              {state === "unavailable"
+                ? "There is no automated interpretation for this case right now. Triage it from the conversation and HOW_WE_WORK."
+                : "The interpretation could not be loaded. Triage it from the conversation and HOW_WE_WORK, or try again."}
+            </p>
+            {fetchState?.reason ? (
+              <p className="text-xs leading-4 text-fg-muted">
+                {fetchState.reason}
+              </p>
+            ) : null}
+            <div>
+              <Button variant="tertiary" size="sm" onClick={onRequest}>
+                Try again
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <p className="text-sm leading-[21px] text-fg-subtle">
+              No interpretation yet for this case.
+            </p>
+            <Button variant="tertiary" size="sm" onClick={onRequest}>
+              Interpret case
+            </Button>
+          </div>
+        )}
+      </section>
+    );
+  }
+
+  const citations: Array<TaskItem & { track: "bridge" | "repair" }> = [
+    ...interpretation.mitigate.map((t) => ({ ...t, track: "bridge" as const })),
+    ...interpretation.repair.map((t) => ({ ...t, track: "repair" as const })),
+  ];
+
+  return (
+    <section
+      aria-label="Case interpretation"
+      className="flex flex-col gap-4 rounded-[var(--radius-card)] bg-bg-secondary p-5"
+    >
+      {header}
+
+      <div className="flex flex-col gap-1.5">
+        {interpretation.caseType ? (
+          <p className="text-sm font-medium text-fg">
+            {interpretation.caseType}
+          </p>
+        ) : null}
+        <p className="text-sm leading-[21px] text-fg-subtle">
+          {interpretation.summary}
+        </p>
+      </div>
+
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center gap-2">
+            <span className="font-mono text-label-s uppercase text-fg-muted">
+              ESCALATION
+            </span>
+            <Badge
+              variant={interpretation.escalate ? "status" : "neutral"}
+              status="high"
+            >
+              {interpretation.escalate ? "ESCALATE" : "NO ESCALATION"}
+            </Badge>
+          </div>
+          <InterpretationList
+            label="Reasons"
+            items={interpretation.escalationReasons}
+            empty="No escalation reasons given."
+          />
+        </div>
+        <InterpretationList
+          label="Missing info"
+          items={interpretation.missingInfo}
+          empty="Nothing listed as missing."
+        />
+      </div>
+
+      {interpretation.alreadyTried.length > 0 ? (
+        <InterpretationList
+          label="Already tried"
+          items={interpretation.alreadyTried}
+          empty=""
+        />
+      ) : null}
+
+      <div className="flex flex-col gap-2">
+        <span className="font-mono text-label-s uppercase text-fg-muted">
+          Rule citations
+        </span>
+        {citations.length === 0 ? (
+          <p className="text-xs leading-4 text-fg-muted">
+            No actions with cited rules.
+          </p>
+        ) : (
+          <ul className="flex flex-col divide-y divide-[var(--divider-subtle)] rounded-[var(--radius-xl)] bg-bg">
+            {citations.map((task, idx) => {
+              const unverified = task.rule.startsWith(UNVERIFIED_RULE_PREFIX);
+              const ruleText = unverified
+                ? task.rule.slice(UNVERIFIED_RULE_PREFIX.length)
+                : task.rule;
+              // One line per cited source, original casing, so knowledge
+              // titles stay exact (e.g. "Gastherme Vaillant ecoTEC: reset
+              // and error codes; HOW_WE_WORK 7.3" becomes two lines).
+              const sourceParts = ruleText
+                .split(";")
+                .map((part) => part.trim())
+                .filter(Boolean);
+              return (
+                <li
+                  key={`${task.track}-${idx}`}
+                  className="flex flex-col gap-1.5 px-3.5 py-2.5"
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex min-w-0 items-start gap-2">
+                      <TrackLabel track={task.track} className="shrink-0" />
+                      <p className="min-w-0 text-sm leading-[20px] text-fg">
+                        {task.action}
+                      </p>
+                    </div>
+                    {sourceParts.length === 0 ? (
+                      <Badge variant="status" status="high" className="shrink-0">
+                        NO SOURCE
+                      </Badge>
+                    ) : unverified ? (
+                      <Badge variant="status" status="high" className="shrink-0">
+                        UNVERIFIED
+                      </Badge>
+                    ) : null}
+                  </div>
+                  {sourceParts.length > 0 ? (
+                    <ul className="flex flex-col gap-0.5">
+                      {sourceParts.map((part, partIdx) => (
+                        <li
+                          key={`${partIdx}-${part}`}
+                          className={[
+                            "break-words text-xs leading-4",
+                            unverified
+                              ? "text-[var(--status-high-fg)]"
+                              : "text-fg-muted",
+                          ].join(" ")}
+                        >
+                          {unverified ? "Unverified source: " : "Source: "}
+                          {part}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                  {task.team || task.person ? (
+                    <p className="text-xs leading-4 text-fg-muted">
+                      {[task.team, task.person].filter(Boolean).join(" · ")}
+                    </p>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+
+      {interpretation.guestMessageDraft.trim() ? (
+        <div className="flex flex-col gap-2 rounded-[var(--radius-xl)] border border-[var(--divider-medium)] bg-bg p-3">
+          <div className="flex items-center justify-between gap-2">
+            <Badge variant="brand">GUEST DRAFT</Badge>
+            <span className="font-mono text-label-s uppercase text-fg-muted">
+              NOT SENT
+            </span>
+          </div>
+          <textarea
+            rows={4}
+            value={draftText}
+            onChange={(e) => {
+              setDraftText(e.target.value);
+              setDraftMoved(false);
+            }}
+            aria-label="Guest message draft"
+            className="w-full rounded-[var(--radius-lg)] border border-divider bg-bg-secondary p-2 text-sm leading-5 text-fg focus:border-[var(--divider-strong)] focus:bg-bg focus:outline-none"
+          />
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <p className="text-xs leading-4 text-fg-muted">
+              {draftMoved
+                ? "Draft is in the reply box. Review it there and send it yourself."
+                : "Suggested draft. Nothing reaches the guest until you send it from the reply box."}
+            </p>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={!draftText.trim()}
+              onClick={() => {
+                onUseDraft(draftText.trim());
+                setDraftMoved(true);
+              }}
+            >
+              Use as reply
+            </Button>
+          </div>
+        </div>
+      ) : null}
+    </section>
   );
 }
 
@@ -337,6 +904,26 @@ export function CompanyInboxWorkspace({
       ),
     [selectedCaseId, caseTitle, whatIsGoingOn, guestFirstName, unitName]
   );
+
+  // Case interpretation request state (predefined mode only; the live case
+  // from /demo has no case id in data/ to interpret against).
+  const replyInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const interpretFetchState = useInterpretFetchState(selectedCaseId);
+
+  // Interpret the selected case once per session if nothing is stored yet.
+  // The guest view stores an interpretation after handover; this covers cases
+  // opened directly in the company view.
+  useEffect(() => {
+    if (mode !== "predefined") return;
+    if (storedPre.interpretation) return;
+    if (interpretFetchCache.has(selectedCaseId)) return;
+    void requestInterpretation(selectedCaseId, initialPredefinedMessages);
+  }, [mode, selectedCaseId, storedPre.interpretation, initialPredefinedMessages]);
+
+  function handleUseInterpretationDraft(text: string) {
+    setDirectChatInput(text);
+    replyInputRef.current?.focus();
+  }
 
   // Sync predefined messages when switching cases
   useEffect(() => {
@@ -404,8 +991,17 @@ export function CompanyInboxWorkspace({
     mode === "live"
       ? (liveCase?.pendingGuestUpdates ?? [])
       : storedPre.pendingGuestUpdates;
-  const activeSeverity =
-    mode === "live" ? (liveCase?.severity ?? "urgent") : blueprint.severity;
+  // Severity: situations.json has no priority field, so it is never derived
+  // from the case id. Predefined cases use the stored interpretation; the live
+  // case uses the severity its store reports. Otherwise: triage pending.
+  const activeSeverity: Severity | null =
+    mode === "live"
+      ? (liveCase?.severity ?? null)
+      : (storedPre.interpretation?.severity ?? null);
+  const presetsEnabled =
+    mode === "live"
+      ? liveCase?.unitName === S01_UNIT_NAME
+      : selectedCaseId === S01_CASE_ID;
   const activePatternLabel =
     mode === "live"
       ? (liveCase?.patternLabel ?? "Incoming Guest Case")
@@ -468,10 +1064,22 @@ export function CompanyInboxWorkspace({
     if (mode === "live") {
       void postLiveAction({ action: "generate_plan" });
     } else {
+      // Times come from the case conversation in data/, not fixed S01 values:
+      // first guest message today = reported, latest team message = updated.
+      const todays = initialPredefinedMessages.filter((m) =>
+        m.date.startsWith("2026-11-28")
+      );
+      const firstGuest = todays.find((m) => m.isIncoming);
+      const lastTeam = [...todays]
+        .reverse()
+        .find((m) => !m.isIncoming && !m.isAutomation);
+      const reportedTime = firstGuest
+        ? firstGuest.date.slice(11, 16)
+        : (todays[0]?.date.slice(11, 16) ?? "");
       const initialProgress: GuestProgressState = {
         ...blueprint.initialProgress,
-        reportedTime: "07:48",
-        lastUpdatedAt: "09:04",
+        reportedTime,
+        lastUpdatedAt: lastTeam ? lastTeam.date.slice(11, 16) : reportedTime,
       };
       activateParallelPlan(
         selectedCaseId,
@@ -596,12 +1204,10 @@ export function CompanyInboxWorkspace({
                 <div className="flex max-h-[340px] flex-col gap-1 overflow-y-auto pr-0.5">
                   {cases.map((c) => {
                     const isSelected = c.id === selectedCaseId;
-                    const sev: "urgent" | "high" | "medium" =
-                      c.id === "S01" || c.id === "S03" || c.id === "S11"
-                        ? "urgent"
-                        : c.id === "S02" || c.id === "S04" || c.id === "S09"
-                          ? "high"
-                          : "medium";
+                    const sev: Severity | null = isSelected
+                      ? activeSeverity
+                      : (getCaseStoreState(c.id).interpretation?.severity ??
+                        null);
                     return (
                       <button
                         key={c.id}
@@ -645,7 +1251,11 @@ export function CompanyInboxWorkspace({
             <span>/DEMO</span>
           </Link>
           <Link
-            href={mode === "live" ? "/company?pre=1" : "/company"}
+            href={
+              mode === "live"
+                ? `/company?pre=1&case=${encodeURIComponent(selectedCaseId)}`
+                : "/company"
+            }
             className="flex items-center justify-between rounded-[var(--radius-xl)] border border-divider bg-bg px-3 py-2 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-tint hover:text-fg"
           >
             <span>{mode === "live" ? "PREDEFINED" : "LIVE MODE"}</span>
@@ -719,15 +1329,17 @@ export function CompanyInboxWorkspace({
                 priority, draft sub-tickets, and live chat.
               </p>
               <div className="flex items-center gap-2 pt-2">
-                <Link href="/demo?demo=1">
-                  <Button variant="highlight" size="sm">
-                    Open /demo?demo=1
-                  </Button>
+                <Link
+                  href="/demo?demo=1"
+                  className={buttonClasses({ variant: "highlight", size: "sm" })}
+                >
+                  Open /demo?demo=1
                 </Link>
-                <Link href="/company?pre=1">
-                  <Button variant="tertiary" size="sm">
-                    Open predefined cases
-                  </Button>
+                <Link
+                  href={`/company?pre=1&case=${encodeURIComponent(selectedCaseId)}`}
+                  className={buttonClasses({ variant: "tertiary", size: "sm" })}
+                >
+                  Open predefined cases
                 </Link>
               </div>
             </Card>
@@ -758,9 +1370,7 @@ export function CompanyInboxWorkspace({
                   <ChannelBadge
                     channel={mode === "live" ? "direct" : channelName}
                   />
-                  <Badge variant="status" status={activeSeverity}>
-                    {activeSeverity}
-                  </Badge>
+                  <SeverityBadge severity={activeSeverity} />
                 </div>
               </div>
 
@@ -791,12 +1401,12 @@ export function CompanyInboxWorkspace({
                 </p>
 
                 <div className="flex items-center justify-between gap-2 rounded-[var(--radius-xl)] bg-[var(--color-dark-60)] px-3.5 py-2.5 flex-wrap">
-                  <span className="font-mono text-label-s uppercase opacity-80">
+                  <span className="text-sm leading-[21px] opacity-80">
                     {!activePlanActivated
-                      ? "NEXT STEP: GENERATE SUB-TICKETS"
+                      ? "Next step: generate sub-tickets."
                       : !activeDispatchApproved
-                        ? `${activeTickets.length} SUB-TICKETS READY FOR APPROVAL`
-                        : "DISPATCHED TO DEPARTMENTS"}
+                        ? `${activeTickets.length} sub-tickets ready for approval.`
+                        : "Dispatched to departments."}
                   </span>
                   {!activePlanActivated ? (
                     <Button
@@ -822,6 +1432,23 @@ export function CompanyInboxWorkspace({
                 </div>
               </div>
 
+              {/* Case interpretation from /api/interpret (predefined cases) */}
+              {mode === "predefined" ? (
+                <InterpretationPanel
+                  caseId={selectedCaseId}
+                  interpretation={storedPre.interpretation}
+                  source={storedPre.interpretationSource}
+                  fetchState={interpretFetchState}
+                  onRequest={() =>
+                    void requestInterpretation(
+                      selectedCaseId,
+                      initialPredefinedMessages
+                    )
+                  }
+                  onUseDraft={handleUseInterpretationDraft}
+                />
+              ) : null}
+
               {/* Sub-Tickets List (Collapsible Drafts / Active Tasks) */}
               {activePlanActivated ? (
                 <section className="flex flex-col gap-2.5">
@@ -829,8 +1456,8 @@ export function CompanyInboxWorkspace({
                     <h2 className="font-display text-h3 font-normal text-fg">
                       Sub-tickets ({visibleTickets.length})
                     </h2>
-                    <span className="font-mono text-label-s uppercase text-fg-muted">
-                      CLICK ANY TICKET TO EXPAND OR REPLY
+                    <span className="text-xs leading-4 text-fg-muted">
+                      Select a ticket to expand or reply.
                     </span>
                   </div>
                   {visibleTickets.map((ticket) => (
@@ -838,6 +1465,11 @@ export function CompanyInboxWorkspace({
                       key={ticket.id}
                       ticket={ticket}
                       dispatchApproved={activeDispatchApproved}
+                      presets={
+                        presetsEnabled
+                          ? (S01_QUICK_REPLIES_BY_TEAM[ticket.team] ?? [])
+                          : []
+                      }
                       onSetStatus={(status) =>
                         mode === "live"
                           ? void postLiveAction({
@@ -880,10 +1512,15 @@ export function CompanyInboxWorkspace({
                   </span>
                   <Badge variant={activeProgress ? "brand" : "neutral"}>
                     {activeProgress
-                      ? GUEST_ROADMAP_STEPS[activeProgress.currentStep]
+                      ? `STEP ${Math.min(activeProgress.currentStep + 1, 5)}/5`
                       : "OPEN"}
                   </Badge>
                 </div>
+                {activeProgress ? (
+                  <p className="mt-1 text-xs leading-4 text-fg-subtle">
+                    {GUEST_ROADMAP_STEPS[activeProgress.currentStep]}
+                  </p>
+                ) : null}
                 {activeProgress ? (
                   <div className="mt-3 flex items-center gap-1.5">
                     {GUEST_ROADMAP_STEPS.map((step, idx) => (
@@ -974,7 +1611,9 @@ export function CompanyInboxWorkspace({
               <div className="border-t border-divider bg-bg p-3">
                 <div className="flex items-end gap-2 rounded-[var(--radius-2xl)] border border-[var(--divider-medium)] bg-bg p-1.5 pl-3 focus-within:border-[var(--divider-strong)]">
                   <textarea
+                    ref={replyInputRef}
                     rows={1}
+                    aria-label="Reply to guest"
                     value={directChatInput}
                     onChange={(e) => setDirectChatInput(e.target.value)}
                     onKeyDown={(e) => {

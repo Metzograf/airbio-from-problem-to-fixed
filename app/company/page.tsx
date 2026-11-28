@@ -9,7 +9,12 @@ interface CompanyPageProps {
 export default async function CompanyPage({ searchParams }: CompanyPageProps) {
   const params = await searchParams;
   const cases = listCasesWithConversations();
-  const isPredefined = params.pre !== undefined || params.demo !== undefined;
+  // A requested case always refers to the predefined data set, so `case` alone
+  // also opens predefined mode. Bare /company is the live view fed by /demo.
+  const isPredefined =
+    params.pre !== undefined ||
+    params.demo !== undefined ||
+    params.case !== undefined;
 
   const requested = params.case?.trim().toUpperCase() || "S01";
   const selectedCase = cases.find((c) => c.id === requested) ?? cases[0];

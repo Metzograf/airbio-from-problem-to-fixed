@@ -90,7 +90,9 @@ export function GuestRoadmap({
 
                 {isCurrent && nowCard ? (
                   <div className="mt-2 rounded-xl bg-[var(--bg-highlight)] text-[var(--text-on-brand)] p-4">
-                    <div className="font-mono text-label-s uppercase mb-1">
+                    {/* Eyebrow comes from playbook data and can be a full sentence,
+                        so it is sentence-case body text, not a mono label. */}
+                    <div className="text-xs leading-4 font-medium mb-1">
                       {nowCard.eyebrow ?? "What you can do right now"}
                     </div>
                     <p className="text-sm leading-[21px]">{nowCard.body}</p>

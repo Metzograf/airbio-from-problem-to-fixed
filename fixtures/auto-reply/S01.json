@@ -1,6 +1,6 @@
 [
   {
-    "match": ["worked for some time", "f.28 again", "worked briefly", "cold again", "didn't help", "did not help", "came back", "still cold", "not enough"],
+    "match": ["worked for some time", "f.28 again", "f28 again", "worked briefly", "cold again", "didn't help", "did not help", "came back", "still cold", "not enough"],
     "response": {
       "reply": "Thank you for trying. I have passed this on to my colleagues, they will get back to you shortly.",
       "handover": true,
@@ -23,13 +23,13 @@
       "reply": "Hi Anna, the travel cot is in the cupboard in the hallway. Please let me know if you need anything else.",
       "handover": false,
       "handoverReason": null,
-      "sources": ["reservation.operationalData.guestNotes", "unit.profile"]
+      "sources": ["unit.equipmentAndAmenities.ame-3bb8ad57de10"]
     }
   },
   {
     "match": ["wifi", "wi-fi", "password", "internet"],
     "response": {
-      "reply": "Hi Anna, the wifi network is Lindenhof-31 and the password is Dachboden-3376. The router is on the gallery floor next to the stairs.",
+      "reply": "Hi Anna, the wifi network is Lindenhof-31 and the password is Dachboden-3376. The router is in the gallery, on the floor next to the stairs.",
       "handover": false,
       "handoverReason": null,
       "sources": ["unit.profile.wifiDetails"]
@@ -41,11 +41,11 @@
       "reply": "Hi Anna, check-out is until 11:00. There are no keys to return as your door code stops working automatically at check-out, and you can leave your trash in the courtyard bins.",
       "handover": false,
       "handoverReason": null,
-      "sources": ["property.houseRules.checkOutTime"]
+      "sources": ["property.houseRules.checkOutTime", "property.houseRules.checkOutInstructions"]
     }
   },
   {
-    "match": ["parking", "car", "park"],
+    "match": ["parking", "park the car", "park our car", "park my car", "by car", "garage"],
     "response": {
       "reply": "Hi Anna, there is no parking on site at Lindenhof. Street parking is available in paid zone Parkzone 50 from Monday to Saturday, 09:00 to 20:00.",
       "handover": false,
@@ -56,16 +56,16 @@
   {
     "match": ["trash", "garbage", "bins", "rubbish"],
     "response": {
-      "reply": "Hi Anna, the trash bins are in the courtyard on the right side. Yellow is for packaging, blue for paper, brown for food waste, and black for residual waste.",
+      "reply": "Hi Anna, the trash bins are in the courtyard on the right side, behind the bike stands. Yellow is for packaging, blue for paper, brown for food waste, and black for everything else.",
       "handover": false,
       "handoverReason": null,
-      "sources": ["kne-c8bca49063ac"]
+      "sources": ["kne-c8bca49063ac", "property.houseRules.garbageDisposal"]
     }
   },
   {
-    "match": ["luggage", "bags", "suitcase", "storage"],
+    "match": ["luggage", "bags", "suitcase", "suitcases", "luggage storage"],
     "response": {
-      "reply": "Hi Anna, there is no luggage storage in the building. The nearest options are the lockers at Hauptbahnhof or Bags and More on Kastanienallee, open 09:00 to 20:00.",
+      "reply": "Hi Anna, there is no luggage storage in the building. The nearest options are the lockers at Hauptbahnhof or the shop Bags & More on Kastanienallee, open 09:00 to 20:00.",
       "handover": false,
       "handoverReason": null,
       "sources": ["kne-c8bca49063ac"]

@@ -7,7 +7,7 @@ import type {
   GuestCaseBundle,
   UpcomingGuestMessage,
 } from "@/lib/data";
-import type { AutoReplyObject, InterpretResponse } from "@/lib/schemas";
+import type { AutoReplyObject, CaseInterpretation } from "@/lib/schemas";
 import {
   activateParallelPlan,
   clearCaseStore,
@@ -177,7 +177,7 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
           kind: "handover_divider",
           id: "restored-handover",
           timeIso: storedCase.handover?.time ?? bundle.startClockIso,
-          label: `Handed to the Arbio team · ${parseIsoParts(storedCase.handover?.time ?? bundle.startClockIso).time}`,
+          label: `Handed to team · ${parseIsoParts(storedCase.handover?.time ?? bundle.startClockIso).time}`,
         },
         {
           kind: "message",
@@ -305,15 +305,33 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
         messages: [...fullHistory, lenaMsg],
       }),
     })
-      .then((r) => (r.ok ? (r.json() as Promise<InterpretResponse>) : null))
-      .then((result) => {
-        if (result?.interpretation) {
-          recordCaseInterpretation(
-            bundle.caseId,
-            result.interpretation,
-            result.source
-          );
+      .then((r) => (r.ok ? (r.json() as Promise<unknown>) : null))
+      .then((raw) => {
+        // Record only a real interpretation for this case. An unavailable
+        // response (`available: false`, e.g. no model key for this case)
+        // leaves the store empty; the company view shows a neutral
+        // unavailable state for it. The S01 fixture is never stored for
+        // another case.
+        if (!raw || typeof raw !== "object") return;
+        const result = raw as Record<string, unknown>;
+        if (
+          result.available === false ||
+          result.source === "unavailable" ||
+          !result.interpretation ||
+          typeof result.interpretation !== "object"
+        ) {
+          return;
         }
+        if (typeof result.caseId === "string" && result.caseId !== bundle.caseId) {
+          return;
+        }
+        const source = result.source === "gemini" ? "gemini" : "fixture";
+        if (source === "fixture" && bundle.caseId !== "S01") return;
+        recordCaseInterpretation(
+          bundle.caseId,
+          result.interpretation as CaseInterpretation,
+          source
+        );
       })
       .catch((err) => {
         console.warn("[guest-view] Background /api/interpret failed:", err);
@@ -449,7 +467,7 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
           kind: "handover_divider",
           id: `handover-div-${Date.now()}`,
           timeIso: replyTimeIso,
-          label: `Handed to the Arbio team · ${replyTimeShort}`,
+          label: `Handed to team · ${replyTimeShort}`,
         });
 
         recordHandoverEvent({
@@ -516,7 +534,7 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
     const confirmMsg: ConversationMessage = {
       id: `guest-confirm-${Date.now()}`,
       conversationId: bundle.reservation.resourceId,
-      body: "Confirmed, everything is warm and comfortable now. Thank you for taking care of us.",
+      body: "Confirmed, everything is fine now. Thank you for taking care of this.",
       isIncoming: true,
       isSeen: true,
       status: "sent",
@@ -610,7 +628,7 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
                 <h1 className="font-display text-h3 font-normal text-[var(--text-default)] truncate">
                   {bundle.unit.profile.name}
                 </h1>
-                <p className="font-mono text-label-s uppercase tabular-nums text-[var(--text-muted)] mt-1">
+                <p className="text-xs leading-4 tabular-nums text-[var(--text-muted)] mt-1">
                   {formatStayDates(
                     bundle.reservation.arrivalDate,
                     bundle.reservation.departureDate
@@ -641,11 +659,11 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
                         : "bg-[var(--bg-highlight)] border border-[var(--text-default)]",
                     ].join(" ")}
                   />
-                  <span className="font-mono text-label-s uppercase text-[var(--text-default)] truncate">
+                  <span className="text-xs leading-4 font-medium text-[var(--text-default)] truncate">
                     {activeStepTitle}
                   </span>
                   <span className="font-mono text-label-s uppercase text-[var(--text-muted)] shrink-0">
-                    · STEP {Math.min(activeProgress.currentStep + 1, 5)} OF 5
+                    · STEP {Math.min(activeProgress.currentStep + 1, 5)}/5
                   </span>
                 </div>
                 <span className="font-mono text-label-s uppercase text-[var(--text-subtle)] shrink-0">
@@ -889,10 +907,10 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
                 teams. Updates sync live to the guest card.
               </p>
               <Link
-                href={`/company?case=${encodeURIComponent(bundle.caseId)}`}
+                href={`/company?pre=1&case=${encodeURIComponent(bundle.caseId)}`}
                 className="font-mono text-label-s uppercase text-[var(--text-default)] underline underline-offset-4 hover:opacity-75"
               >
-                Inspect in Company view
+                Open company view
               </Link>
             </div>
           ) : null}
@@ -918,11 +936,16 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
                   {remainingOpEvents.map((ev) => (
                     <SuggestionChip
                       key={ev.id}
-                      meta={ev.label}
+                      meta={ev.timeShort}
                       disabled={isPending}
                       onClick={() => handleTriggerOperationalEvent(ev)}
                     >
-                      {ev.description}
+                      <span className="block font-medium">
+                        {ev.label.replace(/^\d{2}:\d{2}\s*·\s*/, "")}
+                      </span>
+                      <span className="block text-[var(--text-subtle)]">
+                        {ev.description}
+                      </span>
                     </SuggestionChip>
                   ))}
                 </div>

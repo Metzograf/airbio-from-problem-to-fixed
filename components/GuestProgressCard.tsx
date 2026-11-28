@@ -29,7 +29,7 @@ export function GuestProgressCard({
     ...(progress.confirmedTime ? { 4: { time: progress.confirmedTime } } : {}),
   };
 
-  const stepLabel = `STEP ${Math.min(progress.currentStep + 1, 5)} OF 5`;
+  const stepLabel = `STEP ${Math.min(progress.currentStep + 1, 5)}/5`;
 
   return (
     <Card
@@ -41,7 +41,9 @@ export function GuestProgressCard({
       {/* Header: Pattern name + live status badge */}
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
-          <span className="font-mono text-label-s uppercase text-[var(--text-muted)]">
+          {/* Pattern names come from playbook data and can exceed three
+              words, so they render as body text rather than a mono label. */}
+          <span className="text-xs leading-4 font-medium text-[var(--text-default)]">
             {progress.patternLabel}
           </span>
           <p className="text-xs leading-4 text-[var(--text-subtle)] mt-1">
@@ -82,7 +84,7 @@ export function GuestProgressCard({
       {/* Guest-safe parallel steps (zero internal team names, costs, or owner friction) */}
       <div className="border-t border-[var(--divider-subtle)] pt-3 flex flex-col gap-2">
         <span className="font-mono text-label-s uppercase text-[var(--text-muted)]">
-          WHAT IS HAPPENING NOW
+          HAPPENING NOW
         </span>
         <ul className="flex flex-col gap-1.5">
           {progress.guestActiveSteps.map((step) => (

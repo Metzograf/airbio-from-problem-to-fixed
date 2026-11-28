@@ -6,6 +6,38 @@ import {
   type ParallelTicket,
   type TicketStatus,
 } from "@/lib/playbooks";
+import { formatGuestSafeDraft } from "@/lib/guest-safe-draft";
+
+/*
+ * Live demo store: ONE global case shared by /demo (guest phone) and /company.
+ *
+ * Known limitations (deliberate, demo only, no persistence is built):
+ * - The state lives in module memory on `globalThis`. On a serverless host
+ *   (for example Vercel) every instance has its own copy and a cold start
+ *   empties it, so /demo and /company can see different or empty cases. It
+ *   only behaves as one shared case on a single long-running Node process
+ *   (`next dev` / `next start`). Real use needs a shared store (KV / database).
+ * - There is a single case for everyone. Anyone who can reach
+ *   /api/live-cases can read it and reset it. Reset requires the explicit
+ *   `{ action: "reset" }` payload and can be guarded with `ifUpdatedAt`
+ *   (see `resetLiveCase`), but there is no authentication.
+ *
+ * Clock: the scenario is the simulated Saturday 28.11.2026 (SITUATIONS.md
+ * snapshot; the playbooks use that day's rosters from data/people.json).
+ * Displayed times are the real wall-clock HH:MM in Europe/Berlin, so the live
+ * guest sees the time on their own phone, and Guest Communication owners are
+ * picked from the Saturday roster for that hour. `updatedAt` stays a real ISO
+ * timestamp because it is only a machine value for polling and sync.
+ * Only the Guest Communication ticket owners follow the clock. Every other
+ * name in the plan (Sophie Wendt on call, Felix Brandt Sat 09:00 to 17:00,
+ * Haustechnik Kowalczyk, Guest Experience off) is the Saturday roster from
+ * people.json, whatever the real day or hour is, and is not re-checked
+ * against the clock.
+ */
+export const LIVE_SIMULATED_DATE = "2026-11-28";
+const LIVE_TIME_ZONE = "Europe/Berlin";
+const LIVE_UNIT_NAME = "Lindenhof Loft 31";
+const LIVE_CITY = "Berlin";
 
 export interface LiveChatMessage {
   id: string;
@@ -56,10 +88,32 @@ function nowHHMM(): string {
     return new Intl.DateTimeFormat("en-GB", {
       hour: "2-digit",
       minute: "2-digit",
+      hourCycle: "h23",
+      timeZone: LIVE_TIME_ZONE,
     }).format(new Date());
   } catch {
     return "NOW";
   }
+}
+
+/**
+ * Guest Communication person on shift for a Berlin HH:MM, from the Saturday
+ * roster in data/people.json: Lena Hartmann 07:00 to 15:00, Tomás Ribeiro
+ * 15:00 to 23:00, Marek Nowak night phone 23:00 to 07:00.
+ */
+function guestCommunicationOnShift(hhmm: string): string {
+  const hour = Number.parseInt(hhmm.slice(0, 2), 10);
+  if (Number.isNaN(hour)) return "Lena Hartmann";
+  if (hour >= 7 && hour < 15) return "Lena Hartmann";
+  if (hour >= 15 && hour < 23) return "Tomás Ribeiro";
+  return "Marek Nowak";
+}
+
+function withShiftOwners(tickets: ParallelTicket[], hhmm: string): ParallelTicket[] {
+  const onShift = guestCommunicationOnShift(hhmm);
+  return tickets.map((t) =>
+    t.team === "Guest Communication" ? { ...t, owner: onShift } : t
+  );
 }
 
 function getStoreContainer(): { current: LiveCaseState | null } {
@@ -70,94 +124,27 @@ function getStoreContainer(): { current: LiveCaseState | null } {
   return g[GLOBAL_KEY] as { current: LiveCaseState | null };
 }
 
-function formatGuestSafeDraft(
-  department: ArbioTeam,
-  internalReply: string,
-  ticket: ParallelTicket
-): { draft: string; targetStep: number; targetTimeWindow?: string } {
-  const lower = internalReply.toLowerCase();
-
-  if (
-    lower.includes("heater") &&
-    (lower.includes("deliver") ||
-      lower.includes("dropped") ||
-      lower.includes("brought"))
-  ) {
-    return {
-      draft:
-        "Good news: a second portable heater has been delivered for the bedroom. We are continuing to coordinate the heating specialist visit in parallel and will share the confirmed time window shortly.",
-      targetStep: 2,
-      targetTimeWindow: "TODAY · HEATER DELIVERED",
-    };
-  }
-
-  if (
-    lower.includes("16:00") ||
-    lower.includes("technician") ||
-    lower.includes("kowalczyk") ||
-    lower.includes("slot")
-  ) {
-    return {
-      draft:
-        "A heating specialist is confirmed for today between 16:00 and 16:30. Please let us know if that time works for entry, as nobody will enter the apartment without your confirmation.",
-      targetStep: 2,
-      targetTimeWindow: "TODAY 16:00–16:30",
-    };
-  }
-
-  if (
-    lower.includes("monday") ||
-    lower.includes("part") ||
-    lower.includes("backup") ||
-    lower.includes("move") ||
-    lower.includes("17:30")
-  ) {
-    return {
-      draft:
-        "The specialist inspected the heating unit and a replacement part is needed, arriving Monday. Because we prepared an alternative in parallel, we have a warm apartment ready for you today from 17:30 at no extra cost. Would you like us to move your stay there?",
-      targetStep: 2,
-      targetTimeWindow: "MOVE READY 17:30",
-    };
-  }
-
-  if (
-    lower.includes("settled") ||
-    lower.includes("resolved") ||
-    lower.includes("fixed") ||
-    lower.includes("restored") ||
-    lower.includes("done")
-  ) {
-    return {
-      draft:
-        "Everything should now be warm and comfortable again. Please let us know if everything is good so we can close your case.",
-      targetStep: 3,
-      targetTimeWindow: "READY TO CONFIRM",
-    };
-  }
-
-  const cleaned = internalReply
-    .replace(/\b\d+\s*eur\b/gi, "")
-    .replace(/surcharge/gi, "")
-    .replace(
-      /frau weiß|lindenhof grundbesitz|kowalczyk|hv brandl/gi,
-      "our local partner"
-    )
-    .replace(/\s{2,}/g, " ")
-    .trim();
-
-  return {
-    draft: `Quick update on your stay: ${cleaned || ticket.guestMilestoneEffect}. We will keep you updated here.`,
-    targetStep: department === "Central Ops" ? 2 : 2,
-    targetTimeWindow: "UPDATED NOW",
-  };
-}
-
 export function getLiveCase(): LiveCaseState | null {
   return getStoreContainer().current;
 }
 
-export function resetLiveCase(): void {
-  getStoreContainer().current = null;
+/**
+ * Clears the single global live case. When `ifUpdatedAt` is given, the reset
+ * only happens if the case was not changed since the caller last saw it, so a
+ * stale tab cannot wipe a newer conversation. Returns whether it was reset.
+ * Without `ifUpdatedAt` it resets unconditionally (old behaviour).
+ */
+export function resetLiveCase(ifUpdatedAt?: string): boolean {
+  const container = getStoreContainer();
+  if (
+    ifUpdatedAt !== undefined &&
+    container.current !== null &&
+    container.current.updatedAt !== ifUpdatedAt
+  ) {
+    return false;
+  }
+  container.current = null;
+  return true;
 }
 
 export function recordDemoChatTurn(params: {
@@ -193,12 +180,14 @@ export function recordDemoChatTurn(params: {
     params.userText,
   ].join(" ");
 
+  // "LIVE" is not a known situation id, so the playbook falls back to keyword
+  // detection and, when nothing matches safely, to general triage.
   const blueprint = createPatternBlueprint(
     "LIVE",
     combinedText.slice(0, 80),
     combinedText,
     "Guest",
-    "Lindenhof Loft 31"
+    LIVE_UNIT_NAME
   );
 
   const shouldActivatePlan = Boolean(existing?.planActivated || params.handover);
@@ -206,7 +195,10 @@ export function recordDemoChatTurn(params: {
     existing?.planActivated
       ? existing.tickets
       : shouldActivatePlan
-        ? blueprint.initialTickets.map((t) => ({ ...t, status: "queued" as const }))
+        ? withShiftOwners(blueprint.initialTickets, time).map((t) => ({
+            ...t,
+            status: "queued" as const,
+          }))
         : [];
 
   const nextProgress: GuestProgressState | null =
@@ -215,15 +207,16 @@ export function recordDemoChatTurn(params: {
       ? {
           ...blueprint.initialProgress,
           reportedTime: time,
-          causeFoundTime: `TODAY ${time}`,
+          causeFoundTime:
+            blueprint.initialProgress.currentStep >= 1 ? `TODAY ${time}` : undefined,
           lastUpdatedAt: time,
         }
       : null);
 
   const nextState: LiveCaseState = {
     id: existing?.id ?? "LIVE-01",
-    unitName: "Lindenhof Loft 31",
-    cityName: "Berlin",
+    unitName: LIVE_UNIT_NAME,
+    cityName: LIVE_CITY,
     guestName: "Live Demo Guest",
     channelName: "direct",
     patternLabel: blueprint.patternLabel,
@@ -267,14 +260,15 @@ export function generateLivePlanManually(): LiveCaseState | null {
     scope: blueprint.scope,
     planActivated: true,
     dispatchApproved: false,
-    tickets: blueprint.initialTickets.map((t) => ({
+    tickets: withShiftOwners(blueprint.initialTickets, time).map((t) => ({
       ...t,
       status: "queued" as const,
     })),
     progress: {
       ...blueprint.initialProgress,
       reportedTime: existing.messages[0]?.timestamp ?? time,
-      causeFoundTime: `TODAY ${time}`,
+      causeFoundTime:
+            blueprint.initialProgress.currentStep >= 1 ? `TODAY ${time}` : undefined,
       lastUpdatedAt: time,
     },
     updatedAt: new Date().toISOString(),

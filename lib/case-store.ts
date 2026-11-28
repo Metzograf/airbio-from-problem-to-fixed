@@ -11,6 +11,7 @@ import {
   type ParallelTicket,
   type TicketStatus,
 } from "@/lib/playbooks";
+import { formatGuestSafeDraft } from "@/lib/guest-safe-draft";
 
 export interface HandoverEvent {
   caseId: string;
@@ -39,10 +40,18 @@ export interface ApprovedGuestMessage {
   fromDepartment: ArbioTeam;
 }
 
+export type InterpretationStatus = "idle" | "pending" | "ready" | "unavailable";
+
 export interface StoredCaseState {
   handover: HandoverEvent | null;
   interpretation: CaseInterpretation | null;
   interpretationSource: "gemini" | "fixture" | null;
+  /**
+   * Request status for /api/interpret, so several views of the same case do
+   * not fire duplicate calls. Optional for backward compatibility; a missing
+   * value means "idle". Not persisted: a page reload starts again at "idle".
+   */
+  interpretationStatus?: InterpretationStatus;
   /** True once human agent steps in and activates parallel tickets + progress card */
   planActivated: boolean;
   /** True once Guest Communication approves dispatching the auto-generated tickets */
@@ -63,6 +72,7 @@ const EMPTY_STATE: StoredCaseState = {
   handover: null,
   interpretation: null,
   interpretationSource: null,
+  interpretationStatus: "idle",
   planActivated: false,
   dispatchApproved: false,
   tickets: [],
@@ -77,69 +87,6 @@ function emit() {
   for (const listener of listeners) {
     listener();
   }
-}
-
-/**
- * Strips internal operational friction (costs, surcharges, owner names, team names)
- * and rewrites a department's raw internal reply into a calm, guest-safe draft
- * for Guest Communication to approve.
- */
-function formatGuestSafeDraft(
-  department: ArbioTeam,
-  internalReply: string,
-  ticket: ParallelTicket
-): { draft: string; targetStep: number; targetTimeWindow?: string } {
-  const lower = internalReply.toLowerCase();
-
-  if (lower.includes("heater") && (lower.includes("deliver") || lower.includes("dropped") || lower.includes("brought"))) {
-    return {
-      draft:
-        "Good news: a second portable heater has been delivered for the bedroom. We are continuing to coordinate the heating specialist visit in parallel and will share the confirmed time window shortly.",
-      targetStep: 2,
-      targetTimeWindow: "TODAY · HEATER DELIVERED",
-    };
-  }
-
-  if (lower.includes("16:00") || lower.includes("technician") || lower.includes("kowalczyk") || lower.includes("slot")) {
-    return {
-      draft:
-        "A heating specialist is confirmed for today between 16:00 and 16:30. Please let us know if that time works for entry, as nobody will enter the apartment without your confirmation.",
-      targetStep: 2,
-      targetTimeWindow: "TODAY 16:00–16:30",
-    };
-  }
-
-  if (lower.includes("monday") || lower.includes("part") || lower.includes("backup") || lower.includes("move") || lower.includes("17:30")) {
-    return {
-      draft:
-        "The specialist inspected the heating unit and a replacement part is needed, arriving Monday. Because we prepared an alternative in parallel, we have a warm apartment ready for you today from 17:30 at no extra cost. Would you like us to move your stay there?",
-      targetStep: 2,
-      targetTimeWindow: "MOVE READY 17:30",
-    };
-  }
-
-  if (lower.includes("settled") || lower.includes("resolved") || lower.includes("fixed") || lower.includes("restored") || lower.includes("done")) {
-    return {
-      draft:
-        "Everything should now be warm and comfortable again. Whenever you have checked, please tap Confirm resolved on your status card so we know all is well.",
-      targetStep: 3,
-      targetTimeWindow: "READY TO CONFIRM",
-    };
-  }
-
-  // Generic clean translation without exposing internal notes/costs
-  const cleaned = internalReply
-    .replace(/\b\d+\s*eur\b/gi, "")
-    .replace(/surcharge/gi, "")
-    .replace(/frau weiß|lindenhof grundbesitz|kowalczyk|hv brandl/gi, "our local partner")
-    .replace(/\s{2,}/g, " ")
-    .trim();
-
-  return {
-    draft: `Quick update on your stay: ${cleaned || ticket.guestMilestoneEffect}. Your status card has been updated and we will keep you posted.`,
-    targetStep: department === "Central Ops" ? 2 : 2,
-    targetTimeWindow: "UPDATED NOW",
-  };
 }
 
 export function recordHandoverEvent(event: HandoverEvent): void {
@@ -161,6 +108,64 @@ export function recordCaseInterpretation(
     ...existing,
     interpretation,
     interpretationSource: source,
+    interpretationStatus: "ready",
+  });
+  emit();
+}
+
+/**
+ * Marks an /api/interpret request as started. Returns false when a request is
+ * already pending or a result is stored, so the caller can skip a duplicate
+ * call. Module-level state: it dedupes within one browser tab only.
+ * Callers must end every request they started: `recordCaseInterpretation` on
+ * success, and `markInterpretationUnavailable` on failure, timeout or abort
+ * (for example in a fetch catch and in an effect cleanup). Otherwise the case
+ * stays "pending" and no later request is allowed until a reload.
+ */
+export function markInterpretationPending(caseId: string): boolean {
+  const existing = store.get(caseId) ?? EMPTY_STATE;
+  if (
+    existing.interpretationStatus === "pending" ||
+    existing.interpretationStatus === "ready"
+  ) {
+    return false;
+  }
+  store.set(caseId, { ...existing, interpretationStatus: "pending" });
+  emit();
+  return true;
+}
+
+/** Marks an /api/interpret request as failed so a later retry is allowed. */
+export function markInterpretationUnavailable(caseId: string): void {
+  const existing = store.get(caseId) ?? EMPTY_STATE;
+  store.set(caseId, { ...existing, interpretationStatus: "unavailable" });
+  emit();
+}
+
+/**
+ * Appends a message written by the team in /company (predefined mode) to the
+ * guest's chat, so the /guest view can render it. It is stored with the
+ * approved guest messages; nothing is drafted or rewritten. Works before the
+ * parallel plan is activated, too.
+ */
+export function appendTeamGuestMessage(
+  caseId: string,
+  text: string,
+  time: string,
+  fromDepartment: ArbioTeam = "Guest Communication"
+): void {
+  const trimmed = text.trim();
+  if (!trimmed) return;
+  const existing = store.get(caseId) ?? EMPTY_STATE;
+  const message: ApprovedGuestMessage = {
+    id: `team-${Date.now()}-${existing.approvedGuestMessages.length}`,
+    text: trimmed,
+    time,
+    fromDepartment,
+  };
+  store.set(caseId, {
+    ...existing,
+    approvedGuestMessages: [...existing.approvedGuestMessages, message],
   });
   emit();
 }
@@ -183,7 +188,8 @@ export function activateParallelPlan(
     appliedEventIds: [],
     guestConfirmed: false,
     pendingGuestUpdates: [],
-    approvedGuestMessages: [],
+    // Messages already shown to the guest cannot be unsent, so they are kept.
+    approvedGuestMessages: existing.approvedGuestMessages,
   });
   emit();
 }
@@ -420,7 +426,9 @@ export function confirmGuestResolution(
   if (!existing || !existing.progress) return;
 
   const nextTickets = existing.tickets.map((t) =>
-    t.track === "bridge" ? { ...t, status: "done" as const } : t
+    // Internal-only tickets (owner, compensation) stay open: a guest
+    // confirmation does not settle them ("A refund alone does not close a case").
+    t.track === "bridge" && !t.internalOnly ? { ...t, status: "done" as const } : t
   );
 
   const nextProgress: GuestProgressState = {
