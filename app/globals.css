@@ -13,6 +13,7 @@
   --color-overlay: color-mix(in srgb, var(--color-dark-100) 70%, transparent);
   --status-medium-bg: var(--bg-secondary);
   --status-medium-fg: var(--text-default);
+  --status-medium-dot: var(--text-default);
   --status-low-bg: var(--bg-secondary);
   --status-low-fg: var(--text-muted);
   --status-new-bg: var(--bg-highlight);
@@ -26,4 +27,30 @@ body {
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+@supports not selector(:popover-open) {
+  [popover]:not(.\:popover-open) {
+    display: none;
+  }
+}
+
+@supports (position-area: block-end) {
+  [popover].anchored-role-popover {
+    inset: auto;
+    margin: 0;
+    margin-block: 0.5rem;
+    position-area: block-end span-inline-start;
+    position-try-fallbacks: flip-inline, flip-block, flip-block flip-inline;
+  }
+}
+
+@supports not (position-area: block-end) {
+  [popover].anchored-role-popover {
+    position: fixed;
+    inset: auto;
+    top: var(--popover-top, 3.5rem);
+    left: var(--popover-left, 1rem);
+    margin: 0;
+  }
 }

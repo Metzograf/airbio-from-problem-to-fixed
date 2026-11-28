@@ -1,11 +1,9 @@
-import fs from "node:fs";
-import path from "node:path";
 import { NextResponse } from "next/server";
 import { generateObject } from "ai";
 import { google } from "@ai-sdk/google";
 import { z } from "zod";
 import {
-  loadUnitWithInheritance,
+  loadAiEligibleLinkedKnowledge,
   type KnowledgeEntry,
 } from "@/lib/data";
 import {
@@ -13,29 +11,64 @@ import {
   ARBIO_HANDOVER_EN,
   buildArbioAutoReplySystemPrompt,
 } from "@/lib/arbio-system-prompt";
-import { recordDemoChatTurn } from "@/lib/live-demo-store";
+import {
+  replanCaseOnGuestFollowUp,
+  shouldReplanExistingCase,
+} from "@/lib/case-replanner";
+import {
+  getFastGeminiProviderOptions,
+  resolveGeminiModel,
+} from "@/lib/gemini-model";
+import {
+  getLiveCase,
+  prepareBaseTicketsForCase,
+  recordDemoChatTurn,
+  recordReplannedChatTurn,
+  toGuestSafeLiveCase,
+} from "@/lib/live-demo-store";
 import {
   advanceWizard,
   detectLanguage,
   matchWizardForMessage,
   type WizardLanguage,
 } from "@/lib/demo-wizards";
+import {
+  formatLearnedContextForPrompt,
+  retrieveLearnedMemories,
+  type LearnedMemoryEntry,
+} from "@/lib/learning-memory";
+import {
+  formatTavilyContextForPrompt,
+  searchTavilyForGuestSupport,
+} from "@/lib/tavily-search";
 
 export const runtime = "nodejs";
 
+const SAFE_IMAGE_DATA_URL_RE =
+  /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=\s]+$/i;
+
 const RequestSchema = z.object({
+  sessionId: z.string().max(128).optional(),
+  unitName: z.string().max(160).optional(),
   messages: z
     .array(
       z.object({
-        id: z.string(),
+        id: z.string().max(128),
         role: z.enum(["user", "assistant"]),
-        text: z.string(),
+        text: z.string().max(4000),
         hasImage: z.boolean().optional(),
       })
     )
+    .max(50)
     .default([]),
-  message: z.string().default(""),
-  imageDataUrl: z.string().optional(),
+  message: z.string().max(4000).default(""),
+  imageDataUrl: z
+    .string()
+    .max(2_200_000)
+    .refine((val) => SAFE_IMAGE_DATA_URL_RE.test(val), {
+      message: "Only base64 JPEG, PNG, or WebP images are accepted.",
+    })
+    .optional(),
   wizardAnswer: z
     .object({
       wizardId: z.string().min(1),
@@ -47,18 +80,32 @@ const RequestSchema = z.object({
     .optional(),
 });
 
+const DiagnosticQuestionSchema = z.object({
+  id: z.string(),
+  question: z.string(),
+  options: z
+    .array(
+      z.object({
+        id: z.string(),
+        label: z.string(),
+        hint: z.string().optional(),
+      })
+    )
+    .min(2)
+    .max(4),
+});
+
 const GeminiReplySchema = z.object({
   reply: z.string(),
   language: z.enum(["en", "de"]),
   sources: z.array(z.string()),
-  handover: z.boolean(),
+  confidence: z.number().min(0).max(1),
+  confidenceThreshold: z.number().min(0.4).max(0.95),
+  needsHumanSupport: z.boolean(),
+  immediateEmergencyHandover: z.boolean(),
+  handoverSummary: z.string().optional(),
+  followUpQuestions: z.array(DiagnosticQuestionSchema).max(3).default([]),
 });
-
-function loadAllAiEligibleKnowledge(): KnowledgeEntry[] {
-  const fullPath = path.join(process.cwd(), "data", "knowledge.json");
-  const raw = JSON.parse(fs.readFileSync(fullPath, "utf8")) as KnowledgeEntry[];
-  return raw.filter((entry) => entry.status === "published" && entry.aiEligible);
-}
 
 function isGeminiConfigured(): boolean {
   if (process.env.USE_FIXTURE === "1") return false;
@@ -115,9 +162,17 @@ function runGroundedFallback(
   language: WizardLanguage,
   hasImage: boolean,
   knowledge: KnowledgeEntry[],
-  history: Array<{ role: "user" | "assistant"; text: string }> = []
+  history: Array<{ role: "user" | "assistant"; text: string }> = [],
+  unitCity: string = "Berlin"
 ): { reply: string; sources: string[]; handover: boolean } {
   const lower = message.toLowerCase();
+  const isViennaUnit =
+    unitCity.toLowerCase().includes("wien") ||
+    unitCity.toLowerCase().includes("vienna");
+  const hasEntryTitled = (substr: string) =>
+    knowledge.some((k) =>
+      k.latestRevision.title.toLowerCase().includes(substr.toLowerCase())
+    );
   const priorAssistant = history
     .filter((m) => m.role === "assistant")
     .map((m) => m.text.toLowerCase())
@@ -177,14 +232,13 @@ function runGroundedFallback(
     };
   }
 
-  // Sundays & public holidays (Berlin / Vienna)
+  // Sundays & public holidays (strictly scoped to the guest's linked city!)
   if (
     /(sunday|sonntag|holiday|feiertag|supermarket|supermarkt|pharmacy|apotheke|shop|geschäft|späti)/i.test(
       lower
     )
   ) {
-    const isVienna = /(vienna|wien|austria|österreich|westbahnhof|praterstern)/i.test(lower);
-    if (isVienna) {
+    if (isViennaUnit && hasEntryTitled("Wien: Sonntag")) {
       return {
         reply:
           language === "de"
@@ -195,20 +249,21 @@ function runGroundedFallback(
       };
     }
 
-    return {
-      reply:
-        language === "de"
-          ? "In Berlin haben Geschäfte an Sonn- und Feiertagen geschlossen. Geöffnet sind Supermärkte am Hauptbahnhof, Ostbahnhof und Bahnhof Friedrichstraße sowie Spätis (meist bis spät). Apotheken öffnen nur als Notdienstapotheke. Kommende Feiertage: 25.12., 26.12., 01.01."
-          : "In Berlin, shops are closed on Sundays and public holidays. Open options include supermarkets at Hauptbahnhof, Ostbahnhof, and Friedrichstraße station, plus Spätis (most until late). Only the daily emergency pharmacy (Notdienstapotheke) is open. Upcoming public holidays: 25.12., 26.12., 01.01.",
-      sources: ["Berlin: Sundays and public holidays"],
-      handover: false,
-    };
+    if (!isViennaUnit && hasEntryTitled("Berlin: Sundays")) {
+      return {
+        reply:
+          language === "de"
+            ? "In Berlin haben Geschäfte an Sonn- und Feiertagen geschlossen. Geöffnet sind Supermärkte am Hauptbahnhof, Ostbahnhof und Bahnhof Friedrichstraße sowie Spätis (meist bis spät). Apotheken öffnen nur als Notdienstapotheke. Kommende Feiertage: 25.12., 26.12., 01.01."
+            : "In Berlin, shops are closed on Sundays and public holidays. Open options include supermarkets at Hauptbahnhof, Ostbahnhof, and Friedrichstraße station, plus Spätis (most until late). Only the daily emergency pharmacy (Notdienstapotheke) is open. Upcoming public holidays: 25.12., 26.12., 01.01.",
+        sources: ["Berlin: Sundays and public holidays"],
+        handover: false,
+      };
+    }
   }
 
-  // Luggage storage (Berlin / Vienna)
+  // Luggage storage (strictly scoped to the guest's linked property/city!)
   if (/(luggage|baggage|suitcase|gepäck|koffer|bags & more|locker|schließfach)/i.test(lower)) {
-    const isVienna = /(vienna|wien|naschmarkt|westbahnhof)/i.test(lower);
-    if (isVienna) {
+    if (isViennaUnit && hasEntryTitled("Luggage storage Vienna")) {
       return {
         reply:
           language === "de"
@@ -219,38 +274,64 @@ function runGroundedFallback(
       };
     }
 
-    return {
-      reply:
-        language === "de"
-          ? "Im Gebäude gibt es keine Gepäckaufbewahrung. Die nächsten Möglichkeiten sind Schließfächer am Hauptbahnhof oder der Shop \"Bags & More\" in der Kastanienallee (6 EUR pro Gepäckstück und Tag, geöffnet 9 bis 20 Uhr)."
-          : "There is no luggage storage in the building. The nearest options are luggage lockers at Hauptbahnhof or the shop \"Bags & More\" on Kastanienallee (6 EUR per bag per day, open 9 to 20).",
-      sources: ["Lindenhof house manual"],
-      handover: false,
-    };
+    if (!isViennaUnit && hasEntryTitled("Lindenhof house manual")) {
+      return {
+        reply:
+          language === "de"
+            ? "Im Gebäude gibt es keine Gepäckaufbewahrung. Die nächsten Möglichkeiten sind Schließfächer am Hauptbahnhof oder der Shop \"Bags & More\" in der Kastanienallee (6 EUR pro Gepäckstück und Tag, geöffnet 9 bis 20 Uhr)."
+            : "There is no luggage storage in the building. The nearest options are luggage lockers at Hauptbahnhof or the shop \"Bags & More\" on Kastanienallee (6 EUR per bag per day, open 9 to 20).",
+        sources: ["Lindenhof house manual"],
+        handover: false,
+      };
+    }
   }
 
-  // Quiet hours / House rules / Trash / Bike room
+  // Quiet hours / House rules / Trash / Bike room (scoped to linked property!)
   if (/(quiet|ruhezeit|trash|müll|bike|fahrrad|house rules|hausordnung|lift|aufzug)/i.test(lower)) {
-    return {
-      reply:
-        language === "de"
-          ? "Ruhezeiten gelten von 22:00 bis 06:00 Uhr sowie an Sonn- und Feiertagen ganztägig. Im Lindenhof befindet sich der Fahrradraum links im Innenhof (tagsüber unverschlossen) und die Mülltonnen rechts im Innenhof."
-          : "Quiet hours are 22:00 to 06:00 and all day on Sundays and public holidays. At Lindenhof, the bike room is on the left side of the courtyard (unlocked during the day) and trash separation is on the right side of the courtyard.",
-      sources: ["Lindenhof house manual", "Hofgarten Residenz: Hausordnung (Auszug)"],
-      handover: false,
-    };
+    if (hasEntryTitled("Lindenhof house manual")) {
+      return {
+        reply:
+          language === "de"
+            ? "Ruhezeiten gelten von 22:00 bis 06:00 Uhr sowie an Sonn- und Feiertagen ganztägig. Im Lindenhof befindet sich der Fahrradraum links im Innenhof (tagsüber unverschlossen) und die Mülltonnen rechts im Innenhof."
+            : "Quiet hours are 22:00 to 06:00 and all day on Sundays and public holidays. At Lindenhof, the bike room is on the left side of the courtyard (unlocked during the day) and trash separation is on the right side of the courtyard.",
+        sources: ["Lindenhof house manual"],
+        handover: false,
+      };
+    }
+    if (hasEntryTitled("Hofgarten Residenz: Hausordnung")) {
+      return {
+        reply:
+          language === "de"
+            ? "In der Hofgarten Residenz gelten die Hausruhezeiten ab 22:00 Uhr."
+            : "Quiet hours at Hofgarten Residenz start at 22:00.",
+        sources: ["Hofgarten Residenz: Hausordnung (Auszug)"],
+        handover: false,
+      };
+    }
   }
 
-  // Pets / Dogs
+  // Pets / Dogs (scoped strictly to linked unit/property!)
   if (/(dog|pet|hund|haustier)/i.test(lower)) {
-    return {
-      reply:
-        language === "de"
-          ? "Die Haustierregelung hängt vom Gebäude ab: Im Lindenhof sind im gesamten Gebäude keine Haustiere erlaubt. In Hofgarten Top 7 ist 1 Hund erlaubt (Haustiergebühr 40 EUR vor Anreise per Zahlungslink; Napf und Decke liegen im Abstellraum im Flur)."
-          : "Pet rules depend on the building: Lindenhof does not allow pets anywhere in the building. In Hofgarten Top 7, 1 dog is allowed for a 40 EUR pet fee paid via payment link before arrival (dog bowl and blanket are in the hallway storage room).",
-      sources: ["Lindenhof house manual", "Top 7: dog and baby cot"],
-      handover: false,
-    };
+    if (hasEntryTitled("Top 7: dog and baby cot")) {
+      return {
+        reply:
+          language === "de"
+            ? "In Hofgarten Top 7 ist 1 Hund erlaubt (Haustiergebühr 40 EUR vor Anreise per Zahlungslink; Napf und Decke liegen im Abstellraum im Flur)."
+            : "In Hofgarten Top 7, 1 dog is allowed for a 40 EUR pet fee paid via payment link before arrival (dog bowl and blanket are in the hallway storage room).",
+        sources: ["Top 7: dog and baby cot"],
+        handover: false,
+      };
+    }
+    if (hasEntryTitled("Lindenhof house manual")) {
+      return {
+        reply:
+          language === "de"
+            ? "Im Lindenhof sind im gesamten Gebäude keine Haustiere erlaubt."
+            : "Pets are not allowed anywhere in the Lindenhof building.",
+        sources: ["Lindenhof house manual"],
+        handover: false,
+      };
+    }
   }
 
   // Cleaning issue on arrival
@@ -301,40 +382,27 @@ function runGroundedFallback(
     };
   }
 
-  // Generic keyword match against published AI-eligible knowledge entries
-  const words = lower
-    .split(/[^a-zäöüß0-9]+/)
-    .filter((w) => w.length >= 4);
-  if (words.length > 0) {
-    let bestEntry: KnowledgeEntry | null = null;
-    let bestScore = 0;
-    for (const entry of knowledge) {
-      const haystack = `${entry.latestRevision.title} ${entry.latestRevision.bodyMarkdown}`.toLowerCase();
-      const score = words.reduce((acc, w) => acc + (haystack.includes(w) ? 1 : 0), 0);
-      if (score > bestScore) {
-        bestScore = score;
-        bestEntry = entry;
-      }
-    }
-    if (bestEntry && bestScore >= 2) {
-      const cleanSummary = bestEntry.latestRevision.bodyMarkdown
-        .replace(/^#+\s*/gm, "")
-        .replace(/\*\*/g, "")
-        .trim()
-        .slice(0, 360);
-      return {
-        reply:
-          language === "de"
-            ? `Hier sind die relevanten Informationen aus unserem Eintrag "${bestEntry.latestRevision.title}": ${cleanSummary}`
-            : `Here is the relevant information from our entry "${bestEntry.latestRevision.title}": ${cleanSummary}`,
-        sources: [bestEntry.latestRevision.title],
-        handover: false,
-      };
-    }
+  // Broken fixture / lamp / light / appliance / furniture in apartment -> empathetic handover
+  if (
+    /(lampe|licht|glühbirne|leuchte|steckdose|strom|lamp|light|bulb|socket|power|herd|ofen|spülmaschine|dishwasher|kühlschrank|fridge|waschmaschine|washing machine|trockner|dryer|fernseher|tv|fenster|window|bett|sofa|stuhl|chair)/i.test(
+      lower
+    )
+  ) {
+    return {
+      reply:
+        language === "de"
+          ? `Das tut mir leid, dass es in der Wohnung ein Problem damit gibt. ${ARBIO_HANDOVER_DE}`
+          : `I am sorry to hear something in the apartment is not working properly. ${ARBIO_HANDOVER_EN}`,
+      sources: ["What the automatic replies answer"],
+      handover: true,
+    };
   }
 
   return {
-    reply: language === "de" ? ARBIO_HANDOVER_DE : ARBIO_HANDOVER_EN,
+    reply:
+      language === "de"
+        ? `Danke für deine Nachricht. ${ARBIO_HANDOVER_DE}`
+        : `Thank you for your message. ${ARBIO_HANDOVER_EN}`,
     sources: ["What the automatic replies answer"],
     handover: true,
   };
@@ -359,16 +427,24 @@ export async function POST(request: Request) {
       );
     }
 
-    const { messages, message, imageDataUrl, wizardAnswer } = parsed.data;
+    const { sessionId, unitName, messages, message, imageDataUrl, wizardAnswer } =
+      parsed.data;
     const trimmedMessage = message.trim();
     const hasImage = Boolean(imageDataUrl && imageDataUrl.startsWith("data:image/"));
 
     // 1. Handle structured follow-up wizard progression
     if (wizardAnswer) {
-      const result = advanceWizard(wizardAnswer);
-      recordDemoChatTurn({
+      const existingWizardCase = sessionId ? getLiveCase(sessionId) : null;
+      const result = advanceWizard(wizardAnswer, {
+        unitId: existingWizardCase?.unitId,
+        unitName: unitName || existingWizardCase?.unitName,
+      });
+      const updatedCase = recordDemoChatTurn({
+        sessionId,
+        unitName,
         userText: trimmedMessage || wizardAnswer.optionId,
         hasImage,
+        imageDataUrl: hasImage ? imageDataUrl : undefined,
         assistantReply: result.reply,
         handover: result.handover,
         sources: result.sources,
@@ -378,6 +454,8 @@ export async function POST(request: Request) {
         language: wizardAnswer.language,
         sources: result.sources,
         handover: result.handover,
+        dispatchApproved: updatedCase.dispatchApproved,
+        liveCase: toGuestSafeLiveCase(updatedCase),
         wizard: result.wizard,
         wizardCompletedSummary: result.wizardCompletedSummary,
         provider: "grounded-fallback" as const,
@@ -393,20 +471,95 @@ export async function POST(request: Request) {
 
     const detectedLang = detectLanguage(trimmedMessage);
 
-    // 2. Confidence-gated wizard: only ask clarifying wizard questions when
-    //    key diagnostic facts are actually missing (confidence < 0.80).
-    //    If the guest already provided the decisive fact (e.g. "F.28", failed reset,
-    //    emergency), answer directly without asking redundant questions.
+    // 2. Dynamic Follow-Up Re-Planning: if this session already has an open case and the guest
+    //    sends a follow-up (e.g. "Our son has a runny nose, book a hotel" or "cold until Monday?? move or refund"),
+    //    send the message + current case plan to Gemini to update priority, sub-tickets, and the guest status card,
+    //    and offer what is already prepared (held backup apartment + concrete time) instead of "colleagues will get back".
+    const existingCase = sessionId ? getLiveCase(sessionId) : null;
+    if (existingCase && shouldReplanExistingCase(existingCase, trimmedMessage)) {
+      const baseTickets = prepareBaseTicketsForCase(
+        existingCase,
+        trimmedMessage
+      );
+      const replan = await replanCaseOnGuestFollowUp({
+        existingCase,
+        baseTickets,
+        guestMessage: trimmedMessage,
+        detectedLanguage: detectedLang,
+      });
+      const updatedCase = recordReplannedChatTurn({
+        sessionId: existingCase.sessionId,
+        userText: trimmedMessage,
+        hasImage,
+        imageDataUrl: hasImage ? imageDataUrl : undefined,
+        replan,
+      });
+      return NextResponse.json({
+        reply: replan.reply,
+        language: replan.language,
+        sources: replan.sources,
+        handover: true,
+        dispatchApproved: updatedCase?.dispatchApproved ?? false,
+        liveCase: toGuestSafeLiveCase(updatedCase),
+        wizard: null,
+        wizardCompletedSummary: null,
+        provider: replan.provider,
+      });
+    }
+
+    // 3. Hierarchical Learning Lookup (< 2 ms): resolve unit -> building -> property + equipment
+    const combinedHistoryText = [
+      ...messages.slice(-6).map((m) => m.text),
+      trimmedMessage,
+    ].join(" ");
+    const learnedLookup = retrieveLearnedMemories({
+      unitName,
+      messageText: combinedHistoryText,
+      onlyApproved: true,
+      maxResults: 4,
+      recordHit: true,
+    });
+    const resolvedUnit = learnedLookup.hierarchy.unit;
+    const learnedPromptBlock = formatLearnedContextForPrompt(
+      learnedLookup.matched
+    );
+    const bestLearnedAutoReply: LearnedMemoryEntry | null =
+      learnedLookup.bestAutoReply;
+
+    // 3. Confidence-gated wizard: skip redundant diagnostic questions when either
+    //    (a) key diagnostic facts are already present (confidence >= 0.80), OR
+    //    (b) an approved learned rule for this unit/building/equipment already knows the answer.
     const WIZARD_CONFIDENCE_THRESHOLD = 0.8;
     const specificity = assessMessageSpecificity(trimmedMessage, messages);
-    if (trimmedMessage && specificity.confidence < WIZARD_CONFIDENCE_THRESHOLD) {
+    const skipWizardFromLearning = Boolean(
+      bestLearnedAutoReply?.autoReply?.skipWizard
+    );
+
+    if (
+      !isGeminiConfigured() &&
+      trimmedMessage &&
+      !skipWizardFromLearning &&
+      specificity.confidence < WIZARD_CONFIDENCE_THRESHOLD
+    ) {
       const wizardMatch = matchWizardForMessage(trimmedMessage, detectedLang);
       if (wizardMatch) {
+        const updatedCase = recordDemoChatTurn({
+          sessionId,
+          unitName: resolvedUnit.profile.name,
+          userText: trimmedMessage,
+          hasImage,
+          imageDataUrl: hasImage ? imageDataUrl : undefined,
+          assistantReply: wizardMatch.introReply,
+          handover: false,
+          sources: wizardMatch.sources,
+        });
         return NextResponse.json({
           reply: wizardMatch.introReply,
           language: detectedLang,
           sources: wizardMatch.sources,
           handover: false,
+          dispatchApproved: updatedCase.dispatchApproved,
+          liveCase: toGuestSafeLiveCase(updatedCase),
           wizard: wizardMatch.wizard,
           wizardCompletedSummary: null,
           provider: "grounded-fallback" as const,
@@ -414,17 +567,37 @@ export async function POST(request: Request) {
       }
     }
 
-    // 3. Load grounded repo data (AI-eligible knowledge + unit context only, matching Arbio's real Auto-reply)
-    const knowledge = loadAllAiEligibleKnowledge();
-    const sampleUnit = loadUnitWithInheritance();
+    // 4. Load strictly linked AI-eligible knowledge entries (unit -> building -> property -> city)
+    const knowledge = loadAiEligibleLinkedKnowledge(resolvedUnit);
 
-    // 4. Call Gemini (multimodal text + optional image) when configured
+    // 5. Call Gemini (with optional Tavily web search + confidence-threshold diagnostic Q&A) when configured
     if (isGeminiConfigured()) {
       try {
-        const modelId = process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
+        const modelId = resolveGeminiModel();
+        const unitTechSummary = [
+          resolvedUnit.profile.technical.heating,
+          resolvedUnit.profile.technical.boiler,
+          resolvedUnit.profile.technical.electrical,
+        ]
+          .filter(Boolean)
+          .join(" ");
+
+        const tavilyResult = await searchTavilyForGuestSupport({
+          message: trimmedMessage,
+          recentHistoryText: messages
+            .slice(-4)
+            .map((m) => m.text)
+            .join(" "),
+          unitCity: resolvedUnit.inherited.cityName,
+          unitTechSummary,
+        });
+        const tavilyPromptBlock = formatTavilyContextForPrompt(tavilyResult);
+
         const systemPrompt = buildArbioAutoReplySystemPrompt({
-          unit: sampleUnit,
+          unit: resolvedUnit,
           knowledge,
+          learnedContext: learnedPromptBlock || undefined,
+          tavilyContext: tavilyPromptBlock || undefined,
         });
 
         const historyLines = messages
@@ -434,7 +607,7 @@ export async function POST(request: Request) {
 
         const userText = [
           historyLines ? `Recent conversation:\n${historyLines}\n` : "",
-          `Latest guest message: ${trimmedMessage || "(Image attached without caption)"}`,
+          `Latest guest message (${trimmedMessage.split(/\s+/).filter(Boolean).length} words): ${trimmedMessage || "(Image attached without caption)"}`,
         ]
           .filter(Boolean)
           .join("\n");
@@ -448,11 +621,12 @@ export async function POST(request: Request) {
         }
 
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 8000);
+        const timeoutId = setTimeout(() => controller.abort(), 15000);
 
         try {
           const { object } = await generateObject({
             model: google(modelId),
+            providerOptions: getFastGeminiProviderOptions(modelId),
             schema: GeminiReplySchema,
             system: systemPrompt,
             messages: [{ role: "user", content: userContent }],
@@ -461,20 +635,50 @@ export async function POST(request: Request) {
           });
 
           const cleanReply = object.reply.replace(/!/g, ".");
-          const finalSources =
+          const baseSources =
             object.sources.length > 0 ? object.sources : ["HOW_WE_WORK"];
-          recordDemoChatTurn({
+          const finalSources =
+            tavilyResult.used && !baseSources.includes("Web search (Tavily)")
+              ? [...baseSources, "Web search (Tavily)"]
+              : baseSources;
+
+          const belowThreshold = object.confidence < object.confidenceThreshold;
+          const autoHandover = Boolean(object.immediateEmergencyHandover);
+          const askHandoverConfirmation =
+            !autoHandover &&
+            !belowThreshold &&
+            Boolean(object.needsHumanSupport);
+
+          const followUpQuestions =
+            belowThreshold && object.followUpQuestions.length > 0
+              ? object.followUpQuestions
+              : [];
+
+          const updatedCase = recordDemoChatTurn({
+            sessionId,
+            unitName: resolvedUnit.profile.name,
             userText: trimmedMessage,
             hasImage,
+            imageDataUrl: hasImage ? imageDataUrl : undefined,
             assistantReply: cleanReply,
-            handover: object.handover,
+            handover: autoHandover,
             sources: finalSources,
           });
+
           return NextResponse.json({
             reply: cleanReply,
             language: object.language,
             sources: finalSources,
-            handover: object.handover,
+            handover: autoHandover,
+            dispatchApproved: updatedCase.dispatchApproved,
+            liveCase: toGuestSafeLiveCase(updatedCase),
+            confidence: object.confidence,
+            confidenceThreshold: object.confidenceThreshold,
+            askHandoverConfirmation,
+            handoverSummary:
+              object.handoverSummary?.replace(/!/g, "") ||
+              trimmedMessage.slice(0, 120),
+            followUpQuestions,
             wizard: null,
             wizardCompletedSummary: null,
             provider: "gemini" as const,
@@ -482,23 +686,62 @@ export async function POST(request: Request) {
         } finally {
           clearTimeout(timeoutId);
         }
-      } catch {
-        // Fall through cleanly to deterministic grounded fallback
+      } catch (err) {
+        console.error(
+          "[demo/chat] Gemini call failed, using safe fallback:",
+          err instanceof Error ? err.message : err
+        );
       }
     }
 
-    // 5. Deterministic bilingual repo-grounded fallback
+    // 6. Fast-path deterministic reply from approved learned building/unit memory
+    if (bestLearnedAutoReply?.autoReply) {
+      const learnedReply =
+        detectedLang === "de"
+          ? bestLearnedAutoReply.autoReply.replyDe
+          : bestLearnedAutoReply.autoReply.replyEn;
+      const learnedSources = [bestLearnedAutoReply.sourceCitation];
+
+      const updatedCase = recordDemoChatTurn({
+        sessionId,
+        unitName: resolvedUnit.profile.name,
+        userText: trimmedMessage,
+        hasImage,
+        imageDataUrl: hasImage ? imageDataUrl : undefined,
+        assistantReply: learnedReply,
+        handover: bestLearnedAutoReply.autoReply.handover,
+        sources: learnedSources,
+      });
+
+      return NextResponse.json({
+        reply: learnedReply,
+        language: detectedLang,
+        sources: learnedSources,
+        handover: bestLearnedAutoReply.autoReply.handover,
+        dispatchApproved: updatedCase.dispatchApproved,
+        liveCase: toGuestSafeLiveCase(updatedCase),
+        wizard: null,
+        wizardCompletedSummary: null,
+        provider: "grounded-fallback" as const,
+      });
+    }
+
+    // 7. Deterministic bilingual repo-grounded fallback (strictly scoped to linked knowledge & city)
     const fallback = runGroundedFallback(
       trimmedMessage,
       detectedLang,
       hasImage,
       knowledge,
-      messages
+      messages,
+      resolvedUnit.inherited.cityName
     );
 
-    recordDemoChatTurn({
+    const updatedCase = recordDemoChatTurn({
+      sessionId,
+      unitName: resolvedUnit.profile.name,
       userText: trimmedMessage,
       hasImage,
+      imageDataUrl: hasImage ? imageDataUrl : undefined,
       assistantReply: fallback.reply,
       handover: fallback.handover,
       sources: fallback.sources,
@@ -509,6 +752,8 @@ export async function POST(request: Request) {
       language: detectedLang,
       sources: fallback.sources,
       handover: fallback.handover,
+      dispatchApproved: updatedCase.dispatchApproved,
+      liveCase: toGuestSafeLiveCase(updatedCase),
       wizard: null,
       wizardCompletedSummary: null,
       provider: "grounded-fallback" as const,

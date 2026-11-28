@@ -408,6 +408,88 @@ export function loadLinkedKnowledge(unit: ResolvedUnit): KnowledgeEntry[] {
   );
 }
 
+export function loadAiEligibleLinkedKnowledge(
+  unit: ResolvedUnit
+): KnowledgeEntry[] {
+  return loadLinkedKnowledge(unit).filter(
+    (entry) => entry.status === "published" && entry.aiEligible
+  );
+}
+
+export function loadActiveReservationForUnit(
+  unitId: string = S01_UNIT_ID
+): Reservation | null {
+  const reservations = readJsonFile<Reservation[]>("reservations.json");
+  const snapshotDate = "2026-11-28";
+
+  const forUnit = reservations.filter(
+    (r) =>
+      r.unitResourceId === unitId &&
+      r.lifecycleState !== "cancelled" &&
+      r.lifecycleState !== "completed"
+  );
+
+  // 1. Prefer active in-house stay covering 2026-11-28 (e.g. S01 rsv-3eeb36b503f1 Anna Zielińska)
+  const duringStay = forUnit.find(
+    (r) =>
+      r.lifecycleState === "during_stay" ||
+      (r.arrivalDate <= snapshotDate && r.departureDate > snapshotDate)
+  );
+  if (duringStay) return duringStay;
+
+  // 2. Next prefer arrival/departure on 2026-11-28
+  const sameDay = forUnit.find(
+    (r) => r.arrivalDate === snapshotDate || r.departureDate === snapshotDate
+  );
+  if (sameDay) return sameDay;
+
+  return forUnit[0] ?? null;
+}
+
+const SHORT_DATE_FMT = new Intl.DateTimeFormat("en-GB", {
+  day: "numeric",
+  month: "short",
+  timeZone: "UTC",
+});
+
+function formatShortIsoDate(isoDate: string): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate);
+  if (!match) return isoDate;
+  const utcMs = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  if (Number.isNaN(utcMs)) return isoDate;
+  return SHORT_DATE_FMT.format(new Date(utcMs));
+}
+
+export function formatReservationStayDates(rsv: Reservation): string {
+  return `${formatShortIsoDate(rsv.arrivalDate)} – ${formatShortIsoDate(
+    rsv.departureDate
+  )}`;
+}
+
+export function formatReservationPartySize(rsv: Reservation): string {
+  const comp = rsv.guest.composition;
+  const total = comp.numberOfGuests;
+  const details: string[] = [];
+  if (comp.adults > 0) {
+    details.push(`${comp.adults} ${comp.adults === 1 ? "adult" : "adults"}`);
+  }
+  if (comp.children > 0) {
+    details.push(
+      `${comp.children} ${comp.children === 1 ? "child" : "children"}`
+    );
+  }
+  if (comp.infants > 0) {
+    details.push(`${comp.infants} ${comp.infants === 1 ? "infant" : "infants"}`);
+  }
+  if (comp.pets > 0) {
+    details.push(`${comp.pets} ${comp.pets === 1 ? "pet" : "pets"}`);
+  }
+  if (details.length > 0 && (comp.children > 0 || comp.infants > 0 || comp.pets > 0)) {
+    return `${total} ${total === 1 ? "guest" : "guests"} (${details.join(", ")})`;
+  }
+  return `${total} ${total === 1 ? "guest" : "guests"}`;
+}
+
 export function loadUnitRepairs(unitId: string = S01_UNIT_ID): {
   openRepairs: CleaningOrRepairJob[];
   recentRepairs: CleaningOrRepairJob[];

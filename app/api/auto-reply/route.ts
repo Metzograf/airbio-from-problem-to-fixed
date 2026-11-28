@@ -3,9 +3,18 @@ import path from "node:path";
 import { NextResponse } from "next/server";
 import { generateObject } from "ai";
 import { google } from "@ai-sdk/google";
+import {
+  FAST_GEMINI_PROVIDER_OPTIONS,
+  resolveGeminiModel,
+} from "@/lib/gemini-model";
 import { z } from "zod";
 import { loadGuestCaseBundle, type GuestCaseBundle } from "@/lib/data";
 import { AutoReplyObjectSchema, type AutoReplyObject } from "@/lib/schemas";
+import {
+  formatLearnedContextForPrompt,
+  retrieveLearnedMemories,
+  type LearnedMemoryEntry,
+} from "@/lib/learning-memory";
 
 const HANDOVER_SENTENCE =
   "I have passed this on to my colleagues, they will get back to you shortly.";
@@ -121,7 +130,8 @@ function buildSystemPrompt(firstName: string): string {
 function buildUserPrompt(
   bundle: GuestCaseBundle,
   history: Array<{ date: string; isIncoming: boolean; sentBy?: string | null; body: string }>,
-  newMessage: string
+  newMessage: string,
+  learnedPromptBlock?: string
 ): string {
   const transcript = history
     .map((m) => {
@@ -176,6 +186,13 @@ function buildUserPrompt(
     "",
     "LINKED KNOWLEDGE ENTRIES:",
     knowledgeText || "None.",
+    ...(learnedPromptBlock
+      ? [
+          "",
+          "VERIFIED LEARNED MEMORY (OVERRIDES OUTDATED NOTES FOR THIS BUILDING / UNIT):",
+          learnedPromptBlock,
+        ]
+      : []),
     "",
     "CONVERSATION HISTORY:",
     transcript || "No prior messages.",
@@ -187,7 +204,8 @@ function buildUserPrompt(
 function runFixtureOrRuleFallback(
   bundle: GuestCaseBundle,
   history: Array<{ isIncoming: boolean; body: string; isAutomation?: boolean }>,
-  newMessage: string
+  newMessage: string,
+  bestLearnedAutoReply?: LearnedMemoryEntry | null
 ): AutoReplyObject {
   const lower = newMessage.toLowerCase();
   const firstName = bundle.reservation.guest.firstName;
@@ -217,6 +235,18 @@ function runFixtureOrRuleFallback(
       handover: true,
       handoverReason: "guest_asks_for_human",
       sources: [],
+    };
+  }
+
+  // 2b. Check approved learned unit/building rule (e.g. Kanalblick Loft out-of-order washer, Kanalblick 1.2 FRITZ!Box, or learned building outage)
+  if (bestLearnedAutoReply?.autoReply) {
+    return {
+      reply: `Hi ${firstName}, ${bestLearnedAutoReply.autoReply.replyEn}`,
+      handover: bestLearnedAutoReply.autoReply.handover,
+      handoverReason: bestLearnedAutoReply.autoReply.handover
+        ? "no_knowledge"
+        : null,
+      sources: [bestLearnedAutoReply.sourceCitation],
     };
   }
 
@@ -353,10 +383,33 @@ export async function POST(request: Request) {
     return NextResponse.json(silent);
   }
 
-  const bundle = loadGuestCaseBundle(caseId);
+  let bundle: ReturnType<typeof loadGuestCaseBundle>;
+  try {
+    bundle = loadGuestCaseBundle(caseId);
+  } catch {
+    return NextResponse.json(
+      { error: `Unknown caseId: ${caseId}` },
+      { status: 404 }
+    );
+  }
+  const learnedLookup = retrieveLearnedMemories({
+    unitId: bundle.unit.resourceId,
+    unitName: bundle.unit.profile.name,
+    messageText: [
+      ...messages.slice(-4).map((m) => m.body),
+      newMessage,
+    ].join(" "),
+    onlyApproved: true,
+    maxResults: 4,
+    recordHit: true,
+  });
+  const learnedPromptBlock = formatLearnedContextForPrompt(
+    learnedLookup.matched
+  );
+
   const useFixture = process.env.USE_FIXTURE === "1";
   const apiKey = process.env.GOOGLE_GENERATIVE_AI_API_KEY;
-  const modelId = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+  const modelId = resolveGeminiModel();
 
   if (useFixture || !apiKey) {
     if (!useFixture && !apiKey) {
@@ -364,7 +417,12 @@ export async function POST(request: Request) {
         `[auto-reply] GOOGLE_GENERATIVE_AI_API_KEY missing; using fixture fallback for ${caseId}.`
       );
     }
-    const fallback = runFixtureOrRuleFallback(bundle, messages, newMessage);
+    const fallback = runFixtureOrRuleFallback(
+      bundle,
+      messages,
+      newMessage,
+      learnedLookup.bestAutoReply
+    );
     return NextResponse.json(fallback);
   }
 
@@ -377,7 +435,12 @@ export async function POST(request: Request) {
         model: google(modelId),
         schema: AutoReplyObjectSchema,
         system: buildSystemPrompt(bundle.reservation.guest.firstName),
-        prompt: buildUserPrompt(bundle, messages, newMessage),
+        prompt: buildUserPrompt(
+          bundle,
+          messages,
+          newMessage,
+          learnedPromptBlock || undefined
+        ),
         temperature: 0.1,
         abortSignal: controller.signal,
       });
@@ -391,7 +454,12 @@ export async function POST(request: Request) {
       `[auto-reply] Gemini call failed or timed out for ${caseId}; falling back to fixture:`,
       err instanceof Error ? err.message : err
     );
-    const fallback = runFixtureOrRuleFallback(bundle, messages, newMessage);
+    const fallback = runFixtureOrRuleFallback(
+      bundle,
+      messages,
+      newMessage,
+      learnedLookup.bestAutoReply
+    );
     return NextResponse.json(fallback);
   }
 }

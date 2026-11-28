@@ -2,9 +2,10 @@ export type ProblemPatternId =
   | "heating_unit_failure"
   | "building_utility_outage"
   | "connectivity_outage"
+  | "appliance_or_fixture_issue"
   | "health_or_relocation";
 
-export type TicketTrack = "bridge" | "repair";
+export type TicketTrack = "bridge" | "repair" | "comms" | "internal";
 export type TicketStatus =
   | "queued"
   | "in_progress"
@@ -34,6 +35,22 @@ export interface ParallelTicket {
   adaptedReason?: string;
   /** What milestone/message this ticket unlocks on the Guest Progress Card */
   guestMilestoneEffect: string;
+  /** Minutes relative to case creation for real-time guest ETA calculation */
+  dueOffsetMin?: number;
+  /** Computed ISO timestamp for real-time countdown and late detection */
+  dueAt?: string;
+  /** Confirmed guest-safe appointment window (e.g. "Today 16:00 to 16:30") */
+  windowLabel?: string;
+  /** Explicit guest visibility filter (false for owner, budget, comms, internal) */
+  guestVisible?: boolean;
+  /** Short guest-facing noun phrase (e.g. "A second heater") */
+  guestText?: string;
+  /** Concrete action the guest can take right now */
+  guestAction?: string;
+  /** True when this ticket represents a contingency / Plan B option */
+  isPlanB?: boolean;
+  /** Guest-facing Plan B reassurance line */
+  planBText?: string;
 }
 
 export interface GuestProgressState {
@@ -107,8 +124,15 @@ export function detectPatternForCase(
   if (text.includes("central heating") || text.includes("building")) {
     return "building_utility_outage";
   }
-  if (text.includes("boiler") || text.includes("heating") || text.includes("f.28")) {
+  if (text.includes("boiler") || text.includes("heating") || text.includes("f.28") || text.includes("heizung") || text.includes("therme")) {
     return "heating_unit_failure";
+  }
+  if (
+    /(waschmaschine|washing machine|washer|spülmaschine|geschirrspüler|dishwasher|trockner|dryer|lampe|lamp|licht|light|herd|ofen|oven|kühlschrank|fridge|fernseher|tv|steckdose|sicherung|fuse|rauchmelder|smoke detector)/i.test(
+      text
+    )
+  ) {
+    return "appliance_or_fixture_issue";
   }
   return "health_or_relocation";
 }
@@ -139,11 +163,16 @@ export function createPatternBlueprint(
           detail:
             "One electric heater is already in the hallway cupboard. Bring a second portable heater by car for the roof bedroom.",
           status: "in_progress",
-          dueLabel: "BY 10:45",
+          dueLabel: "IN ~30 MIN",
+          dueOffsetMin: 30,
           rule: "HOW_WE_WORK 11.4",
           internalNote:
             "Sophie Wendt on weekend call with car and spare keys box.",
           guestMilestoneEffect: "Extra heating delivered for the bedroom",
+          guestVisible: true,
+          guestText: "A second heater",
+          guestAction:
+            "There is a heater in the hallway cupboard. Switch it on in your son's room first.",
         },
         {
           id: "tkt-bridge-backup",
@@ -154,11 +183,16 @@ export function createPatternBlueprint(
           detail:
             "Pre-hold an available Berlin unit (min 3 guests, family-friendly) in case the 2009 boiler needs a spare part on Monday.",
           status: "in_progress",
-          dueLabel: "BY 11:00",
+          dueLabel: "IN ~45 MIN",
+          dueOffsetMin: 45,
           rule: "HOW_WE_WORK 10.3",
           internalNote:
             "Hold silently before mentioning to guest (HOW_WE_WORK 10.4).",
           guestMilestoneEffect: "Backup stay option kept ready if needed",
+          guestVisible: true,
+          isPlanB: true,
+          planBText:
+            "Plan B: If it is not warm enough tonight, a warm apartment is held for you.",
         },
         {
           id: "tkt-repair-tech",
@@ -169,41 +203,62 @@ export function createPatternBlueprint(
           detail:
             "Vaillant ecoTEC (2009) repeat F.28 after Nov 12 electrode cleaning. Confirm same-day Saturday slot.",
           status: "in_progress",
-          dueLabel: "BY 11:40",
+          dueLabel: "CONFIRMING SLOT",
+          dueOffsetMin: 90,
           rule: "Gastherme Vaillant ecoTEC: reset and error codes",
           internalNote:
             "Weekend emergency call-out surcharge: 180 EUR plus hours. Priority elevated due to 2-year-old child at 15 C.",
           guestMilestoneEffect: "Heating specialist visit scheduled",
+          guestVisible: true,
+          guestText: "the boiler",
         },
         {
           id: "tkt-repair-owner",
-          track: "repair",
+          track: "internal",
           team: "Property Management",
           owner: "Sophie Wendt",
           title: "Notify owner Lindenhof Grundbesitz GmbH on repeat boiler fault",
           detail:
             "Log repeat F.28 breakdown on 2009 boiler and reference open replacement offer for Frau Weiß.",
           status: "queued",
-          dueLabel: "BY 12:10",
+          dueLabel: "INTERNAL",
           rule: "HOW_WE_WORK 7.5",
           internalNote:
             "Owner approval required in writing above budget or for replacement. Never share owner delays with guest.",
           guestMilestoneEffect: "Internal follow-up only (hidden from guest)",
+          guestVisible: false,
         },
         {
           id: "tkt-bridge-updates",
-          track: "bridge",
+          track: "comms",
           team: "Guest Communication",
           owner: "Lena Hartmann",
           title: "Keep guest updated every 30 min with confirmed time windows",
           detail:
             "Single voice to guest. Announce any visit before entry and confirm resolution before closing.",
           status: "in_progress",
-          dueLabel: "ONGOING",
+          dueLabel: "EVERY 30 MIN",
           rule: "HOW_WE_WORK 11.4",
           internalNote:
             "Shift handoff to Tomás Ribeiro at 15:00 if still open.",
           guestMilestoneEffect: "Proactive live updates on progress card",
+          guestVisible: false,
+        },
+        {
+          id: "tkt-ge-compensation",
+          track: "internal",
+          team: "Guest Experience",
+          owner: "Priya Menon",
+          title: "Assess heating outage compensation (confirm only after fix)",
+          detail:
+            "Evaluate partial refund / night credit based on outage duration and severity (15 C overnight with 2-year-old child). Confirm only once warmth or relocation is confirmed — a refund alone does not close a case.",
+          status: "queued",
+          dueLabel: "AFTER FIX CONFIRMED",
+          rule: "HOW_WE_WORK Rules (Fix first, compensate second)",
+          internalNote:
+            "Guest Communication decides within weekend limits; Guest Experience approves multi-day or escalated stay compensation. Never close case on refund alone.",
+          guestMilestoneEffect: "Fair stay compensation confirmed once settled",
+          guestVisible: false,
         },
       ],
       initialProgress: {
@@ -309,10 +364,15 @@ export function createPatternBlueprint(
           detail:
             "Check staircase notice in front building and ensure guest has portable heating.",
           status: "in_progress",
-          dueLabel: "BY 11:00",
+          dueLabel: "IN ~35 MIN",
+          dueOffsetMin: 35,
           rule: "HOW_WE_WORK 11.2",
           internalNote: "Front building central heating belongs to HV Brandl.",
           guestMilestoneEffect: "Portable heating arranged",
+          guestVisible: true,
+          guestText: "A portable heater",
+          guestAction:
+            "Keep windows closed to hold room warmth while we bring a portable heater to your door.",
         },
         {
           id: "tkt-bldg-hv",
@@ -323,10 +383,13 @@ export function createPatternBlueprint(
           detail:
             "Confirm restoration window for front building central heating and hot water.",
           status: "in_progress",
-          dueLabel: "BY 10:15",
+          dueLabel: "CONFIRMING SLOT",
+          dueOffsetMin: 60,
           rule: "Lindenhof: heating and hot water",
           internalNote: "Arbio has no key to boiler room; HV Brandl owns system.",
           guestMilestoneEffect: "Building service restoration time confirmed",
+          guestVisible: true,
+          guestText: "the building heating",
         },
         {
           id: "tkt-bldg-scope",
@@ -337,9 +400,29 @@ export function createPatternBlueprint(
           detail:
             "Prepare proactive update for arriving guests and hold backup unit if outage extends past 16:00.",
           status: "in_progress",
-          dueLabel: "BY 11:30",
+          dueLabel: "IN ~45 MIN",
+          dueOffsetMin: 45,
           rule: "HOW_WE_WORK 11.5",
           guestMilestoneEffect: "Backup comfort option prepared",
+          guestVisible: true,
+          isPlanB: true,
+          planBText:
+            "Plan B: If building heating stays off tonight, a warm apartment is held for you.",
+        },
+        {
+          id: "tkt-bldg-ge-comp",
+          track: "internal",
+          team: "Guest Experience",
+          owner: "Priya Menon",
+          title: "Assess building outage compensation (confirm only after fix)",
+          detail:
+            "Calculate fair partial refund based on duration without hot water/heating; confirm only after comfort or fix is confirmed.",
+          status: "queued",
+          dueLabel: "AFTER FIX CONFIRMED",
+          rule: "HOW_WE_WORK Rules (Fix first, compensate second)",
+          internalNote: "A refund alone does not close a case.",
+          guestMilestoneEffect: "Stay compensation confirmed after fix",
+          guestVisible: false,
         },
       ],
       initialProgress: {
@@ -425,9 +508,14 @@ export function createPatternBlueprint(
           detail:
             "Provide verified backup Wi-Fi from adjacent apartment so guest makes their 11:00 call.",
           status: "in_progress",
-          dueLabel: "BY 09:35",
+          dueLabel: "IN ~15 MIN",
+          dueOffsetMin: 15,
           rule: "HOW_WE_WORK 8.3",
           guestMilestoneEffect: "Immediate backup Wi-Fi shared",
+          guestVisible: true,
+          guestText: "Backup Wi-Fi access",
+          guestAction:
+            "Keep Wi-Fi turned on in your device settings so you can join the neighbouring backup network right away.",
         },
         {
           id: "tkt-wifi-repair",
@@ -438,11 +526,14 @@ export function createPatternBlueprint(
           detail:
             "Correct outdated Vodafone Station knowledge entry after checking actual FRITZ!Box hardware.",
           status: "in_progress",
-          dueLabel: "BY 11:30",
+          dueLabel: "CONFIRMING SLOT",
+          dueOffsetMin: 90,
           rule: "HOW_WE_WORK 8.4",
           internalNote:
             "Knowledge entry outdated (Vodafone vs FRITZ!Box). Flag for knowledge update.",
           guestMilestoneEffect: "Line check and router repair underway",
+          guestVisible: true,
+          guestText: "the router line",
         },
       ],
       initialProgress: {
@@ -502,6 +593,107 @@ export function createPatternBlueprint(
     };
   }
 
+  if (patternId === "appliance_or_fixture_issue") {
+    return {
+      patternId,
+      patternLabel: "Appliance & Apartment Repair Plan",
+      scope: "unit",
+      severity: "high",
+      humanIntroMessage: `Hi ${guestFirstName}, this is Lena from the Arbio team. Thank you for walking through the quick checks in chat. I have arranged our local team to take care of the appliance issue and provide a practical workaround in the meantime.`,
+      initialTickets: [
+        {
+          id: "tkt-app-bridge",
+          track: "bridge",
+          team: "Guest Communication",
+          owner: "Lena Hartmann",
+          title: `Provide immediate workaround / replacement option for ${unitName}`,
+          detail:
+            "Share immediate practical workaround (e.g. spare equipment, nearby service option, or replacement delivery) based on guest diagnostic answers.",
+          status: "in_progress",
+          dueLabel: "IN ~25 MIN",
+          dueOffsetMin: 25,
+          rule: "HOW_WE_WORK 7.1",
+          guestMilestoneEffect: "Immediate comfort workaround arranged",
+          guestVisible: true,
+          guestText: "Immediate support option",
+        },
+        {
+          id: "tkt-app-repair",
+          track: "repair",
+          team: "Property Management",
+          owner: "Sophie Wendt",
+          title: `Schedule technician / Field Ops repair for ${unitName}`,
+          detail:
+            "Review diagnostic symptoms collected in guest chat and book local technician or Field Ops visit during agreed entry window.",
+          status: "in_progress",
+          dueLabel: "CONFIRMING SLOT",
+          dueOffsetMin: 90,
+          rule: "HOW_WE_WORK 7.2–7.4",
+          internalNote: "Visits during a stay are announced; nobody enters if guest says no.",
+          guestMilestoneEffect: "On-site technician visit scheduled",
+          guestVisible: true,
+          guestText: "the appliance",
+        },
+        {
+          id: "tkt-app-comms",
+          track: "comms",
+          team: "Guest Communication",
+          owner: "Lena Hartmann",
+          title: "Confirm entry window with guest before technician arrival",
+          detail:
+            "Keep guest updated with confirmed repair slot and close only after guest confirms.",
+          status: "in_progress",
+          dueLabel: "EVERY 30 MIN",
+          rule: "HOW_WE_WORK 7.4",
+          guestMilestoneEffect: "Proactive slot updates",
+          guestVisible: false,
+        },
+        {
+          id: "tkt-app-ge",
+          track: "internal",
+          team: "Guest Experience",
+          owner: "Priya Menon",
+          title: "Assess inconvenience credit if repair waits until next working day",
+          detail:
+            "Review impact and stay duration; confirm any gesture only after repair/workaround is in place.",
+          status: "queued",
+          dueLabel: "AFTER FIX CONFIRMED",
+          rule: "HOW_WE_WORK Rules (Fix first, compensate second)",
+          guestMilestoneEffect: "Stay gesture reviewed after fix",
+          guestVisible: false,
+        },
+      ],
+      initialProgress: {
+        patternId,
+        patternLabel: "Appliance & Apartment Repair Plan",
+        currentStep: 1,
+        causeFoundTime: "TODAY 10:00",
+        nowCardEyebrow: "Right now",
+        nowCardBody:
+          "Our local team has your diagnostic answers and is confirming an on-site repair window.",
+        guestStatusLine:
+          "We received your diagnostic details and are arranging both an immediate workaround and on-site repair.",
+        guestActiveSteps: [
+          {
+            id: "gs-app-bridge",
+            label: "Immediate workaround option being arranged",
+            state: "active",
+            timeWindow: "IN ~25 MIN",
+          },
+          {
+            id: "gs-app-repair",
+            label: "Technician repair slot being confirmed",
+            state: "active",
+            timeWindow: "CONFIRMING SLOT",
+          },
+        ],
+        awaitingGuestConfirmation: false,
+        updateCount: 1,
+      },
+      operationalEvents: [],
+    };
+  }
+
   // Default: health_or_relocation / general escalated support pattern
   return {
     patternId: "health_or_relocation",
@@ -519,10 +711,16 @@ export function createPatternBlueprint(
         detail:
           "Hold an equal or better apartment in the same building or nearby if relocation is needed.",
         status: "in_progress",
-        dueLabel: "BY 11:00",
+        dueLabel: "IN ~30 MIN",
+        dueOffsetMin: 30,
         rule: "HOW_WE_WORK 10.3",
         internalNote: "Hold unit before presenting option to guest.",
         guestMilestoneEffect: "Alternative stay option checked in parallel",
+        guestVisible: true,
+        guestText: "An immediate comfort option",
+        isPlanB: true,
+        planBText:
+          "Plan B: If the issue cannot be fixed quickly today, an alternative apartment is held for you.",
       },
       {
         id: "tkt-gen-inspect",
@@ -533,13 +731,16 @@ export function createPatternBlueprint(
         detail:
           "Assess reported issue on site and arrange specialist or cleaning partner if required.",
         status: "in_progress",
-        dueLabel: "BY 12:00",
+        dueLabel: "CONFIRMING SLOT",
+        dueOffsetMin: 60,
         rule: "HOW_WE_WORK 7.3",
         guestMilestoneEffect: "On-site assessment scheduled",
+        guestVisible: true,
+        guestText: "the apartment issue",
       },
       {
         id: "tkt-gen-ge",
-        track: "bridge",
+        track: "internal",
         team: "Guest Experience",
         owner: "Priya Menon",
         title: "Prepare fair stay adjustment review",
@@ -551,6 +752,7 @@ export function createPatternBlueprint(
         internalNote:
           "Guest Experience works Mon–Fri; GC may decide within weekend limits.",
         guestMilestoneEffect: "Internal review (hidden until confirmed)",
+        guestVisible: false,
       },
     ],
     initialProgress: {
