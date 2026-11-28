@@ -301,7 +301,10 @@ export function CompanyLiveWorkspace() {
 
   const fetchLive = useCallback(async () => {
     try {
-      const res = await fetch("/api/live-cases", { cache: "no-store" });
+      const res = await fetch("/api/live-cases?scope=operator", {
+        cache: "no-store",
+        headers: { "x-arbio-operator": "1" },
+      });
       if (!res.ok) return;
       const data = (await res.json()) as { liveCase: LiveCaseState | null };
       setLiveCase(data.liveCase);
@@ -321,7 +324,10 @@ export function CompanyLiveWorkspace() {
     try {
       const res = await fetch("/api/live-cases", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "x-arbio-operator": "1",
+        },
         body: JSON.stringify(payload),
       });
       if (res.ok) {

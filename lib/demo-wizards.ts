@@ -266,8 +266,8 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
       inside_now: {
         id: "inside_now",
         question: {
-          en: "Backup keybox is in the bike room (courtyard, left side; Studio 11 code 1937). Were you able to get inside?",
-          de: "Der Ersatzschlüssel ist in der Schlüsselbox im Fahrradraum (Innenhof links; Studio 11 Code 1937). Sind Sie jetzt in der Wohnung?",
+          en: "Were you able to get inside the apartment using your backup key?",
+          de: "Konnten Sie mit dem Ersatzschlüssel in die Wohnung gelangen?",
         },
         options: [
           {
@@ -601,9 +601,19 @@ export function matchWizardForMessage(
   return null;
 }
 
-export function advanceWizard(input: WizardAnswerInput): WizardAdvanceResult {
+export function advanceWizard(
+  input: WizardAnswerInput,
+  context?: { unitId?: string; unitName?: string }
+): WizardAdvanceResult {
   const tree = WIZARD_TREES[input.wizardId];
   const lang = input.language;
+  const unitHint = `${context?.unitId ?? ""} ${context?.unitName ?? ""}`.toLowerCase();
+  const isKanalblickUnit =
+    unitHint.includes("kanalblick") ||
+    unitHint.includes("unt-01c572fed84c") ||
+    unitHint.includes("unt-467bd4d4d64f");
+  const isLindenhofStudio11 =
+    unitHint.includes("studio 11") || unitHint.includes("unt-04d1cfc2733a");
 
   if (!tree) {
     return {
@@ -750,11 +760,16 @@ export function advanceWizard(input: WizardAnswerInput): WizardAdvanceResult {
       }
 
       return {
-        reply:
-          lang === "de"
+        reply: isKanalblickUnit
+          ? lang === "de"
             ? "Prüfen wir das Verhalten des Tastenfelds. Hinweis für Kanalblick: Der Haustür-Code (Siedle neben den Klingeln) für November 2026 lautet 4471#."
-            : "Let us check the keypad response. Note for Kanalblick: the building door Siedle keypad code for November 2026 is 4471#.",
-        sources: ["Studio 11: door and keypad", "Kanalblick: building door code"],
+            : "Let us check the keypad response. Note for Kanalblick: the building door Siedle keypad code for November 2026 is 4471#."
+          : lang === "de"
+            ? "Prüfen wir das Verhalten des Tastenfelds an Ihrer Wohnungstür."
+            : "Let us check the keypad response on your apartment door.",
+        sources: isKanalblickUnit
+          ? ["Kanalblick: building door code", "HOW_WE_WORK 6.1"]
+          : ["HOW_WE_WORK 6.1"],
         handover: false,
         wizard: buildStepPayload(tree, "keypad_state", 1, nextAnswers, lang),
         wizardCompletedSummary: null,
@@ -763,16 +778,41 @@ export function advanceWizard(input: WizardAnswerInput): WizardAdvanceResult {
 
     if (input.stepId === "keypad_state") {
       if (input.optionId === "red_blink_3x") {
+        if (isLindenhofStudio11) {
+          return {
+            reply:
+              lang === "de"
+                ? "Dreimal rotes Blinken bedeutet meist, dass das Schloss nicht erreicht wird oder die Batterie im Schloss (4x AA innen am Schloss) schwach ist. Bitte nutzen Sie die Ersatzschlüssel-Box im Fahrradraum (Innenhof links; für Studio 11 Code 1937)."
+                : "Blinking red 3 times usually means the lock cannot be reached or the lock battery (4x AA inside the lock) is low. Please use the backup keybox in the bike room (courtyard, left side; Studio 11 code 1937).",
+            sources: [
+              "Studio 11: door and keypad",
+              "Lindenhof house manual",
+              "HOW_WE_WORK 6.2",
+            ],
+            handover: false,
+            wizard: buildStepPayload(tree, "inside_now", 2, nextAnswers, lang),
+            wizardCompletedSummary: null,
+          };
+        }
         return {
           reply:
             lang === "de"
-              ? "Dreimal rotes Blinken bedeutet meist, dass das Schloss nicht erreicht wird oder die Batterie im Schloss (4x AA innen am Schloss) schwach ist. Bitte nutzen Sie die Ersatzschlüssel-Box im Fahrradraum (Innenhof links; für Studio 11 Code 1937)."
-              : "Blinking red 3 times usually means the lock cannot be reached or the lock battery (4x AA inside the lock) is low. Please use the backup keybox in the bike room (courtyard, left side; Studio 11 code 1937).",
-          sources: [
-            "Studio 11: door and keypad",
-            "Lindenhof house manual",
-            "HOW_WE_WORK 6.2",
-          ],
+              ? "Dreimal rotes Blinken bedeutet meist, dass das Schloss nicht erreicht wird oder die Batterie schwach ist. Ich prüfe den hinterlegten Ersatzschlüssel für Ihre Wohnung und bestätige gleich, ob Sie in der Wohnung sind."
+              : "Blinking red 3 times usually means the lock cannot be reached or the battery is low. Please check your check-in message for any backup keybox details and confirm below whether you are inside so we can assist immediately.",
+          sources: ["HOW_WE_WORK 6.2"],
+          handover: false,
+          wizard: buildStepPayload(tree, "inside_now", 2, nextAnswers, lang),
+          wizardCompletedSummary: null,
+        };
+      }
+
+      if (isLindenhofStudio11) {
+        return {
+          reply:
+            lang === "de"
+              ? "Bitte nutzen Sie den Ersatzschlüssel aus der Schlüsselbox im Fahrradraum (Innenhof links; für Studio 11 Code 1937) und bestätigen Sie, ob Sie in der Wohnung sind."
+              : "Please use the backup key from the keybox in the bike room (courtyard, left side; Studio 11 code 1937) and confirm whether you are inside.",
+          sources: ["HOW_WE_WORK 6.2", "Studio 11: door and keypad"],
           handover: false,
           wizard: buildStepPayload(tree, "inside_now", 2, nextAnswers, lang),
           wizardCompletedSummary: null,
@@ -782,9 +822,9 @@ export function advanceWizard(input: WizardAnswerInput): WizardAdvanceResult {
       return {
         reply:
           lang === "de"
-            ? "Bitte nutzen Sie den Ersatzschlüssel aus der Schlüsselbox im Fahrradraum (Innenhof links; für Studio 11 Code 1937) und bestätigen Sie, ob Sie in der Wohnung sind."
-            : "Please use the backup key from the keybox in the bike room (courtyard, left side; Studio 11 code 1937) and confirm whether you are inside.",
-        sources: ["HOW_WE_WORK 6.2", "Studio 11: door and keypad"],
+            ? "Bitte prüfen Sie Ihre Check-in-Hinweise zum Ersatzschlüssel und bestätigen Sie kurz, ob Sie in der Wohnung sind, damit wir bei Bedarf sofort den Bereitschaftsdienst schicken."
+            : "Please check your check-in instructions for backup key access and confirm whether you are inside so we can dispatch on-call support immediately if needed.",
+        sources: ["HOW_WE_WORK 6.2"],
         handover: false,
         wizard: buildStepPayload(tree, "inside_now", 2, nextAnswers, lang),
         wizardCompletedSummary: null,
@@ -820,15 +860,44 @@ export function advanceWizard(input: WizardAnswerInput): WizardAdvanceResult {
 
   // --- 3. Wi-Fi / Internet ---
   if (tree.id === "wifi_internet") {
+    const isKanalblick12 =
+      unitHint.includes("work and stay") ||
+      unitHint.includes("kanalblick 1.2") ||
+      unitHint.includes("unt-467bd4d4d64f");
+
     if (input.stepId === "wifi_issue") {
       if (input.optionId === "need_credentials") {
+        if (isKanalblick12) {
+          return {
+            reply:
+              lang === "de"
+                ? "Für Kanalblick Work and Stay lautet das aktuelle WLAN \"KB12-5G\" (FRITZBox 5590 Fiber im Flurschrank, oberstes Fach). Die Zugangsdaten stehen auch auf der Rückseite der FRITZBox und in Ihrer Check-in-Nachricht."
+                : "For Kanalblick Work and Stay, the active Wi-Fi network is \"KB12-5G\" (FRITZBox 5590 Fiber on the top shelf of the hallway cupboard). The password is on the router label and in your check-in message.",
+            sources: ["cleaning_and_repairs #31906841", "HOW_WE_WORK 8.1"],
+            handover: false,
+            wizard: null,
+            wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
+          };
+        }
+        if (isLindenhofStudio11) {
+          return {
+            reply:
+              lang === "de"
+                ? "Für Lindenhof Studio 11 lautet das WLAN \"Lindenhof-11\" mit dem Passwort \"Kastanie-2203\" (Router im Regal neben dem TV)."
+                : "For Lindenhof Studio 11, the Wi-Fi network is \"Lindenhof-11\" with password \"Kastanie-2203\" (router on the shelf next to the TV).",
+            sources: ["HOW_WE_WORK 8.1"],
+            handover: false,
+            wizard: null,
+            wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
+          };
+        }
         return {
           reply:
             lang === "de"
-              ? "Für Kanalblick 1.2 lautet das WLAN \"Kanalblick-12\" mit dem Passwort \"Neukoelln2020\" (Vodafone Station im Flurschrank, oberstes Fach). Für Lindenhof Studio 11 lautet das WLAN \"Lindenhof-11\" mit dem Passwort \"Kastanie-2203\" (Router im Regal neben dem TV). Für andere Wohnungen schickt Guest Communication die Zugangsdaten erneut zu."
-              : "For Kanalblick 1.2, the Wi-Fi network is \"Kanalblick-12\" with password \"Neukoelln2020\" (Vodafone Station in the hallway cupboard, top shelf). For Lindenhof Studio 11, the network is \"Lindenhof-11\" with password \"Kastanie-2203\" (router on the shelf next to the TV). For other flats, Guest Communication can resend your unit credentials.",
-          sources: ["Kanalblick 1.2 internet", "HOW_WE_WORK 8.1"],
-          handover: false,
+              ? "Ihre persönlichen WLAN-Zugangsdaten stehen in Ihrer Check-in-Nachricht sowie direkt auf dem Etikett an Ihrem Apartment-Router. Falls Sie sie nicht finden, übergebe ich kurz an Guest Communication zum erneuten Zusenden."
+              : "Your apartment Wi-Fi network and password are listed in your check-in message and on the label of your in-apartment router. If you cannot find them, Guest Communication will resend your credentials shortly.",
+          sources: ["HOW_WE_WORK 8.1"],
+          handover: true,
           wizard: null,
           wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
         };
@@ -839,7 +908,7 @@ export function advanceWizard(input: WizardAnswerInput): WizardAdvanceResult {
           lang === "de"
             ? "Prüfen wir als Nächstes den Router-Neustart."
             : "Let us check whether the router has been restarted.",
-        sources: ["HOW_WE_WORK 8.2", "Kanalblick 1.2 internet"],
+        sources: ["HOW_WE_WORK 8.2"],
         handover: false,
         wizard: buildStepPayload(tree, "router_restarted", 1, nextAnswers, lang),
         wizardCompletedSummary: null,
@@ -851,9 +920,15 @@ export function advanceWizard(input: WizardAnswerInput): WizardAdvanceResult {
         return {
           reply:
             lang === "de"
-              ? "Bitte ziehen Sie das schwarze Stromkabel an der Rückseite des Routers (z. B. Vodafone Station im Flurschrank, oberstes Fach) ab, warten Sie 30 Sekunden und stecken Sie es wieder ein. Nach etwa 5 Minuten sollten die Lichter weiß leuchten. Geben Sie anschließend das Passwort erneut ein."
-              : "Please unplug the black power cable at the back of the router (for example, the Vodafone Station in the hallway cupboard, top shelf), wait 30 seconds, and plug it back in. Wait about 5 minutes until the lights turn white, then enter the password again.",
-          sources: ["Kanalblick 1.2 internet", "HOW_WE_WORK 8.2"],
+              ? isKanalblick12
+                ? "Bitte trennen Sie das Stromkabel an der FRITZBox 5590 Fiber (Flurschrank, oberstes Fach) für 30 Sekunden vom Strom und stecken Sie es wieder ein. Nach etwa 3 bis 5 Minuten sollte das WLAN \"KB12-5G\" wieder verbunden sein."
+                : "Bitte ziehen Sie das Stromkabel an der Rückseite Ihres Apartment-Routers für 30 Sekunden ab und stecken Sie es wieder ein. Nach etwa 3 bis 5 Minuten sollte die Internet-LED wieder stabil leuchten."
+              : isKanalblick12
+                ? "Please unplug the power cable on the FRITZBox 5590 Fiber (hallway cupboard, top shelf) for 30 seconds and plug it back in. Wait 3 to 5 minutes until \"KB12-5G\" reconnects."
+                : "Please unplug the power cable at the back of your apartment router for 30 seconds and plug it back in. Wait about 3 to 5 minutes until the internet light stabilizes.",
+          sources: isKanalblick12
+            ? ["cleaning_and_repairs #31906841", "HOW_WE_WORK 8.2"]
+            : ["HOW_WE_WORK 8.2"],
           handover: false,
           wizard: null,
           wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),

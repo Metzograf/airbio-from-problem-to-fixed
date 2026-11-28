@@ -3,7 +3,13 @@ import path from "node:path";
 import { NextResponse } from "next/server";
 import { generateObject } from "ai";
 import { google } from "@ai-sdk/google";
+import { z } from "zod";
+import { resolveGeminiModel } from "@/lib/gemini-model";
 import { loadCaseContextForInterpret } from "@/lib/data";
+import {
+  formatLearnedContextForPrompt,
+  retrieveLearnedMemories,
+} from "@/lib/learning-memory";
 import {
   CaseInterpretationSchema,
   type CaseInterpretation,
@@ -83,6 +89,16 @@ function buildUserPrompt(caseId: string, overrideHistory?: HistoryInputMessage[]
     )
     .join("\n");
 
+  const learnedLookup = retrieveLearnedMemories({
+    unitId: ctx.unit.resourceId,
+    unitName: ctx.unit.profile.name,
+    messageText: transcript,
+    onlyApproved: true,
+    maxResults: 5,
+    recordHit: true,
+  });
+  const learnedBlock = formatLearnedContextForPrompt(learnedLookup.matched);
+
   return [
     `CURRENT TIME: ${ctx.now} (Saturday 28 November 2026, 10:00 Europe/Berlin)`,
     "",
@@ -133,6 +149,13 @@ function buildUserPrompt(caseId: string, overrideHistory?: HistoryInputMessage[]
     "",
     "LINKED KNOWLEDGE ENTRIES:",
     knowledgeText,
+    ...(learnedBlock
+      ? [
+          "",
+          "LEARNED OPERATIONAL PRECEDENTS & ASSET FACTS (APPLY THESE PAST HUMAN DECISIONS & CITE SOURCE):",
+          learnedBlock,
+        ]
+      : []),
     "",
     "PEOPLE & PARTNERS ON DUTY (SATURDAY 28 NOV 2026, BERLIN):",
     rosterText,
@@ -148,27 +171,93 @@ function buildUserPrompt(caseId: string, overrideHistory?: HistoryInputMessage[]
   ].join("\n");
 }
 
+const InterpretRequestSchema = z.object({
+  caseId: z.string().regex(/^S\d{2}$/).optional(),
+  messages: z
+    .array(
+      z.union([
+        z.object({
+          date: z.string(),
+          isIncoming: z.boolean(),
+          sentBy: z.string().nullable(),
+          body: z.string().max(4000),
+        }),
+        z.object({
+          id: z.string().optional(),
+          at: z.string(),
+          role: z.enum(["guest", "automation", "team"]),
+          text: z.string().max(4000),
+        }),
+      ])
+    )
+    .max(50)
+    .optional(),
+});
+
 export async function POST(request: Request) {
   let caseId = "S01";
   let overrideHistory: HistoryInputMessage[] | undefined;
 
   if (request) {
-    try {
-      const body = (await request.json()) as {
-        caseId?: string;
-        messages?: HistoryInputMessage[];
-      };
-      if (body?.caseId) caseId = body.caseId;
-      if (Array.isArray(body?.messages)) overrideHistory = body.messages;
-    } catch {
-      // Empty body is valid (defaults to S01)
+    const rawText = await request.text().catch(() => "");
+    if (rawText.trim().length > 0) {
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(rawText);
+      } catch {
+        return NextResponse.json(
+          { error: "Invalid JSON in interpret request." },
+          { status: 400 }
+        );
+      }
+      const parsedBody = InterpretRequestSchema.safeParse(parsedJson);
+      if (!parsedBody.success) {
+        return NextResponse.json(
+          { error: "Invalid interpret request payload." },
+          { status: 400 }
+        );
+      }
+      if (parsedBody.data.caseId) caseId = parsedBody.data.caseId;
+      if (parsedBody.data.messages) {
+        overrideHistory = parsedBody.data.messages.map((m) =>
+          "body" in m
+            ? m
+            : {
+                date: m.at,
+                isIncoming: m.role === "guest",
+                sentBy:
+                  m.role === "guest"
+                    ? null
+                    : m.role === "automation"
+                      ? "Auto-reply"
+                      : "Arbio Team",
+                body: m.text,
+              }
+        );
+      }
     }
   }
 
-  const modelId = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+  let userPrompt: string;
+  try {
+    userPrompt = buildUserPrompt(caseId, overrideHistory);
+  } catch {
+    return NextResponse.json(
+      { error: `Unknown caseId: ${caseId}` },
+      { status: 404 }
+    );
+  }
+
+  const modelId = resolveGeminiModel();
   const useFixture = process.env.USE_FIXTURE === "1";
 
   if (useFixture) {
+    if (caseId !== "S01") {
+      return NextResponse.json(
+        { error: `Fixture fallback is only available for S01 (requested ${caseId}).` },
+        { status: 503 }
+      );
+    }
     const payload: InterpretResponse = {
       interpretation: loadFixture(),
       source: "fixture",
@@ -179,6 +268,12 @@ export async function POST(request: Request) {
 
   const apiKey = process.env.GOOGLE_GENERATIVE_AI_API_KEY;
   if (!apiKey) {
+    if (caseId !== "S01") {
+      return NextResponse.json(
+        { error: "GOOGLE_GENERATIVE_AI_API_KEY is not configured." },
+        { status: 503 }
+      );
+    }
     const payload: InterpretResponse = {
       interpretation: loadFixture(),
       source: "fixture",
@@ -188,13 +283,17 @@ export async function POST(request: Request) {
     return NextResponse.json(payload);
   }
 
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 15000);
+
   try {
     const { object } = await generateObject({
       model: google(modelId),
       schema: CaseInterpretationSchema,
       system: buildSystemPrompt(),
-      prompt: buildUserPrompt(caseId, overrideHistory),
+      prompt: userPrompt,
       temperature: 0.2,
+      abortSignal: controller.signal,
     });
 
     const payload: InterpretResponse = {
@@ -204,16 +303,25 @@ export async function POST(request: Request) {
     };
     return NextResponse.json(payload);
   } catch (error) {
-    const message =
+    const rawMessage =
       error instanceof Error ? error.message : "Unknown Gemini API error";
-    console.error("[interpret] Gemini call failed, falling back to fixture:", message);
+    console.error("[interpret] Gemini call failed, falling back to fixture:", rawMessage);
+
+    if (caseId !== "S01") {
+      return NextResponse.json(
+        { error: "Upstream model interpretation unavailable." },
+        { status: 503 }
+      );
+    }
 
     const payload: InterpretResponse = {
       interpretation: loadFixture(),
       source: "fixture",
       model: modelId,
-      fallbackReason: message,
+      fallbackReason: "Upstream Gemini request failed; served grounded S01 fixture.",
     };
     return NextResponse.json(payload);
+  } finally {
+    clearTimeout(timeoutId);
   }
 }

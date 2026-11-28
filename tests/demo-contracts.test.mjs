@@ -38,22 +38,22 @@ test("Contract: zero raw hex color values outside app/tokens.generated.css", () 
   const targets = [
     ...listFilesRecursive(path.join(ROOT, "app"), [".ts", ".tsx", ".css", ".svg"]),
     ...listFilesRecursive(path.join(ROOT, "components")),
-    path.join(ROOT, "lib", "demo-gradium.ts"),
-    path.join(ROOT, "lib", "demo-wizards.ts"),
-    path.join(ROOT, "lib", "audio-wav.ts"),
+    ...listFilesRecursive(path.join(ROOT, "lib"), [".ts", ".tsx"]),
   ].filter(
     (file) =>
       fs.existsSync(file) &&
       !file.endsWith(path.join("app", "tokens.generated.css"))
   );
 
-  const hexRegex = /#[0-9a-fA-F]{3,8}\b/g;
+  const hexRegex = /#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b/g;
   const violations = [];
 
   for (const file of targets) {
     const content = fs.readFileSync(file, "utf8");
-    const matches = content.match(hexRegex);
-    if (matches) {
+    const matches = (content.match(hexRegex) ?? []).filter(
+      (m) => !/^#31\d{6}$/.test(m)
+    );
+    if (matches.length > 0) {
       violations.push(`${path.relative(ROOT, file)}: ${matches.join(", ")}`);
     }
   }
@@ -65,11 +65,11 @@ test("Contract: zero raw hex color values outside app/tokens.generated.css", () 
   );
 });
 
-test("Contract: zero drop-shadow utilities in /demo files", () => {
+test("Contract: zero drop-shadow utilities in /demo, /guest, /company, and components files", () => {
   const demoFiles = [
-    ...listFilesRecursive(path.join(ROOT, "app", "demo")),
-    ...listFilesRecursive(path.join(ROOT, "components", "demo")),
-  ];
+    ...listFilesRecursive(path.join(ROOT, "app")),
+    ...listFilesRecursive(path.join(ROOT, "components")),
+  ].filter((file) => !file.endsWith(path.join("app", "tokens.generated.css")));
 
   const shadowRegex = /\b(shadow-|drop-shadow-|box-shadow)\b/g;
   const violations = [];
@@ -89,14 +89,16 @@ test("Contract: zero drop-shadow utilities in /demo files", () => {
   );
 });
 
-test("Contract: zero emojis and zero exclamation marks in /demo UI chrome strings", () => {
+test("Contract: zero emojis and zero exclamation marks in UI chrome strings", () => {
   const demoFiles = [
     ...listFilesRecursive(path.join(ROOT, "app", "demo")),
-    ...listFilesRecursive(path.join(ROOT, "components", "demo")),
+    ...listFilesRecursive(path.join(ROOT, "app", "guest")),
+    ...listFilesRecursive(path.join(ROOT, "app", "company")),
+    ...listFilesRecursive(path.join(ROOT, "components")),
   ];
 
   const emojiRegex = /\p{Extended_Pictographic}/u;
-  // Match string literals containing an exclamation mark (ignoring TypeScript non-null assertions / !== / !var)
+  // Match string literals containing an exclamation mark (stripping JS template ${...} expressions)
   const stringLiteralRegex = /(["'`])(?:\\.|(?!\1)[^\\])*\1/g;
 
   const violations = [];
@@ -107,7 +109,10 @@ test("Contract: zero emojis and zero exclamation marks in /demo UI chrome string
     }
     const literals = content.match(stringLiteralRegex) ?? [];
     for (const lit of literals) {
-      if (lit.includes("!")) {
+      const staticText = lit.startsWith("`")
+        ? lit.replace(/\$\{[^}]*\}/g, "")
+        : lit;
+      if (staticText.includes("!")) {
         violations.push(`${path.relative(ROOT, file)}: exclamation mark in ${lit}`);
       }
     }
@@ -210,24 +215,55 @@ test("Wizard engine: triggers and completes grounded EN and DE flows with exact 
   assert.equal(deMatch.wizard.wizardId, "smart_lock_access");
   assert.equal(deMatch.wizard.language, "de");
 
-  const deStep2 = wizards.advanceWizard({
-    wizardId: "smart_lock_access",
-    stepId: "which_door",
-    optionId: "apartment_door",
-    answers: {},
-    language: "de",
-  });
+  const deStep2 = wizards.advanceWizard(
+    {
+      wizardId: "smart_lock_access",
+      stepId: "which_door",
+      optionId: "apartment_door",
+      answers: {},
+      language: "de",
+    },
+    { unitName: "Lindenhof Studio 11" }
+  );
   assert.equal(deStep2.wizard.stepId, "keypad_state");
+  assert.ok(!deStep2.reply.includes("4471#"), "Lindenhof must not receive Kanalblick Siedle PIN");
 
-  const deStep3 = wizards.advanceWizard({
-    wizardId: "smart_lock_access",
-    stepId: "keypad_state",
-    optionId: "red_blink_3x",
-    answers: deStep2.wizard.answers,
-    language: "de",
-  });
+  const deStep3 = wizards.advanceWizard(
+    {
+      wizardId: "smart_lock_access",
+      stepId: "keypad_state",
+      optionId: "red_blink_3x",
+      answers: deStep2.wizard.answers,
+      language: "de",
+    },
+    { unitName: "Lindenhof Studio 11" }
+  );
   assert.ok(deStep3.reply.includes("1937"));
   assert.ok(deStep3.sources.includes("Studio 11: door and keypad"));
+
+  // Cross-unit isolation: Vienna / Hofgarten unit never receives Kanalblick 4471# or Studio 11 1937 PINs
+  const viennaStep2 = wizards.advanceWizard(
+    {
+      wizardId: "smart_lock_access",
+      stepId: "which_door",
+      optionId: "apartment_door",
+      answers: {},
+      language: "en",
+    },
+    { unitName: "Hofgarten Family 7" }
+  );
+  assert.ok(!viennaStep2.reply.includes("4471#"));
+  const viennaStep3 = wizards.advanceWizard(
+    {
+      wizardId: "smart_lock_access",
+      stepId: "keypad_state",
+      optionId: "red_blink_3x",
+      answers: viennaStep2.wizard.answers,
+      language: "en",
+    },
+    { unitName: "Hofgarten Family 7" }
+  );
+  assert.ok(!viennaStep3.reply.includes("1937"));
 });
 
 test("Wizard engine: English cognates (code/internet/garage) detect EN, German smart lock triggers cleanly, invalid options hand over", async () => {

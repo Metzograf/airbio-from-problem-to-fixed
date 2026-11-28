@@ -1,6 +1,6 @@
 import { Badge } from "./Badge";
 
-export type TrackType = "bridge" | "repair";
+export type TrackType = "bridge" | "repair" | "comms" | "internal";
 
 export interface TrackLabelProps {
   track: TrackType;
@@ -18,7 +18,7 @@ export function TrackLabel({ track, className = "" }: TrackLabelProps) {
 
   return (
     <Badge variant="neutral" className={className}>
-      REPAIR
+      {track.toUpperCase()}
     </Badge>
   );
 }

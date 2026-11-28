@@ -1,21 +1,19 @@
-import { listCasesWithConversations, loadGuestCaseBundle } from "@/lib/data";
-import { AppShell } from "@/components/AppShell";
-import { GuestChatWorkspace } from "@/components/GuestChatWorkspace";
+import crypto from "node:crypto";
+import { redirect } from "next/navigation";
 
-interface GuestPageProps {
-  searchParams: Promise<{ case?: string }>;
+export const dynamic = "force-dynamic";
+
+interface GuestIndexProps {
+  searchParams: Promise<{ debug?: string; demo?: string }>;
 }
 
-export default async function GuestPage({ searchParams }: GuestPageProps) {
+export default async function GuestIndexPage({
+  searchParams,
+}: GuestIndexProps) {
   const params = await searchParams;
-  const cases = listCasesWithConversations();
-  const requested = params.case?.trim().toUpperCase() || "S01";
-  const selectedCase = cases.find((c) => c.id === requested) ?? cases[0];
-  const bundle = loadGuestCaseBundle(selectedCase.id);
-
-  return (
-    <AppShell cases={cases} selectedCaseId={bundle.caseId}>
-      <GuestChatWorkspace key={bundle.caseId} bundle={bundle} />
-    </AppShell>
+  const sessionId = `s-${crypto.randomUUID()}`;
+  const wantDebug = params.debug === "true" || params.demo !== undefined;
+  redirect(
+    wantDebug ? `/guest/${sessionId}?debug=true` : `/guest/${sessionId}`
   );
 }

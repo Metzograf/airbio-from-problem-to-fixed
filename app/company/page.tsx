@@ -1,35 +1,28 @@
-import { listCasesWithConversations, loadGuestCaseBundle } from "@/lib/data";
-import { AppShell } from "@/components/AppShell";
+import { cookies } from "next/headers";
 import { CompanyInboxWorkspace } from "@/components/CompanyInboxWorkspace";
+import {
+  constantTimeMatches,
+  isOperatorSecretConfigured,
+  issueServerOperatorToken,
+  OPERATOR_SESSION_COOKIE,
+} from "@/lib/operator-auth";
 
-interface CompanyPageProps {
-  searchParams: Promise<{ case?: string; pre?: string; demo?: string }>;
-}
+export const dynamic = "force-dynamic";
 
-export default async function CompanyPage({ searchParams }: CompanyPageProps) {
-  const params = await searchParams;
-  const cases = listCasesWithConversations();
-  const isPredefined = params.pre !== undefined || params.demo !== undefined;
+export default async function CompanyPage() {
+  const expectedToken = issueServerOperatorToken();
+  if (!isOperatorSecretConfigured()) {
+    return <CompanyInboxWorkspace operatorToken={expectedToken} />;
+  }
 
-  const requested = params.case?.trim().toUpperCase() || "S01";
-  const selectedCase = cases.find((c) => c.id === requested) ?? cases[0];
-  const bundle = loadGuestCaseBundle(selectedCase.id);
+  const cookieStore = await cookies();
+  const existing = cookieStore.get(OPERATOR_SESSION_COOKIE)?.value ?? "";
+  const unlocked = constantTimeMatches(existing, expectedToken);
 
   return (
-    <AppShell cases={cases} selectedCaseId={bundle.caseId}>
-      <CompanyInboxWorkspace
-        mode={isPredefined ? "predefined" : "live"}
-        cases={cases}
-        selectedCaseId={bundle.caseId}
-        caseTitle={bundle.title}
-        whatIsGoingOn={bundle.whatIsGoingOn}
-        guestName={bundle.reservation.guest.fullName}
-        guestFirstName={bundle.reservation.guest.firstName}
-        unitName={bundle.unit.profile.name}
-        cityName={bundle.unit.inherited.cityName}
-        channelName={bundle.reservation.channelName}
-        initialPredefinedMessages={bundle.initialMessages}
-      />
-    </AppShell>
+    <CompanyInboxWorkspace
+      operatorToken={unlocked ? expectedToken : undefined}
+      requiresOperatorUnlock={!unlocked}
+    />
   );
 }

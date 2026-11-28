@@ -22,7 +22,7 @@ Arbio Case Roadmap turns an escalated guest conversation into a structured **Bri
 
    Environment variables:
    - `GOOGLE_GENERATIVE_AI_API_KEY`: Google AI Studio API key for Gemini.
-   - `GEMINI_MODEL`: Model ID (defaults to `gemini-2.5-flash`).
+   - `GEMINI_MODEL`: Model ID (defaults to `gemini-3.8-flash`).
    - `USE_FIXTURE`: Set to `1` to return `fixtures/s01-interpretation.json` without calling Gemini.
 
 3. **Generate design tokens from `DESIGN.md`**
