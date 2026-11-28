@@ -24,7 +24,7 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Arbio Case Roadmap — S01",
+  title: "Arbio Case Roadmap",
   description:
     "Guest problem interpretation, bridge-before-repair dispatch, and live guest roadmap for Arbio operations.",
 };
