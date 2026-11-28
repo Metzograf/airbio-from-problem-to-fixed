@@ -1,29 +1,46 @@
 import { listCasesWithConversations, loadGuestCaseBundle } from "@/lib/data";
 import { AppShell } from "@/components/AppShell";
+import { CompanyCaseWorkspace } from "@/components/CompanyCaseWorkspace";
 import { CompanyInboxWorkspace } from "@/components/CompanyInboxWorkspace";
+import { resolveOperatorAccess } from "./operator-access";
+
+export const dynamic = "force-dynamic";
 
 interface CompanyPageProps {
   searchParams: Promise<{ case?: string; pre?: string; demo?: string }>;
 }
 
+/**
+ * `/company?case=Sxx` (or `?pre=1`) opens the predefined team inbox for a
+ * situation from data/. Bare `/company` is the live multi-session inbox fed
+ * by `/guest/<sessionId>`, behind operator access.
+ */
 export default async function CompanyPage({ searchParams }: CompanyPageProps) {
   const params = await searchParams;
-  const cases = listCasesWithConversations();
-  // A requested case always refers to the predefined data set, so `case` alone
-  // also opens predefined mode. Bare /company is the live view fed by /demo.
   const isPredefined =
     params.pre !== undefined ||
     params.demo !== undefined ||
     params.case !== undefined;
 
+  if (!isPredefined) {
+    const access = await resolveOperatorAccess();
+    return (
+      <CompanyInboxWorkspace
+        operatorToken={access.operatorToken}
+        requiresOperatorUnlock={access.requiresOperatorUnlock}
+        operatorAccessUnavailable={access.operatorAccessUnavailable}
+      />
+    );
+  }
+
+  const cases = listCasesWithConversations();
   const requested = params.case?.trim().toUpperCase() || "S01";
   const selectedCase = cases.find((c) => c.id === requested) ?? cases[0];
   const bundle = loadGuestCaseBundle(selectedCase.id);
 
   return (
     <AppShell cases={cases} selectedCaseId={bundle.caseId}>
-      <CompanyInboxWorkspace
-        mode={isPredefined ? "predefined" : "live"}
+      <CompanyCaseWorkspace
         cases={cases}
         selectedCaseId={bundle.caseId}
         caseTitle={bundle.title}

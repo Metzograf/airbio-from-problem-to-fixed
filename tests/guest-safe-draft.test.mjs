@@ -180,3 +180,61 @@ test("Playbooks: Vienna cases get no Berlin people, S10/S12 are not heating plan
     assert.ok(!all.includes(invented), `no "${invented}" in playbooks`);
   }
 });
+
+test("Guest-safe free text: reviewer probes are all blocked (codes, names, times, promises)", async () => {
+  const gs = await loadTsModule("lib/guest-safe-draft.ts");
+  // scratchpad/revM1/probe.mjs
+  const blocked = [
+    "The door code is 1937", "Code 4 4 7 1 #", "4-4-7-1#", "Wifi password Dachboden-3376",
+    "Dachboden-3376", "Key box 2580", "1937", "Use 4471# at the gate", "Sophie is coming",
+    "Frau Weiß approved", "A technician comes at 16:00", "Technician today 16:00 to 16:30",
+    "We hold a flat for you from 17.30", "Replacement flat ready at 5:30 pm", "You get 20 % back",
+    "You get twenty percent back", "We will move you to a hotel", "Lena will call you",
+    "Call 030 1234567", "second electric heater on the way", "another heater is coming",
+    "Marek brings a heater", "free night for you", "Tomás is on his way", "heater no. 2 arrives",
+    "Balcony 21 is ready for you", "Refund approved", "We pay you back", "kowalczyk",
+    "K o w a l c z y k", "Neukoelln2020", "Kastanie-2203", "extra portable heater for the bedroom",
+    // Follow-up probes from the guest-safety review
+    "Heute 17 Uhr", "at half past five", "noon", "S o p h i e is coming", "Electro Blitz",
+    "We reserved a flat for you", "Ersatzwohnung steht bereit", "The apartment is ready for you",
+    "L e n a will call", "Deine Wohnung steht für dich bereit",
+  ];
+  for (const text of blocked) {
+    assert.equal(gs.isGuestSafeFreeText(text), false, `must be blocked: ${text}`);
+  }
+  for (const ok of [
+    "Local colleague checking warmth options",
+    "Heating technician visit being arranged",
+    "Another place to stay checked in parallel",
+    "Updates at least every 30 minutes",
+    "Keep windows closed",
+    "Repair visit being arranged",
+    "Your message is with the right team",
+    "Backup connection checked",
+    "Live updates on your status card",
+    "A team member will answer soon",
+  ]) {
+    assert.equal(gs.isGuestSafeFreeText(ok), true, `should pass: ${ok}`);
+  }
+  assert.equal(gs.isConfirmedWindowLabel("Today 16:00"), true);
+  assert.equal(gs.isConfirmedWindowLabel("Today 16:00 to 16:30"), false);
+});
+
+test("Guest-safe free text: every guest-visible playbook milestone passes; names mirror people.json", async () => {
+  const gs = await loadTsModule("lib/guest-safe-draft.ts");
+  const pb = await loadTsModule("lib/playbooks.ts");
+  const situations = readJson("situations.json");
+  const people = readJson("people.json");
+  const ids = [...situations.map((s) => s.id), "LIVE"];
+  for (const id of ids) {
+    const s = situations.find((x) => x.id === id);
+    const bp = pb.createPatternBlueprint(id, s?.title ?? "washing machine broken", s?.whatIsGoingOn ?? "washing machine broken", "Guest", "Lindenhof Loft 31");
+    for (const t of bp.initialTickets.filter((x) => pb.isGuestVisibleTicket(x))) {
+      assert.equal(gs.isGuestSafeFreeText(t.guestMilestoneEffect), true, `${id} ${t.id}: ${t.guestMilestoneEffect}`);
+    }
+  }
+  const named = people.filter((p) => ["Employee", "Technician", "Cleaner", "Owner"].includes(p.type) || /CleanCrew|Sauber/.test(p.name));
+  for (const p of named) {
+    assert.ok(gs.STAFF_AND_PARTNER_NAMES.includes(p.name), `${p.name} is in the guard list`);
+  }
+});

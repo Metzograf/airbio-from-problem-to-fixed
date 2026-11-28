@@ -5,6 +5,10 @@ import { generateObject } from "ai";
 import { google } from "@ai-sdk/google";
 import { z } from "zod";
 import {
+  getFastGeminiProviderOptions,
+  resolveGeminiModel,
+} from "@/lib/gemini-model";
+import {
   findCaseIdWithConversation,
   isAiUsableKnowledge,
   loadGuestCaseBundle,
@@ -403,7 +407,9 @@ export async function POST(request: Request) {
 
   const useFixture = process.env.USE_FIXTURE === "1";
   const apiKey = process.env.GOOGLE_GENERATIVE_AI_API_KEY;
-  const modelId = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+  const modelId = resolveGeminiModel();
+  // Learned memory (lib/learning-memory.ts) is operator-side only: it is not
+  // added to this guest prompt and never answers the guest directly.
 
   if (useFixture || !apiKey) {
     if (!useFixture && !apiKey) {
@@ -421,6 +427,7 @@ export async function POST(request: Request) {
     try {
       const { object } = await generateObject({
         model: google(modelId),
+        providerOptions: getFastGeminiProviderOptions(modelId),
         schema: AutoReplyObjectSchema,
         system: buildSystemPrompt(firstName),
         prompt: buildUserPrompt(bundle, messages, newMessage),

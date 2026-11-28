@@ -22,7 +22,8 @@ export function AppShell({
   const isCompany = pathname.startsWith("/company");
 
   // Company links always carry pre=1: a case chosen here exists in the
-  // predefined data set. Live mode (fed by /demo) is reached via bare /company.
+  // predefined data set (components/CompanyCaseWorkspace). The live inbox,
+  // fed by /guest/<sessionId>, is reached via bare /company.
   const companyHref = `/company?pre=1&case=${encodeURIComponent(selectedCaseId)}`;
 
   function handleCaseChange(nextCaseId: string) {

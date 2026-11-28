@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import type {
   WizardCompletedItem,
   WizardStepPayload,
@@ -19,8 +20,32 @@ import {
 import {
   MessageThread,
   type DemoChatMessage,
+  type LiveGuestStatusInfo,
 } from "@/components/demo/MessageThread";
+import {
+  QuestionBottomSheet,
+  type DiagnosticQuestion,
+} from "@/components/demo/QuestionBottomSheet";
+import type { PendingHandoverPrompt } from "@/components/demo/HandoverPromptCard";
+import {
+  SupportHistorySidebar,
+  type GuestHistoryStatus,
+  type GuestSupportHistoryItem,
+} from "@/components/demo/SupportHistorySidebar";
+import type {
+  GuestProgressState,
+  ParallelTicket,
+  ProblemPatternId,
+} from "@/lib/playbooks";
+import {
+  toGuestStatusView,
+  type GuestViewCaseInput,
+} from "@/lib/guest-status-view";
 import { useVisualViewport } from "@/components/demo/useVisualViewport";
+import {
+  createGuestSessionId,
+  isGuestSessionId,
+} from "@/components/demo/guest-session-id";
 
 export interface QuickPromptItem {
   id: string;
@@ -29,11 +54,20 @@ export interface QuickPromptItem {
   text: string;
 }
 
+export interface DebugCaseOption {
+  id: string;
+  title: string;
+  unitName: string;
+  messages: QuickPromptItem[];
+}
+
 interface DemoChatAppProps {
+  initialSessionId?: string;
   propertyLabel: string;
-  knowledgeCount: number;
-  showQuickPrompts?: boolean;
-  quickPrompts?: QuickPromptItem[];
+  debugMode?: boolean;
+  debugCases?: DebugCaseOption[];
+  /** Preselected case in the debug panel (from `/demo?case=Sxx`). */
+  initialDebugCaseId?: string;
 }
 
 interface ChatApiResponse {
@@ -41,8 +75,32 @@ interface ChatApiResponse {
   language: "en" | "de";
   sources: string[];
   handover: boolean;
+  dispatchApproved?: boolean;
+  liveCase?: {
+    createdAt: number;
+    causeFoundAt?: number;
+    dispatchedAt?: number;
+    repairedAt?: number;
+    guestConfirmedAt?: number;
+    lastGuestUpdateAt: number;
+    updateIntervalMin: number;
+    patternId?: ProblemPatternId;
+    patternLabel: string;
+    tickets: ParallelTicket[];
+    outcomeHeadline?: string;
+    customSubline?: string;
+    customRightNow?: string;
+    handover?: boolean;
+    dispatchApproved?: boolean;
+    progress?: GuestProgressState | null;
+  } | null;
   wizard?: WizardStepPayload | null;
   wizardCompletedSummary?: WizardCompletedItem[] | null;
+  confidence?: number;
+  confidenceThreshold?: number;
+  askHandoverConfirmation?: boolean;
+  handoverSummary?: string;
+  followUpQuestions?: DiagnosticQuestion[];
   provider?: "gemini" | "grounded-fallback";
   error?: string;
 }
@@ -103,37 +161,391 @@ async function downscaleImageToDataUrl(file: File): Promise<PendingImage> {
   }
 }
 
+const SESSIONS_INDEX_KEY = "arbio:guest-sessions-index";
+
+function createSessionId(): string {
+  return createGuestSessionId();
+}
+
+function getStorageKey(sessionId: string): string {
+  return `arbio:guest-session:${sessionId}`;
+}
+
+function deriveHistoryEntry(
+  sid: string,
+  messages: DemoChatMessage[],
+  liveStatus: LiveGuestStatusInfo | null | undefined,
+  fallbackUpdatedAt: number
+): GuestSupportHistoryItem {
+  const firstUserMsg = messages.find((m) => m.role === "user")?.text?.trim();
+  const lastMsg = messages[messages.length - 1];
+
+  const guestView =
+    liveStatus && (liveStatus.handedOver || liveStatus.dispatchApproved)
+      ? liveStatus.caseSnapshot
+        ? toGuestStatusView(liveStatus.caseSnapshot)
+        : null
+      : null;
+
+  const rawTitle =
+    liveStatus?.caseSnapshot?.patternLabel &&
+    (liveStatus.handedOver || liveStatus.dispatchApproved)
+      ? liveStatus.caseSnapshot.patternLabel
+      : firstUserMsg
+        ? firstUserMsg.length > 38
+          ? `${firstUserMsg.slice(0, 38)}...`
+          : firstUserMsg
+        : "New support request";
+
+  const preview = guestView
+    ? guestView.headline
+    : lastMsg?.text
+      ? lastMsg.text
+      : "Write a message, photo, or voice note";
+
+  let status: GuestHistoryStatus = "draft";
+  if (guestView) {
+    if (guestView.step === 5) status = "resolved";
+    else if (guestView.step === 4) status = "confirm";
+    else if (guestView.isLate) status = "late";
+    else status = "active";
+  } else if (liveStatus?.handedOver) {
+    status = "active";
+  } else if (messages.length > 0) {
+    status = "answered";
+  }
+
+  return {
+    sessionId: sid,
+    title: rawTitle,
+    preview,
+    updatedAt: fallbackUpdatedAt,
+    timeLabel: lastMsg?.timestamp || nowTimeLabel(),
+    status,
+    messageCount: messages.length,
+  };
+}
+
+function readAllGuestHistoryFromStorage(
+  currentSessionId: string,
+  currentMessages: DemoChatMessage[],
+  currentLiveStatus: LiveGuestStatusInfo | null
+): GuestSupportHistoryItem[] {
+  if (typeof window === "undefined") return [];
+
+  const knownIds = new Set<string>([currentSessionId]);
+  const storedUpdatedMap = new Map<string, number>();
+
+  try {
+    const rawIdx = window.localStorage.getItem(SESSIONS_INDEX_KEY);
+    if (rawIdx) {
+      const parsed = JSON.parse(rawIdx) as Array<{
+        sessionId: string;
+        updatedAt: number;
+      }>;
+      if (Array.isArray(parsed)) {
+        for (const row of parsed) {
+          if (row?.sessionId) {
+            knownIds.add(row.sessionId);
+            storedUpdatedMap.set(row.sessionId, row.updatedAt || 0);
+          }
+        }
+      }
+    }
+
+    // Backfill any existing arbio:guest-session:* keys in localStorage
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const key = window.localStorage.key(i);
+      if (key && key.startsWith("arbio:guest-session:")) {
+        const sid = key.replace("arbio:guest-session:", "").trim();
+        if (sid) knownIds.add(sid);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+
+  const entries: GuestSupportHistoryItem[] = [];
+  let orderFallback = 1;
+
+  for (const sid of knownIds) {
+    if (sid === currentSessionId) {
+      entries.push(
+        deriveHistoryEntry(
+          sid,
+          currentMessages,
+          currentLiveStatus,
+          storedUpdatedMap.get(sid) || Date.now()
+        )
+      );
+      continue;
+    }
+
+    try {
+      const raw = window.localStorage.getItem(getStorageKey(sid));
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as {
+        messages?: DemoChatMessage[];
+        liveStatus?: LiveGuestStatusInfo | null;
+        updatedAt?: number;
+      };
+      const msgs = Array.isArray(parsed.messages) ? parsed.messages : [];
+      // Skip abandoned empty sessions that are not the current session
+      if (msgs.length === 0 && !parsed.liveStatus?.handedOver) continue;
+
+      entries.push(
+        deriveHistoryEntry(
+          sid,
+          msgs,
+          parsed.liveStatus ?? null,
+          parsed.updatedAt ?? storedUpdatedMap.get(sid) ?? orderFallback++
+        )
+      );
+    } catch {
+      // ignore malformed entry
+    }
+  }
+
+  entries.sort((a, b) => b.updatedAt - a.updatedAt);
+  return entries;
+}
+
 export function DemoChatApp({
+  initialSessionId,
   propertyLabel,
-  showQuickPrompts = false,
-  quickPrompts = [],
+  debugMode = false,
+  debugCases = [],
+  initialDebugCaseId,
 }: DemoChatAppProps) {
+  const router = useRouter();
   const shellRef = useRef<HTMLDivElement | null>(null);
   useVisualViewport(shellRef);
 
+  const [sessionId] = useState<string>(
+    () => {
+      const given = initialSessionId?.trim() ?? "";
+      return isGuestSessionId(given) ? given : createSessionId();
+    }
+  );
   const [messages, setMessages] = useState<DemoChatMessage[]>([]);
-  const [quickDrawerOpen, setQuickDrawerOpen] = useState(showQuickPrompts);
+  const [liveStatus, setLiveStatus] = useState<LiveGuestStatusInfo | null>(
+    null
+  );
+  const messagesRef = useRef<DemoChatMessage[]>(messages);
+  messagesRef.current = messages;
+  const liveStatusRef = useRef<LiveGuestStatusInfo | null>(liveStatus);
+  liveStatusRef.current = liveStatus;
+  const [hydrated, setHydrated] = useState(false);
+  const [selectedDebugCaseId, setSelectedDebugCaseId] = useState<string>(
+    () =>
+      (initialDebugCaseId &&
+      debugCases.some((c) => c.id === initialDebugCaseId)
+        ? initialDebugCaseId
+        : debugCases[0]?.id) ?? "S01"
+  );
+  const [quickDrawerOpen, setQuickDrawerOpen] = useState(debugMode);
+  const [historyDrawerOpen, setHistoryDrawerOpen] = useState(false);
+  const [historyItems, setHistoryItems] = useState<GuestSupportHistoryItem[]>(
+    []
+  );
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [confirmingResolved, setConfirmingResolved] = useState(false);
   const seenTeamMsgIdsRef = useRef<Set<string>>(new Set());
-  // Last live-case version seen by the poll. Sent as `ifUpdatedAt` on reset,
-  // so a reset does not wipe changes the team made in /company meanwhile.
+  // Last version of this session's live case seen by the poll. Sent as
+  // `ifUpdatedAt` when the guest removes the request, so a removal does not
+  // wipe changes the team made in /company meanwhile.
   const liveUpdatedAtRef = useRef<string | null>(null);
 
-  // Poll /api/live-cases every 2s so replies approved in /company arrive live in /demo.
-  // The effect only depends on whether a conversation exists, so the interval
-  // starts once and is not torn down and recreated on every new message.
-  const hasConversation = messages.length > 0;
+  const [inputText, setInputText] = useState("");
+  const [pendingImage, setPendingImage] = useState<PendingImage | null>(null);
+  const [isLoading, setIsLoading] = useState(false);
+
+  const [activeWizard, setActiveWizard] = useState<WizardStepPayload | null>(
+    null
+  );
+  const [wizardHistory, setWizardHistory] = useState<WizardStepPayload[]>([]);
+  const [wizardPendingOptionId, setWizardPendingOptionId] = useState<
+    string | null
+  >(null);
+
+  const [activeQuestions, setActiveQuestions] = useState<DiagnosticQuestion[]>(
+    []
+  );
+  const [diagnosticConfidence, setDiagnosticConfidence] = useState<
+    number | undefined
+  >(undefined);
+  const [diagnosticThreshold, setDiagnosticThreshold] = useState<
+    number | undefined
+  >(undefined);
+  const [pendingHandover, setPendingHandover] =
+    useState<PendingHandoverPrompt | null>(null);
+  const [escalatingHandover, setEscalatingHandover] = useState(false);
+
+  // 1. Hydrate session from localStorage on mount so reload preserves messages, status, Q&A sheet, and handover prompt
   useEffect(() => {
-    if (!hasConversation) return;
+    try {
+      const raw = window.localStorage.getItem(getStorageKey(sessionId));
+      if (raw) {
+        const parsed = JSON.parse(raw) as {
+          messages?: DemoChatMessage[];
+          liveStatus?: LiveGuestStatusInfo | null;
+          activeWizard?: WizardStepPayload | null;
+          wizardHistory?: WizardStepPayload[];
+          activeQuestions?: DiagnosticQuestion[];
+          diagnosticConfidence?: number;
+          diagnosticThreshold?: number;
+          pendingHandover?: PendingHandoverPrompt | null;
+        };
+        if (Array.isArray(parsed.messages)) {
+          setMessages(parsed.messages);
+          for (const m of parsed.messages) {
+            seenTeamMsgIdsRef.current.add(m.id);
+          }
+        }
+        if (parsed.liveStatus) {
+          setLiveStatus(parsed.liveStatus);
+        }
+        if (parsed.activeWizard) {
+          setActiveWizard(parsed.activeWizard);
+        }
+        if (Array.isArray(parsed.wizardHistory)) {
+          setWizardHistory(parsed.wizardHistory);
+        }
+        if (Array.isArray(parsed.activeQuestions)) {
+          setActiveQuestions(parsed.activeQuestions);
+        }
+        if (typeof parsed.diagnosticConfidence === "number") {
+          setDiagnosticConfidence(parsed.diagnosticConfidence);
+        }
+        if (typeof parsed.diagnosticThreshold === "number") {
+          setDiagnosticThreshold(parsed.diagnosticThreshold);
+        }
+        if (parsed.pendingHandover) {
+          setPendingHandover(parsed.pendingHandover);
+        }
+      }
+      window.localStorage.setItem("arbio:last-guest-session", sessionId);
+    } catch {
+      // ignore storage errors
+    } finally {
+      setHydrated(true);
+    }
+  }, [sessionId]);
+
+  // 2. Persist messages, liveStatus, Q&A sheet, handover prompt, and update Support History index
+  useEffect(() => {
+    if (!hydrated) return;
+    try {
+      const updatedAt = Date.now();
+      const payload = {
+        messages,
+        liveStatus,
+        activeWizard,
+        wizardHistory,
+        activeQuestions,
+        diagnosticConfidence,
+        diagnosticThreshold,
+        pendingHandover,
+        updatedAt,
+      };
+      try {
+        window.localStorage.setItem(
+          getStorageKey(sessionId),
+          JSON.stringify(payload)
+        );
+      } catch {
+        const compactMessages = messages.map(
+          ({ imageDataUrl: _img, ...rest }) => rest
+        );
+        window.localStorage.setItem(
+          getStorageKey(sessionId),
+          JSON.stringify({ ...payload, messages: compactMessages })
+        );
+      }
+      const nextHistory = readAllGuestHistoryFromStorage(
+        sessionId,
+        messages,
+        liveStatus
+      );
+      setHistoryItems(nextHistory);
+      window.localStorage.setItem(
+        SESSIONS_INDEX_KEY,
+        JSON.stringify(
+          nextHistory.map((h) => ({
+            sessionId: h.sessionId,
+            updatedAt: h.updatedAt,
+          }))
+        )
+      );
+    } catch {
+      // ignore quota / storage errors
+    }
+  }, [
+    hydrated,
+    sessionId,
+    messages,
+    liveStatus,
+    activeWizard,
+    wizardHistory,
+    activeQuestions,
+    diagnosticConfidence,
+    diagnosticThreshold,
+    pendingHandover,
+  ]);
+
+  const activeDebugCase =
+    debugCases.find((c) => c.id === selectedDebugCaseId) ?? debugCases[0] ?? null;
+
+  // Poll /api/live-cases for this sessionId so replies approved in /company arrive live in /guest
+  useEffect(() => {
+    if (!hydrated) return;
     let active = true;
 
     const poll = async () => {
       try {
-        const res = await fetch("/api/live-cases", { cache: "no-store" });
+        const res = await fetch(
+          `/api/live-cases?sessionId=${encodeURIComponent(sessionId)}`,
+          { cache: "no-store" }
+        );
         if (!res.ok || !active) return;
         const data = (await res.json()) as {
+          cases?: Array<{
+            sessionId: string;
+            createdAt: number;
+            causeFoundAt?: number;
+            dispatchedAt?: number;
+            repairedAt?: number;
+            guestConfirmedAt?: number;
+            lastGuestUpdateAt: number;
+            updateIntervalMin: number;
+            patternId?: ProblemPatternId;
+            patternLabel: string;
+            tickets: ParallelTicket[];
+            outcomeHeadline?: string;
+            customSubline?: string;
+            customRightNow?: string;
+            handover?: boolean;
+            dispatchApproved?: boolean;
+            progress?: GuestProgressState | null;
+          }>;
           liveCase?: {
             updatedAt?: string;
+            createdAt: number;
+            causeFoundAt?: number;
+            dispatchedAt?: number;
+            repairedAt?: number;
+            guestConfirmedAt?: number;
+            lastGuestUpdateAt: number;
+            updateIntervalMin: number;
+            patternId?: ProblemPatternId;
+            patternLabel: string;
+            tickets: ParallelTicket[];
+            outcomeHeadline?: string;
+            customSubline?: string;
+            customRightNow?: string;
+            handover?: boolean;
+            dispatchApproved?: boolean;
+            progress?: GuestProgressState | null;
             approvedTeamMessages?: Array<{
               id: string;
               text: string;
@@ -141,7 +553,103 @@ export function DemoChatApp({
             }>;
           } | null;
         };
-        liveUpdatedAtRef.current = data.liveCase?.updatedAt ?? null;
+
+        // Keep other background guest requests in localStorage synced with live server status
+        if (Array.isArray(data.cases) && active) {
+          let backgroundChanged = false;
+          for (const remoteCase of data.cases) {
+            if (remoteCase.sessionId === sessionId) continue;
+            try {
+              const key = getStorageKey(remoteCase.sessionId);
+              const existingRaw = window.localStorage.getItem(key);
+              if (!existingRaw) continue;
+              const parsed = JSON.parse(existingRaw) as {
+                messages?: DemoChatMessage[];
+                liveStatus?: LiveGuestStatusInfo | null;
+                activeWizard?: WizardStepPayload | null;
+                wizardHistory?: WizardStepPayload[];
+                updatedAt?: number;
+              };
+              const nextSnap: GuestViewCaseInput = {
+                createdAt: remoteCase.createdAt,
+                causeFoundAt: remoteCase.causeFoundAt,
+                dispatchedAt: remoteCase.dispatchedAt,
+                repairedAt: remoteCase.repairedAt,
+                guestConfirmedAt: remoteCase.guestConfirmedAt,
+                lastGuestUpdateAt: remoteCase.lastGuestUpdateAt,
+                updateIntervalMin: remoteCase.updateIntervalMin,
+                dispatchApproved: Boolean(remoteCase.dispatchApproved),
+                patternId: remoteCase.patternId,
+                patternLabel: remoteCase.patternLabel,
+                tickets: remoteCase.tickets ?? [],
+                outcomeHeadline: remoteCase.outcomeHeadline,
+                customSubline: remoteCase.customSubline,
+                customRightNow: remoteCase.customRightNow,
+              };
+              const prevSnapJson = JSON.stringify(
+                parsed.liveStatus?.caseSnapshot ?? null
+              );
+              if (prevSnapJson !== JSON.stringify(nextSnap)) {
+                window.localStorage.setItem(
+                  key,
+                  JSON.stringify({
+                    ...parsed,
+                    liveStatus: {
+                      handedOver: Boolean(remoteCase.handover),
+                      dispatchApproved: Boolean(remoteCase.dispatchApproved),
+                      progress: remoteCase.progress ?? null,
+                      caseSnapshot: nextSnap,
+                    },
+                  })
+                );
+                backgroundChanged = true;
+              }
+            } catch {
+              // ignore storage sync error
+            }
+          }
+          if (backgroundChanged) {
+            setHistoryItems(
+              readAllGuestHistoryFromStorage(
+                sessionId,
+                messagesRef.current,
+                liveStatusRef.current
+              )
+            );
+          }
+        }
+        if (active) {
+          liveUpdatedAtRef.current = data.liveCase?.updatedAt ?? null;
+        }
+        if (data.liveCase && active) {
+          const lc = data.liveCase;
+          const nextLiveStatus: LiveGuestStatusInfo = {
+            handedOver: Boolean(lc.handover),
+            dispatchApproved: Boolean(lc.dispatchApproved),
+            progress: lc.progress ?? null,
+            caseSnapshot: {
+              createdAt: lc.createdAt,
+              causeFoundAt: lc.causeFoundAt,
+              dispatchedAt: lc.dispatchedAt,
+              repairedAt: lc.repairedAt,
+              guestConfirmedAt: lc.guestConfirmedAt,
+              lastGuestUpdateAt: lc.lastGuestUpdateAt,
+              updateIntervalMin: lc.updateIntervalMin,
+              dispatchApproved: Boolean(lc.dispatchApproved),
+              patternId: lc.patternId,
+              patternLabel: lc.patternLabel,
+              tickets: lc.tickets ?? [],
+              outcomeHeadline: lc.outcomeHeadline,
+              customSubline: lc.customSubline,
+              customRightNow: lc.customRightNow,
+            },
+          };
+          setLiveStatus((prev) =>
+            JSON.stringify(prev) === JSON.stringify(nextLiveStatus)
+              ? prev
+              : nextLiveStatus
+          );
+        }
         const approved = data.liveCase?.approvedTeamMessages ?? [];
         const fresh = approved.filter(
           (m) => !seenTeamMsgIdsRef.current.has(m.id)
@@ -152,6 +660,8 @@ export function DemoChatApp({
           }
           setMessages((prev) => [
             ...prev,
+            // Approved in /company by a person: shown as ARBIO TEAM, not as
+            // an automatic reply.
             ...fresh.map((m) => ({
               id: m.id,
               role: "team" as const,
@@ -167,94 +677,91 @@ export function DemoChatApp({
       }
     };
 
+    void poll();
     const interval = setInterval(() => void poll(), 2000);
     return () => {
       active = false;
       clearInterval(interval);
     };
-  }, [hasConversation]);
-  const [inputText, setInputText] = useState("");
-  const [pendingImage, setPendingImage] = useState<PendingImage | null>(null);
-  const [isLoading, setIsLoading] = useState(false);
-
-  const [activeWizard, setActiveWizard] = useState<WizardStepPayload | null>(
-    null
-  );
-  const [wizardHistory, setWizardHistory] = useState<WizardStepPayload[]>([]);
-  const [wizardPendingOptionId, setWizardPendingOptionId] = useState<
-    string | null
-  >(null);
+  }, [hydrated, sessionId]);
 
   const [voiceState, setVoiceState] = useState<VoiceState>("idle");
   const [voiceElapsedSec, setVoiceElapsedSec] = useState(0);
   const [voiceLevel, setVoiceLevel] = useState(0);
   const recorderRef = useRef<WavRecorderSession | null>(null);
+  const voiceBaseTextRef = useRef<string>("");
+  const activeStreamIdRef = useRef<string | null>(null);
+  const streamChainRef = useRef<Promise<void>>(Promise.resolve());
+  const streamFailedRef = useRef<boolean>(false);
 
   const [banner, setBanner] = useState<InlineBanner | null>(null);
 
-  const transcribeBlob = useCallback(async (blob: Blob) => {
-    setVoiceState("transcribing");
-    setVoiceLevel(0);
+  const transcribeBlob = useCallback(
+    async (blob: Blob, baseTextPrefix?: string) => {
+      setVoiceState("transcribing");
+      setVoiceLevel(0);
 
-    try {
-      const formData = new FormData();
-      formData.append("audio", blob, "recording.wav");
-      formData.append("language", "any");
+      try {
+        // Send raw binary WAV directly without multipart/form-data overhead
+        const res = await fetch("/api/demo/transcribe?language=any", {
+          method: "POST",
+          headers: { "Content-Type": "audio/wav" },
+          body: blob,
+        });
 
-      const res = await fetch("/api/demo/transcribe", {
-        method: "POST",
-        body: formData,
-      });
+        const data = (await res.json()) as {
+          text?: string;
+          empty?: boolean;
+          error?: string;
+          code?: string;
+        };
 
-      const data = (await res.json()) as {
-        text?: string;
-        empty?: boolean;
-        error?: string;
-        code?: string;
-      };
+        if (!res.ok) {
+          setBanner({
+            tone: "warning",
+            label:
+              data.code === "MISSING_API_KEY"
+                ? "VOICE NOT CONFIGURED"
+                : "VOICE ERROR",
+            message:
+              data.error ||
+              "Voice transcription is unavailable. You can continue by typing or attaching a photo.",
+          });
+          setVoiceState("idle");
+          return;
+        }
 
-      if (!res.ok) {
+        const transcript = (data.text ?? "").trim();
+        if (!transcript) {
+          setBanner({
+            tone: "info",
+            label: "NO SPEECH DETECTED",
+            message:
+              "No speech was detected. Try speaking again or type your message.",
+          });
+          setVoiceState("idle");
+          return;
+        }
+
+        const prefix =
+          typeof baseTextPrefix === "string"
+            ? baseTextPrefix
+            : voiceBaseTextRef.current;
+        setInputText(prefix.length > 0 ? `${prefix} ${transcript}` : transcript);
+        setBanner(null);
+        setVoiceState("idle");
+      } catch {
         setBanner({
           tone: "warning",
-          label:
-            data.code === "MISSING_API_KEY"
-              ? "VOICE NOT CONFIGURED"
-              : "VOICE ERROR",
+          label: "VOICE ERROR",
           message:
-            data.error ||
-            "Voice transcription is unavailable. You can continue by typing or attaching a photo.",
+            "Could not reach the voice transcription endpoint. You can continue by typing or attaching a photo.",
         });
         setVoiceState("idle");
-        return;
       }
-
-      const transcript = (data.text ?? "").trim();
-      if (!transcript) {
-        setBanner({
-          tone: "info",
-          label: "NO SPEECH DETECTED",
-          message:
-            "No speech was detected. Try speaking again or type your message.",
-        });
-        setVoiceState("idle");
-        return;
-      }
-
-      setInputText((prev) =>
-        prev.trim().length > 0 ? `${prev.trim()} ${transcript}` : transcript
-      );
-      setBanner(null);
-      setVoiceState("idle");
-    } catch {
-      setBanner({
-        tone: "warning",
-        label: "VOICE ERROR",
-        message:
-          "Could not reach the voice transcription endpoint. You can continue by typing or attaching a photo.",
-      });
-      setVoiceState("idle");
-    }
-  }, []);
+    },
+    []
+  );
 
   const handleStartVoice = async () => {
     setBanner(null);
@@ -264,11 +771,14 @@ export function DemoChatApp({
       !navigator.mediaDevices ||
       typeof navigator.mediaDevices.getUserMedia !== "function"
     ) {
+      const insecureHttp =
+        typeof window !== "undefined" && !window.isSecureContext;
       setBanner({
         tone: "warning",
-        label: "MIC UNAVAILABLE",
-        message:
-          "Microphone access is unavailable in this browser. You can continue by typing or attaching a photo.",
+        label: insecureHttp ? "HTTPS REQUIRED" : "MIC UNAVAILABLE",
+        message: insecureHttp
+          ? "Mobile browsers block microphone access over plain HTTP. Open this page via HTTPS or localhost to use voice input."
+          : "Microphone access is unavailable in this browser. You can continue by typing or attaching a photo.",
       });
       return;
     }
@@ -289,20 +799,95 @@ export function DemoChatApp({
     setVoiceState("requesting");
     setVoiceElapsedSec(0);
     setVoiceLevel(0);
+    voiceBaseTextRef.current = inputText.trim();
+    activeStreamIdRef.current = null;
+    streamFailedRef.current = false;
+
+    // Warm up Gradium live PCM stream in parallel with microphone permission
+    const startStreamPromise = (async () => {
+      try {
+        const res = await fetch(
+          "/api/demo/transcribe/stream?action=start&language=any",
+          { method: "POST" }
+        );
+        if (!res.ok) {
+          streamFailedRef.current = true;
+          return;
+        }
+        const data = (await res.json()) as { streamId?: string };
+        if (data.streamId) {
+          activeStreamIdRef.current = data.streamId;
+        } else {
+          streamFailedRef.current = true;
+        }
+      } catch {
+        streamFailedRef.current = true;
+      }
+    })();
+    streamChainRef.current = startStreamPromise;
+
+    const enqueueStreamChunk = (pcm16Bytes: Uint8Array) => {
+      streamChainRef.current = streamChainRef.current.then(async () => {
+        const sid = activeStreamIdRef.current;
+        if (!sid || streamFailedRef.current) return;
+        try {
+          const bodyBuf = pcm16Bytes.buffer.slice(
+            pcm16Bytes.byteOffset,
+            pcm16Bytes.byteOffset + pcm16Bytes.byteLength
+          ) as ArrayBuffer;
+          const res = await fetch(
+            `/api/demo/transcribe/stream?action=chunk&streamId=${encodeURIComponent(
+              sid
+            )}`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/octet-stream" },
+              body: bodyBuf,
+            }
+          );
+          if (!res.ok) {
+            streamFailedRef.current = true;
+            return;
+          }
+          const data = (await res.json()) as { text?: string };
+          const partial = (data.text ?? "").trim();
+          if (partial) {
+            const prefix = voiceBaseTextRef.current;
+            setInputText(prefix.length > 0 ? `${prefix} ${partial}` : partial);
+          }
+        } catch {
+          streamFailedRef.current = true;
+        }
+      });
+    };
 
     try {
       const session = await startWavRecorder({
         audioContext,
         onLevel: (level) => setVoiceLevel(level),
         onElapsedSeconds: (sec) => setVoiceElapsedSec(sec),
+        onPcmChunk: enqueueStreamChunk,
         onAutoStop: (blob) => {
           recorderRef.current = null;
-          void transcribeBlob(blob);
+          void finalizeVoiceRecording(blob);
         },
       });
       recorderRef.current = session;
       setVoiceState("recording");
     } catch (err) {
+      // Clean up pre-warmed stream if mic permission was denied
+      void startStreamPromise.then(() => {
+        const sid = activeStreamIdRef.current;
+        activeStreamIdRef.current = null;
+        if (sid) {
+          void fetch(
+            `/api/demo/transcribe/stream?action=cancel&streamId=${encodeURIComponent(
+              sid
+            )}`,
+            { method: "POST" }
+          ).catch(() => {});
+        }
+      });
       try {
         if (audioContext.state !== "closed") {
           void audioContext.close().catch(() => {});
@@ -327,6 +912,63 @@ export function DemoChatApp({
     }
   };
 
+  const finalizeVoiceRecording = async (fallbackBlob: Blob) => {
+    setVoiceState("transcribing");
+    setVoiceLevel(0);
+    const prefix = voiceBaseTextRef.current;
+
+    await streamChainRef.current;
+    const sid = activeStreamIdRef.current;
+    activeStreamIdRef.current = null;
+
+    if (sid && !streamFailedRef.current) {
+      try {
+        const res = await fetch(
+          `/api/demo/transcribe/stream?action=finish&streamId=${encodeURIComponent(
+            sid
+          )}`,
+          { method: "POST" }
+        );
+        if (res.ok) {
+          const data = (await res.json()) as { text?: string };
+          const transcript = (data.text ?? "").trim();
+          if (!transcript) {
+            setInputText(prefix);
+            setBanner({
+              tone: "info",
+              label: "NO SPEECH DETECTED",
+              message:
+                "No speech was detected. Try speaking again or type your message.",
+            });
+          } else {
+            setInputText(
+              prefix.length > 0 ? `${prefix} ${transcript}` : transcript
+            );
+            setBanner(null);
+          }
+          setVoiceState("idle");
+          return;
+        }
+        void fetch(
+          `/api/demo/transcribe/stream?action=cancel&streamId=${encodeURIComponent(
+            sid
+          )}`,
+          { method: "POST" }
+        ).catch(() => {});
+      } catch {
+        void fetch(
+          `/api/demo/transcribe/stream?action=cancel&streamId=${encodeURIComponent(
+            sid
+          )}`,
+          { method: "POST" }
+        ).catch(() => {});
+        // Fall through to single-shot WAV fallback
+      }
+    }
+
+    await transcribeBlob(fallbackBlob, prefix);
+  };
+
   const handleStopVoice = async () => {
     const session = recorderRef.current;
     if (!session) {
@@ -336,7 +978,7 @@ export function DemoChatApp({
     recorderRef.current = null;
     try {
       const blob = await session.stop();
-      await transcribeBlob(blob);
+      await finalizeVoiceRecording(blob);
     } catch {
       setBanner({
         tone: "warning",
@@ -351,6 +993,17 @@ export function DemoChatApp({
   const handleCancelVoice = async () => {
     const session = recorderRef.current;
     recorderRef.current = null;
+    const sid = activeStreamIdRef.current;
+    activeStreamIdRef.current = null;
+    streamFailedRef.current = true;
+    if (sid) {
+      void fetch(
+        `/api/demo/transcribe/stream?action=cancel&streamId=${encodeURIComponent(
+          sid
+        )}`,
+        { method: "POST" }
+      ).catch(() => {});
+    }
     if (session) {
       try {
         await session.cancel();
@@ -358,6 +1011,7 @@ export function DemoChatApp({
         // ignore cancel errors
       }
     }
+    setInputText(voiceBaseTextRef.current);
     setVoiceElapsedSec(0);
     setVoiceLevel(0);
     setVoiceState("idle");
@@ -396,28 +1050,16 @@ export function DemoChatApp({
     }
   };
 
-  const handleSend = async () => {
-    const trimmed = inputText.trim();
-    const attached = pendingImage;
-    if (!trimmed && !attached) return;
-
+  const sendPayload = async (
+    targetMsg: DemoChatMessage,
+    historyForRequest: DemoChatMessage[]
+  ) => {
     setBanner(null);
     setActiveWizard(null);
     setWizardHistory([]);
     setWizardPendingOptionId(null);
-
-    const userMsg: DemoChatMessage = {
-      id: `user-${Date.now()}`,
-      role: "user",
-      text: trimmed,
-      imageDataUrl: attached?.dataUrl,
-      timestamp: nowTimeLabel(),
-    };
-
-    const nextMessages = [...messages, userMsg];
-    setMessages(nextMessages);
-    setInputText("");
-    setPendingImage(null);
+    setActiveQuestions([]);
+    setPendingHandover(null);
     setIsLoading(true);
 
     try {
@@ -425,20 +1067,24 @@ export function DemoChatApp({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          messages: nextMessages.map((m) => ({
+          sessionId,
+          messages: historyForRequest.map((m) => ({
             id: m.id,
             role: m.role,
             text: m.text,
             hasImage: Boolean(m.imageDataUrl),
           })),
-          message: trimmed,
-          imageDataUrl: attached?.dataUrl,
+          message: targetMsg.text,
+          imageDataUrl: targetMsg.imageDataUrl,
         }),
       });
 
       // Check 413 before parsing: a platform body-size limit can answer with a
       // non-JSON page, which would otherwise surface as a generic error.
       if (res.status === 413) {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === targetMsg.id ? { ...m, failed: true } : m))
+        );
         setBanner({
           tone: "warning",
           label: "PHOTO TOO LARGE",
@@ -461,20 +1107,205 @@ export function DemoChatApp({
         timestamp: nowTimeLabel(),
       };
 
-      setMessages((prev) => [...prev, assistantMsg]);
+      setMessages((prev) => [
+        ...prev.map((m) =>
+          m.id === targetMsg.id ? { ...m, failed: false } : m
+        ),
+        assistantMsg,
+      ]);
+      if (data.liveCase) {
+        const lc = data.liveCase;
+        setLiveStatus({
+          handedOver: Boolean(lc.handover ?? data.handover),
+          dispatchApproved: Boolean(
+            lc.dispatchApproved ?? data.dispatchApproved
+          ),
+          progress: lc.progress ?? null,
+          caseSnapshot: {
+            createdAt: lc.createdAt,
+            causeFoundAt: lc.causeFoundAt,
+            dispatchedAt: lc.dispatchedAt,
+            repairedAt: lc.repairedAt,
+            guestConfirmedAt: lc.guestConfirmedAt,
+            lastGuestUpdateAt: lc.lastGuestUpdateAt,
+            updateIntervalMin: lc.updateIntervalMin,
+            dispatchApproved: Boolean(lc.dispatchApproved),
+            patternId: lc.patternId,
+            patternLabel: lc.patternLabel,
+            tickets: lc.tickets ?? [],
+            outcomeHeadline: lc.outcomeHeadline,
+            customSubline: lc.customSubline,
+            customRightNow: lc.customRightNow,
+          },
+        });
+      } else if (data.handover) {
+        setLiveStatus((prev) => ({
+          handedOver: true,
+          dispatchApproved: prev?.dispatchApproved ?? false,
+          progress: prev?.progress ?? null,
+          caseSnapshot: prev?.caseSnapshot ?? null,
+        }));
+      }
+      setDiagnosticConfidence(data.confidence);
+      setDiagnosticThreshold(data.confidenceThreshold);
+
+      if (data.followUpQuestions && data.followUpQuestions.length > 0) {
+        setActiveQuestions(data.followUpQuestions);
+      } else {
+        setActiveQuestions([]);
+      }
+
+      if (data.askHandoverConfirmation) {
+        setPendingHandover({
+          summary: data.handoverSummary || targetMsg.text,
+          confidence: data.confidence ?? 0.85,
+          confidenceThreshold: data.confidenceThreshold ?? 0.75,
+        });
+      }
+
       if (data.wizard) {
         setActiveWizard(data.wizard);
         setWizardHistory([]);
       }
     } catch {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === targetMsg.id ? { ...m, failed: true } : m))
+      );
       setBanner({
         tone: "warning",
         label: "SEND FAILED",
-        message: "Could not send your message. Please try again.",
+        message: "Could not send your message. Tap Retry to try again.",
       });
     } finally {
       setIsLoading(false);
     }
+  };
+
+  const handleSubmitSheetAnswers = async (formattedText: string) => {
+    const trimmed = formattedText.trim();
+    if (!trimmed || isLoading) return;
+    setActiveQuestions([]);
+    const userMsg: DemoChatMessage = {
+      id: `user-qa-${Date.now()}`,
+      role: "user",
+      text: trimmed,
+      timestamp: nowTimeLabel(),
+    };
+    const nextMessages = [...messages, userMsg];
+    setMessages(nextMessages);
+    await sendPayload(userMsg, nextMessages);
+  };
+
+  const handleConfirmHandover = async () => {
+    if (escalatingHandover) return;
+    setEscalatingHandover(true);
+    setBanner(null);
+    const summaryText = pendingHandover?.summary;
+    try {
+      const res = await fetch("/api/live-cases", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "guest_escalate",
+          caseKey: sessionId,
+          summary: summaryText,
+        }),
+      });
+      if (!res.ok) {
+        throw new Error("HANDOVER_FAILED");
+      }
+      const data = (await res.json()) as {
+        liveCase?: {
+          createdAt: number;
+          causeFoundAt?: number;
+          dispatchedAt?: number;
+          repairedAt?: number;
+          guestConfirmedAt?: number;
+          lastGuestUpdateAt: number;
+          updateIntervalMin: number;
+          patternId?: ProblemPatternId;
+          patternLabel: string;
+          tickets: ParallelTicket[];
+          outcomeHeadline?: string;
+          customSubline?: string;
+          customRightNow?: string;
+          handover?: boolean;
+          dispatchApproved?: boolean;
+          progress?: GuestProgressState | null;
+        } | null;
+      };
+      setPendingHandover(null);
+      if (data.liveCase) {
+        const lc = data.liveCase;
+        setLiveStatus({
+          handedOver: true,
+          dispatchApproved: Boolean(lc.dispatchApproved),
+          progress: lc.progress ?? null,
+          caseSnapshot: {
+            createdAt: lc.createdAt,
+            causeFoundAt: lc.causeFoundAt,
+            dispatchedAt: lc.dispatchedAt,
+            repairedAt: lc.repairedAt,
+            guestConfirmedAt: lc.guestConfirmedAt,
+            lastGuestUpdateAt: lc.lastGuestUpdateAt,
+            updateIntervalMin: lc.updateIntervalMin,
+            dispatchApproved: Boolean(lc.dispatchApproved),
+            patternId: lc.patternId,
+            patternLabel: lc.patternLabel,
+            tickets: lc.tickets ?? [],
+            outcomeHeadline: lc.outcomeHeadline,
+            customSubline: lc.customSubline,
+            customRightNow: lc.customRightNow,
+          },
+        });
+      } else {
+        setLiveStatus((prev) => ({
+          handedOver: true,
+          dispatchApproved: prev?.dispatchApproved ?? false,
+          progress: prev?.progress ?? null,
+          caseSnapshot: prev?.caseSnapshot ?? null,
+        }));
+      }
+    } catch {
+      setBanner({
+        tone: "warning",
+        label: "FORWARD FAILED",
+        message: "Could not forward your request. Please try again.",
+      });
+    } finally {
+      setEscalatingHandover(false);
+    }
+  };
+
+  const handleSend = async () => {
+    const trimmed = inputText.trim();
+    const attached = pendingImage;
+    if (!trimmed && !attached) return;
+
+    const userMsg: DemoChatMessage = {
+      id: `user-${Date.now()}`,
+      role: "user",
+      text: trimmed,
+      imageDataUrl: attached?.dataUrl,
+      timestamp: nowTimeLabel(),
+    };
+
+    const nextMessages = [...messages, userMsg];
+    setMessages(nextMessages);
+    setInputText("");
+    setPendingImage(null);
+    await sendPayload(userMsg, nextMessages);
+  };
+
+  const handleRetryMessage = async (messageId: string) => {
+    if (isLoading) return;
+    const target = messages.find((m) => m.id === messageId && m.failed);
+    if (!target) return;
+    const cleared = messages.map((m) =>
+      m.id === messageId ? { ...m, failed: false } : m
+    );
+    setMessages(cleared);
+    await sendPayload(target, cleared);
   };
 
   const handleSelectWizardOption = async (optionId: string) => {
@@ -507,6 +1338,7 @@ export function DemoChatApp({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          sessionId,
           messages: nextMessages.map((m) => ({
             id: m.id,
             role: m.role,
@@ -524,6 +1356,14 @@ export function DemoChatApp({
         }),
       });
 
+      if (res.status === 413) {
+        setBanner({
+          tone: "warning",
+          label: "REQUEST TOO LARGE",
+          message: "Your selection could not be sent. Please try again.",
+        });
+        return;
+      }
       const data = (await res.json()) as ChatApiResponse;
       if (!res.ok) {
         throw new Error(data.error || "WIZARD_STEP_FAILED");
@@ -541,6 +1381,39 @@ export function DemoChatApp({
           timestamp: nowTimeLabel(),
         },
       ]);
+      if (data.liveCase) {
+        const lc = data.liveCase;
+        setLiveStatus({
+          handedOver: Boolean(lc.handover ?? data.handover),
+          dispatchApproved: Boolean(
+            lc.dispatchApproved ?? data.dispatchApproved
+          ),
+          progress: lc.progress ?? null,
+          caseSnapshot: {
+            createdAt: lc.createdAt,
+            causeFoundAt: lc.causeFoundAt,
+            dispatchedAt: lc.dispatchedAt,
+            repairedAt: lc.repairedAt,
+            guestConfirmedAt: lc.guestConfirmedAt,
+            lastGuestUpdateAt: lc.lastGuestUpdateAt,
+            updateIntervalMin: lc.updateIntervalMin,
+            dispatchApproved: Boolean(lc.dispatchApproved),
+            patternId: lc.patternId,
+            patternLabel: lc.patternLabel,
+            tickets: lc.tickets ?? [],
+            outcomeHeadline: lc.outcomeHeadline,
+            customSubline: lc.customSubline,
+            customRightNow: lc.customRightNow,
+          },
+        });
+      } else if (data.handover) {
+        setLiveStatus((prev) => ({
+          handedOver: true,
+          dispatchApproved: prev?.dispatchApproved ?? false,
+          progress: prev?.progress ?? null,
+          caseSnapshot: prev?.caseSnapshot ?? null,
+        }));
+      }
 
       if (data.wizard) {
         setWizardHistory((prev) => [...prev, currentWizard]);
@@ -575,17 +1448,221 @@ export function DemoChatApp({
     setWizardPendingOptionId(null);
   };
 
-  const handleResetChat = async () => {
-    // Guarded reset: with a known version the server answers 409 if the team
-    // changed the case since the last poll. Then nothing is cleared here and
-    // a calm notice explains why; the next tap uses the fresh version.
-    const ifUpdatedAt = liveUpdatedAtRef.current;
+  const handleConfirmResolved = async () => {
+    if (confirmingResolved) return;
+    setConfirmingResolved(true);
+    setBanner(null);
+    try {
+      const res = await fetch("/api/live-cases", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "guest_confirm",
+          caseKey: sessionId,
+        }),
+      });
+      if (!res.ok) {
+        throw new Error("CONFIRM_FAILED");
+      }
+      const data = (await res.json()) as {
+        liveCase?: {
+          createdAt: number;
+          causeFoundAt?: number;
+          dispatchedAt?: number;
+          repairedAt?: number;
+          guestConfirmedAt?: number;
+          lastGuestUpdateAt: number;
+          updateIntervalMin: number;
+          patternId?: ProblemPatternId;
+          patternLabel: string;
+          tickets: ParallelTicket[];
+          outcomeHeadline?: string;
+          customSubline?: string;
+          customRightNow?: string;
+          handover?: boolean;
+          dispatchApproved?: boolean;
+          progress?: GuestProgressState | null;
+        } | null;
+      };
+      if (data.liveCase) {
+        const lc = data.liveCase;
+        setLiveStatus({
+          handedOver: Boolean(lc.handover),
+          dispatchApproved: Boolean(lc.dispatchApproved),
+          progress: lc.progress ?? null,
+          caseSnapshot: {
+            createdAt: lc.createdAt,
+            causeFoundAt: lc.causeFoundAt,
+            dispatchedAt: lc.dispatchedAt,
+            repairedAt: lc.repairedAt,
+            guestConfirmedAt: lc.guestConfirmedAt,
+            lastGuestUpdateAt: lc.lastGuestUpdateAt,
+            updateIntervalMin: lc.updateIntervalMin,
+            dispatchApproved: Boolean(lc.dispatchApproved),
+            patternId: lc.patternId,
+            patternLabel: lc.patternLabel,
+            tickets: lc.tickets ?? [],
+            outcomeHeadline: lc.outcomeHeadline,
+            customSubline: lc.customSubline,
+            customRightNow: lc.customRightNow,
+          },
+        });
+      }
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `user-confirm-${Date.now()}`,
+          role: "user",
+          text: "Confirmed, everything is resolved and comfortable now. Thank you.",
+          timestamp: nowTimeLabel(),
+        },
+      ]);
+    } catch {
+      setBanner({
+        tone: "warning",
+        label: "CONFIRM FAILED",
+        message: "Could not save your confirmation. Please try again.",
+      });
+    } finally {
+      setConfirmingResolved(false);
+    }
+  };
+
+  const handleNotYetResolved = async () => {
+    if (confirmingResolved) return;
+    setConfirmingResolved(true);
+    setBanner(null);
+    try {
+      const res = await fetch("/api/live-cases", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "guest_not_yet",
+          caseKey: sessionId,
+        }),
+      });
+      if (!res.ok) {
+        throw new Error("NOT_YET_FAILED");
+      }
+      const data = (await res.json()) as {
+        liveCase?: {
+          createdAt: number;
+          causeFoundAt?: number;
+          dispatchedAt?: number;
+          repairedAt?: number;
+          guestConfirmedAt?: number;
+          lastGuestUpdateAt: number;
+          updateIntervalMin: number;
+          patternId?: ProblemPatternId;
+          patternLabel: string;
+          tickets: ParallelTicket[];
+          outcomeHeadline?: string;
+          customSubline?: string;
+          customRightNow?: string;
+          handover?: boolean;
+          dispatchApproved?: boolean;
+          progress?: GuestProgressState | null;
+        } | null;
+      };
+      if (data.liveCase) {
+        const lc = data.liveCase;
+        setLiveStatus({
+          handedOver: Boolean(lc.handover),
+          dispatchApproved: Boolean(lc.dispatchApproved),
+          progress: lc.progress ?? null,
+          caseSnapshot: {
+            createdAt: lc.createdAt,
+            causeFoundAt: lc.causeFoundAt,
+            dispatchedAt: lc.dispatchedAt,
+            repairedAt: lc.repairedAt,
+            guestConfirmedAt: lc.guestConfirmedAt,
+            lastGuestUpdateAt: lc.lastGuestUpdateAt,
+            updateIntervalMin: lc.updateIntervalMin,
+            dispatchApproved: Boolean(lc.dispatchApproved),
+            patternId: lc.patternId,
+            patternLabel: lc.patternLabel,
+            tickets: lc.tickets ?? [],
+            outcomeHeadline: lc.outcomeHeadline,
+            customSubline: lc.customSubline,
+            customRightNow: lc.customRightNow,
+          },
+        });
+      }
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `user-notyet-${Date.now()}`,
+          role: "user",
+          text: "Not yet — the issue is still not resolved on our side.",
+          timestamp: nowTimeLabel(),
+        },
+      ]);
+    } catch {
+      setBanner({
+        tone: "warning",
+        label: "UPDATE FAILED",
+        message: "Could not send your status update. Please try again.",
+      });
+    } finally {
+      setConfirmingResolved(false);
+    }
+  };
+
+  const focusComposer = (prefill?: string) => {
+    if (prefill) {
+      setInputText(prefill);
+    }
+    const el = document.getElementById(
+      "demo-chat-input"
+    ) as HTMLTextAreaElement | null;
+    el?.focus();
+  };
+
+  const navigateToSession = (targetSessionId: string) => {
+    if (targetSessionId === sessionId) return;
+    if (recorderRef.current) {
+      void recorderRef.current.cancel().catch(() => {});
+      recorderRef.current = null;
+    }
+    router.push(
+      debugMode
+        ? `/guest/${encodeURIComponent(targetSessionId)}?debug=true`
+        : `/guest/${encodeURIComponent(targetSessionId)}`
+    );
+  };
+
+  const handleNewRequest = () => {
+    // If the current session is already an empty draft, just focus the composer
+    if (messages.length === 0 && !liveStatus?.handedOver) {
+      focusComposer();
+      return;
+    }
+    if (recorderRef.current) {
+      void recorderRef.current.cancel().catch(() => {});
+      recorderRef.current = null;
+    }
+    const nextId = createSessionId();
+    router.push(
+      debugMode ? `/guest/${nextId}?debug=true` : `/guest/${nextId}`
+    );
+  };
+
+  const handleDeleteSession = async (targetSessionId: string) => {
+    // Guarded reset for the open request: with a known version the server
+    // answers 409 if the team changed the case since the last poll. Then
+    // nothing is removed and a calm notice explains why; the next tap uses
+    // the fresh version. Other requests in the list have no known version
+    // here, so they are reset without the guard.
+    const isCurrent = targetSessionId === sessionId;
+    const ifUpdatedAt = isCurrent ? liveUpdatedAtRef.current : null;
     try {
       const res = await fetch("/api/live-cases", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(
-          ifUpdatedAt ? { action: "reset", ifUpdatedAt } : { action: "reset" }
+          ifUpdatedAt
+            ? { action: "reset", sessionId: targetSessionId, ifUpdatedAt }
+            : { action: "reset", sessionId: targetSessionId }
         ),
       });
       if (res.status === 409) {
@@ -601,30 +1678,43 @@ export function DemoChatApp({
           tone: "info",
           label: "CASE CHANGED",
           message:
-            "This case changed a moment ago. Tap New chat again to clear it.",
+            "This case changed a moment ago. Tap remove again to clear it.",
         });
         return;
       }
     } catch {
-      // Network error: clear locally as before.
+      // Network error: remove locally as before.
     }
-    liveUpdatedAtRef.current = null;
-    if (recorderRef.current) {
-      void recorderRef.current.cancel().catch(() => {});
-      recorderRef.current = null;
+    if (isCurrent) {
+      liveUpdatedAtRef.current = null;
     }
-    setMessages([]);
-    seenTeamMsgIdsRef.current.clear();
-    setInputText("");
-    setPendingImage(null);
-    setActiveWizard(null);
-    setWizardHistory([]);
-    setWizardPendingOptionId(null);
-    setVoiceState("idle");
-    setVoiceElapsedSec(0);
-    setVoiceLevel(0);
-    setBanner(null);
+    try {
+      window.localStorage.removeItem(getStorageKey(targetSessionId));
+      const remaining = historyItems.filter(
+        (item) => item.sessionId !== targetSessionId
+      );
+      window.localStorage.setItem(
+        SESSIONS_INDEX_KEY,
+        JSON.stringify(
+          remaining.map((h) => ({
+            sessionId: h.sessionId,
+            updatedAt: h.updatedAt,
+          }))
+        )
+      );
+      setHistoryItems(remaining);
+      if (targetSessionId === sessionId) {
+        const nextTarget = remaining[0]?.sessionId ?? createSessionId();
+        navigateToSession(nextTarget);
+      }
+    } catch {
+      // ignore storage errors
+    }
   };
+
+  const activeHistoryCount = historyItems.filter(
+    (item) => item.status === "active" || item.status === "confirm" || item.status === "late"
+  ).length;
 
   return (
     <div
@@ -633,46 +1723,75 @@ export function DemoChatApp({
         height: "var(--vv-height, 100dvh)",
         top: "var(--vv-offset-top, 0px)",
       }}
-      className="fixed inset-x-0 flex w-full flex-col overflow-x-hidden bg-bg text-fg"
+      className="fixed inset-x-0 flex w-full overflow-x-hidden bg-bg text-fg"
     >
-      {/* Minimal Editorial Arbio Header */}
-      <header className="shrink-0 border-b border-divider bg-bg px-5 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3">
-        <div className="mx-auto flex w-full max-w-xl items-center justify-between gap-3">
-          <div className="flex min-w-0 items-center gap-3">
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src="/arbio-logo.svg"
-              alt="Arbio"
-              className="h-5 w-auto shrink-0"
-            />
-            <span
-              aria-hidden="true"
-              className="h-4 w-px shrink-0 bg-divider"
-            />
-            <span className="truncate font-mono text-label-s uppercase text-fg-muted">
-              {propertyLabel}
-            </span>
-          </div>
+      <SupportHistorySidebar
+        open={historyDrawerOpen}
+        items={historyItems}
+        currentSessionId={sessionId}
+        propertyLabel={propertyLabel}
+        onClose={() => setHistoryDrawerOpen(false)}
+        onSelectSession={navigateToSession}
+        onNewRequest={handleNewRequest}
+        onDeleteSession={(id) => void handleDeleteSession(id)}
+      />
 
-          {messages.length > 0 ? (
-            <button
-              type="button"
-              onClick={() => void handleResetChat()}
-              className="min-h-11 min-w-11 shrink-0 rounded-[var(--radius-pill)] bg-bg-secondary px-3.5 font-mono text-label-s uppercase text-fg-subtle transition-colors duration-[var(--duration)] hover:bg-bg-soft hover:text-fg"
-            >
-              NEW CHAT
-            </button>
-          ) : (
-            <span className="inline-flex min-h-11 items-center gap-1.5 font-mono text-label-s uppercase text-fg-muted">
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* Minimal Editorial Arbio Header with Mobile History Drawer Toggle & + New Request */}
+        <header className="shrink-0 border-b border-divider bg-bg px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 sm:px-5">
+          <div className="mx-auto flex w-full max-w-xl items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setHistoryDrawerOpen(true)}
+                aria-label="Open support history"
+                className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-[var(--radius-pill)] bg-bg-secondary text-fg transition-colors hover:bg-bg-soft lg:hidden"
+              >
+                <svg
+                  width="18"
+                  height="18"
+                  viewBox="0 0 18 18"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M3 5H15M3 9H15M3 13H11"
+                    stroke="currentColor"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
+                  />
+                </svg>
+                {activeHistoryCount > 0 ? (
+                  <span className="absolute -right-0.5 -top-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full border border-inverse bg-brand px-1 font-mono text-[10px] leading-none text-[var(--text-on-brand)]">
+                    {activeHistoryCount}
+                  </span>
+                ) : null}
+              </button>
+
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/arbio-logo.svg"
+                alt="Arbio"
+                className="h-5 w-auto shrink-0"
+              />
               <span
                 aria-hidden="true"
-                className="h-2 w-2 rounded-full bg-brand border border-inverse"
+                className="hidden h-4 w-px shrink-0 bg-divider sm:inline-block"
               />
-              ONLINE
-            </span>
-          )}
-        </div>
-      </header>
+              <span className="hidden truncate font-mono text-label-s uppercase text-fg-muted sm:inline">
+                {propertyLabel}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleNewRequest}
+              className="min-h-11 shrink-0 rounded-[var(--radius-pill)] bg-bg-secondary px-3.5 font-mono text-label-s uppercase text-fg transition-colors duration-[var(--duration)] hover:bg-bg-soft"
+            >
+              + NEW REQUEST
+            </button>
+          </div>
+        </header>
 
       <MessageThread
         messages={messages}
@@ -681,83 +1800,141 @@ export function DemoChatApp({
         wizardPendingOptionId={wizardPendingOptionId}
         canWizardGoBack={wizardHistory.length > 0}
         isLoading={isLoading}
+        liveStatus={liveStatus}
+        pendingHandover={pendingHandover}
+        escalatingHandover={escalatingHandover}
+        onConfirmHandover={handleConfirmHandover}
+        onDismissHandover={() => setPendingHandover(null)}
+        confirmingResolved={confirmingResolved}
+        onConfirmResolved={handleConfirmResolved}
+        onNotYet={handleNotYetResolved}
+        onAskQuestion={() => focusComposer()}
+        onRequestCall={() =>
+          focusComposer(
+            "Could someone please call me briefly about my apartment?"
+          )
+        }
+        onRetryMessage={handleRetryMessage}
         onSelectWizardOption={handleSelectWizardOption}
         onWizardBack={handleWizardBack}
         onWizardSkip={handleWizardSkip}
       />
 
-      {showQuickPrompts && quickPrompts.length > 0 ? (
+      {debugMode && debugCases.length > 0 ? (
         <div className="shrink-0 border-t border-divider bg-bg-secondary px-4 py-2">
           <div className="mx-auto flex w-full max-w-xl flex-col gap-2">
             <div className="flex items-center justify-between gap-2">
-              <span className="font-mono text-label-s uppercase text-fg-muted">
-                QUICK PROMPTS ({quickPrompts.length})
-              </span>
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <label
+                  htmlFor="debug-case-select"
+                  className="shrink-0 font-mono text-label-s uppercase text-fg-muted"
+                >
+                  DEBUG
+                </label>
+                <select
+                  id="debug-case-select"
+                  value={selectedDebugCaseId}
+                  onChange={(e) => setSelectedDebugCaseId(e.target.value)}
+                  className="min-h-11 min-w-0 flex-1 truncate rounded-[var(--radius-lg)] border border-divider bg-bg px-2.5 text-[13px] text-fg focus:border-[var(--divider-strong)] focus:outline-none"
+                >
+                  {debugCases.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.id} · {c.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
               <button
                 type="button"
                 onClick={() => setQuickDrawerOpen((prev) => !prev)}
-                className="min-h-11 rounded-[var(--radius-pill)] px-3 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-tint hover:text-fg"
+                className="min-h-11 shrink-0 rounded-[var(--radius-pill)] px-3 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-tint hover:text-fg"
               >
                 {quickDrawerOpen ? "HIDE" : "SHOW"}
               </button>
             </div>
-            {quickDrawerOpen ? (
+            {quickDrawerOpen && activeDebugCase ? (
               <div className="flex max-h-40 flex-col gap-1.5 overflow-y-auto pb-1">
-                {quickPrompts.map((item) => (
-                  <div
-                    key={item.id}
-                    className="flex items-center gap-1.5 rounded-[var(--radius-xl)] bg-bg p-1.5 pl-3"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setInputText(item.text)}
-                      className="min-h-11 min-w-0 flex-1 text-left"
+                {activeDebugCase.messages.length === 0 ? (
+                  <p className="px-1 py-2 text-xs text-fg-muted">
+                    No scripted guest messages for {activeDebugCase.id}.
+                  </p>
+                ) : (
+                  activeDebugCase.messages.map((item) => (
+                    <div
+                      key={item.id}
+                      className="flex items-center gap-1.5 rounded-[var(--radius-xl)] bg-bg p-1.5 pl-3"
                     >
-                      <span className="block font-mono text-label-s uppercase text-fg-muted tabular-nums">
-                        STEP {item.step} · {item.time}
-                      </span>
-                      <span className="block truncate text-[13px] text-fg">
-                        {item.text}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (typeof navigator !== "undefined" && navigator.clipboard) {
-                          void navigator.clipboard.writeText(item.text).catch(() => {});
-                        }
-                        setCopiedId(item.id);
-                        setTimeout(() => setCopiedId(null), 1200);
-                      }}
-                      className="min-h-11 shrink-0 rounded-[var(--radius-lg)] bg-bg-secondary px-3 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-soft hover:text-fg"
-                    >
-                      {copiedId === item.id ? "COPIED" : "COPY"}
-                    </button>
-                  </div>
-                ))}
+                      <button
+                        type="button"
+                        onClick={() => setInputText(item.text)}
+                        className="min-h-11 min-w-0 flex-1 text-left"
+                      >
+                        <span className="block font-mono text-label-s uppercase text-fg-muted tabular-nums">
+                          STEP {item.step} · {item.time}
+                        </span>
+                        <span className="block truncate text-[13px] text-fg">
+                          {item.text}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (
+                            typeof navigator !== "undefined" &&
+                            navigator.clipboard
+                          ) {
+                            void navigator.clipboard
+                              .writeText(item.text)
+                              .catch(() => {});
+                          }
+                          setCopiedId(item.id);
+                          setTimeout(() => setCopiedId(null), 1200);
+                        }}
+                        className="min-h-11 shrink-0 rounded-[var(--radius-lg)] bg-bg-secondary px-3 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-soft hover:text-fg"
+                      >
+                        {copiedId === item.id ? "COPIED" : "COPY"}
+                      </button>
+                    </div>
+                  ))
+                )}
               </div>
             ) : null}
           </div>
         </div>
       ) : null}
 
-      <Composer
-        value={inputText}
-        onChange={setInputText}
-        onSend={handleSend}
-        disabled={isLoading}
-        pendingImage={pendingImage}
-        onSelectImageFile={handleSelectImageFile}
-        onRemoveImage={() => setPendingImage(null)}
-        voiceState={voiceState}
-        voiceElapsedSec={voiceElapsedSec}
-        voiceLevel={voiceLevel}
-        onStartVoice={handleStartVoice}
-        onStopVoice={handleStopVoice}
-        onCancelVoice={handleCancelVoice}
-        banner={banner}
-        onDismissBanner={() => setBanner(null)}
-      />
+        {activeQuestions.length > 0 ? (
+          <QuestionBottomSheet
+            key={activeQuestions.map((q) => q.id).join("-")}
+            questions={activeQuestions}
+            confidence={diagnosticConfidence}
+            confidenceThreshold={diagnosticThreshold}
+            disabled={isLoading}
+            onSubmitAnswers={(formatted) =>
+              void handleSubmitSheetAnswers(formatted)
+            }
+            onDismiss={() => setActiveQuestions([])}
+          />
+        ) : (
+          <Composer
+            value={inputText}
+            onChange={setInputText}
+            onSend={handleSend}
+            disabled={isLoading}
+            pendingImage={pendingImage}
+            onSelectImageFile={handleSelectImageFile}
+            onRemoveImage={() => setPendingImage(null)}
+            voiceState={voiceState}
+            voiceElapsedSec={voiceElapsedSec}
+            voiceLevel={voiceLevel}
+            onStartVoice={handleStartVoice}
+            onStopVoice={handleStopVoice}
+            onCancelVoice={handleCancelVoice}
+            banner={banner}
+            onDismissBanner={() => setBanner(null)}
+          />
+        )}
+      </div>
     </div>
   );
 }

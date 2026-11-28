@@ -1,50 +1,41 @@
-import fs from "node:fs";
-import path from "node:path";
-import {
-  findCaseIdWithConversation,
-  loadGuestCaseBundle,
-  loadUnitWithInheritance,
-  type KnowledgeEntry,
-} from "@/lib/data";
-import { DemoChatApp } from "@/components/demo/DemoChatApp";
+import { redirect } from "next/navigation";
+import { findCaseIdWithConversation } from "@/lib/data";
+import { createGuestSessionId } from "@/components/demo/guest-session-id";
 
 export const dynamic = "force-dynamic";
 
-function countAiEligibleKnowledge(): number {
-  const fullPath = path.join(process.cwd(), "data", "knowledge.json");
-  const raw = JSON.parse(fs.readFileSync(fullPath, "utf8")) as KnowledgeEntry[];
-  return raw.filter((e) => e.status === "published" && e.aiEligible).length;
+interface DemoRedirectProps {
+  searchParams: Promise<{
+    debug?: string;
+    demo?: string;
+    pre?: string;
+    case?: string;
+  }>;
 }
 
-interface DemoPageProps {
-  searchParams: Promise<{ demo?: string; pre?: string; case?: string }>;
-}
-
-export default async function DemoPage({ searchParams }: DemoPageProps) {
+/**
+ * `/demo` was the single-session mobile chat. It now forwards to the
+ * session-based guest chat. Old links keep working:
+ * - `/demo` -> `/guest` (new live session)
+ * - `/demo?demo` or `?pre` or `?debug=true` -> live session with the scripted
+ *   guest message panel
+ * - `/demo?case=Sxx` -> live session with the panel preset to that case.
+ *   Unknown case ids fall back to the default panel instead of failing.
+ */
+export default async function DemoRedirectPage({
+  searchParams,
+}: DemoRedirectProps) {
   const params = await searchParams;
-  const showQuickPrompts =
-    params.demo !== undefined || params.pre !== undefined;
-  // Unknown ?case= values fall back to S01: loadGuestCaseBundle throws
-  // CaseNotFoundError for unknown ids, which would crash the page.
-  const caseId = findCaseIdWithConversation(params.case ?? "") ?? "S01";
-
-  const unit = loadUnitWithInheritance();
-  const knowledgeCount = countAiEligibleKnowledge();
-  const bundle = loadGuestCaseBundle(caseId);
-
-  const quickPrompts = bundle.allGuestMessagesFromEmpty.map((m, idx) => ({
-    id: m.id,
-    step: idx + 1,
-    time: m.at.slice(11, 16),
-    text: m.text,
-  }));
-
-  return (
-    <DemoChatApp
-      propertyLabel={unit.inherited.propertyName || unit.profile.name}
-      knowledgeCount={knowledgeCount}
-      showQuickPrompts={showQuickPrompts}
-      quickPrompts={quickPrompts}
-    />
-  );
+  const caseId = params.case ? findCaseIdWithConversation(params.case) : null;
+  if (caseId) {
+    const sessionId = createGuestSessionId();
+    redirect(
+      `/guest/${sessionId}?debug=true&debugCase=${encodeURIComponent(caseId)}`
+    );
+  }
+  const wantDebug =
+    params.debug === "true" ||
+    params.demo !== undefined ||
+    params.pre !== undefined;
+  redirect(wantDebug ? "/guest?debug=true" : "/guest");
 }

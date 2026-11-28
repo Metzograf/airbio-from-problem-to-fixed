@@ -662,7 +662,13 @@ function handoverOnly(lang: WizardLanguage): WizardAdvanceResult {
   };
 }
 
-export function advanceWizard(input: WizardAnswerInput): WizardAdvanceResult {
+export function advanceWizard(
+  input: WizardAnswerInput,
+  // Accepted for call-site compatibility only. Wizard answers are bound to the
+  // demo unit (Loft 31) and never vary by client-supplied unit context, so no
+  // per-unit access details can leak through this parameter.
+  _context?: { unitId?: string; unitName?: string }
+): WizardAdvanceResult {
   const tree = WIZARD_TREES[input.wizardId];
   const lang = input.language;
 

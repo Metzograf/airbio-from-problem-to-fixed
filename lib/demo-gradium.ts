@@ -78,7 +78,8 @@ export function isSupportedGradiumContentType(contentType: string | undefined): 
 export function resolveGradiumEndpoint(
   region?: string,
   overrideUrl?: string,
-  language: string = "any"
+  language: string = "any",
+  delayInFrames: number = 12
 ): string {
   const cleanOverride = overrideUrl?.trim();
   let baseUrl: string;
@@ -98,7 +99,13 @@ export function resolveGradiumEndpoint(
 
   const url = new URL(baseUrl);
   const safeLanguage = language.trim() || "any";
-  url.searchParams.set("json_config", JSON.stringify({ language: safeLanguage }));
+  url.searchParams.set(
+    "json_config",
+    JSON.stringify({
+      language: safeLanguage,
+      delay_in_frames: delayInFrames,
+    })
+  );
   return url.toString();
 }
 

@@ -282,7 +282,7 @@ export function classifyGuardReason(text: string): GuardReason | null {
 /**
  * Access codes in reference texts (knowledge entries, chat): digit groups of
  * 3 or more on a line, after the word code, PIN or key box. A 20xx number is
- * treated as a year ("Code November 2026: 4471#") unless it directly follows
+ * treated as a year ("Code November 2026: 1234#") unless it directly follows
  * the keyword ("code 2024") or ends with "#".
  */
 export function extractAccessCodes(texts: readonly string[]): string[] {

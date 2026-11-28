@@ -443,7 +443,8 @@ export function loadUnitWithInheritance(unitId: string = S01_UNIT_ID): ResolvedU
   };
 }
 
-export function loadConversation(reservationId: string = S01_RESERVATION_ID): Conversation {
+/** Module-private: only used by the loaders below. */
+function loadConversation(reservationId: string = S01_RESERVATION_ID): Conversation {
   const conversations = readJsonFile<Conversation[]>("conversations.json");
   const found = conversations.find((c) => c.reservationResourceId === reservationId);
   if (!found) {
@@ -480,7 +481,82 @@ export function loadLinkedKnowledge(
   );
 }
 
-export function loadUnitRepairs(unitId: string = S01_UNIT_ID): {
+export function loadActiveReservationForUnit(
+  unitId: string = S01_UNIT_ID
+): Reservation | null {
+  const reservations = readJsonFile<Reservation[]>("reservations.json");
+  const snapshotDate = "2026-11-28";
+
+  const forUnit = reservations.filter(
+    (r) =>
+      r.unitResourceId === unitId &&
+      r.lifecycleState !== "cancelled" &&
+      r.lifecycleState !== "completed"
+  );
+
+  // 1. Prefer active in-house stay covering 2026-11-28 (e.g. S01 rsv-3eeb36b503f1 Anna Zielińska)
+  const duringStay = forUnit.find(
+    (r) =>
+      r.lifecycleState === "during_stay" ||
+      (r.arrivalDate <= snapshotDate && r.departureDate > snapshotDate)
+  );
+  if (duringStay) return duringStay;
+
+  // 2. Next prefer arrival/departure on 2026-11-28
+  const sameDay = forUnit.find(
+    (r) => r.arrivalDate === snapshotDate || r.departureDate === snapshotDate
+  );
+  if (sameDay) return sameDay;
+
+  return forUnit[0] ?? null;
+}
+
+const SHORT_DATE_FMT = new Intl.DateTimeFormat("en-GB", {
+  day: "numeric",
+  month: "short",
+  timeZone: "UTC",
+});
+
+function formatShortIsoDate(isoDate: string): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate);
+  if (!match) return isoDate;
+  const utcMs = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  if (Number.isNaN(utcMs)) return isoDate;
+  return SHORT_DATE_FMT.format(new Date(utcMs));
+}
+
+export function formatReservationStayDates(rsv: Reservation): string {
+  return `${formatShortIsoDate(rsv.arrivalDate)} – ${formatShortIsoDate(
+    rsv.departureDate
+  )}`;
+}
+
+export function formatReservationPartySize(rsv: Reservation): string {
+  const comp = rsv.guest.composition;
+  const total = comp.numberOfGuests;
+  const details: string[] = [];
+  if (comp.adults > 0) {
+    details.push(`${comp.adults} ${comp.adults === 1 ? "adult" : "adults"}`);
+  }
+  if (comp.children > 0) {
+    details.push(
+      `${comp.children} ${comp.children === 1 ? "child" : "children"}`
+    );
+  }
+  if (comp.infants > 0) {
+    details.push(`${comp.infants} ${comp.infants === 1 ? "infant" : "infants"}`);
+  }
+  if (comp.pets > 0) {
+    details.push(`${comp.pets} ${comp.pets === 1 ? "pet" : "pets"}`);
+  }
+  if (details.length > 0 && (comp.children > 0 || comp.infants > 0 || comp.pets > 0)) {
+    return `${total} ${total === 1 ? "guest" : "guests"} (${details.join(", ")})`;
+  }
+  return `${total} ${total === 1 ? "guest" : "guests"}`;
+}
+
+/** Module-private: only used by the loaders below. */
+function loadUnitRepairs(unitId: string = S01_UNIT_ID): {
   openRepairs: CleaningOrRepairJob[];
   recentRepairs: CleaningOrRepairJob[];
 } {
@@ -517,7 +593,8 @@ function teamDisplayName(team: PersonRecord): string {
   return team.name;
 }
 
-export function loadPeopleOnDutySaturday(city: string = "Berlin"): PersonOnDuty[] {
+/** Module-private: only used by the loaders below. */
+function loadPeopleOnDutySaturday(city: string = "Berlin"): PersonOnDuty[] {
   const people = readJsonFile<PersonRecord[]>("people.json");
   const teamById = new Map<string, PersonRecord>();
   for (const record of people) {
@@ -743,7 +820,8 @@ const HOW_WE_WORK_TRIGGERS: Array<{ id: string; pattern: RegExp }> = [
  * always returned separately. When no trigger matches, every section is
  * returned so the model is never left without rules.
  */
-export function selectHowWeWorkSections(caseText: string): {
+/** Module-private: only used by the loaders below. */
+function selectHowWeWorkSections(caseText: string): {
   general: HowWeWorkSection;
   sections: HowWeWorkSection[];
   all: HowWeWorkSection[];
@@ -769,6 +847,42 @@ export interface CitationSources {
   howWeWork: HowWeWorkSection[];
   knowledgeTitles: string[];
   unit: ResolvedUnit;
+  /**
+   * Job ids from data/cleaning_and_repairs.json that may be cited as
+   * "cleaning_and_repairs #<jobId>" (e.g. the repairs and learned notes that
+   * were shown to the model). A job id is only accepted when it is listed
+   * here, so a learned note never passes as a HOW_WE_WORK citation and an
+   * invented job number is flagged.
+   */
+  repairJobIds?: number[];
+}
+
+/** Canonical citation of a repair job record in data/cleaning_and_repairs.json. */
+export function repairJobCitation(jobId: number): string {
+  return `cleaning_and_repairs #${jobId}`;
+}
+
+/**
+ * Job id of a citation of the form "cleaning_and_repairs #<jobId>" (also
+ * accepted inside "Learned note (cleaning_and_repairs #<jobId>)"), or null.
+ * "LEARNED:<caseId>" and any other form return null.
+ */
+export function parseRepairJobCitation(value: string): number | null {
+  const m = /^(?:Learned note\s*\(\s*)?cleaning_and_repairs\s*#\s*(\d+)\s*\)?$/i.exec(
+    value.trim()
+  );
+  return m ? Number(m[1]) : null;
+}
+
+/** True when a job with this id exists in data/cleaning_and_repairs.json. */
+export function repairJobExists(jobId: number): boolean {
+  try {
+    return readJsonFile<CleaningOrRepairJob[]>("cleaning_and_repairs.json").some(
+      (job) => job.jobId === jobId
+    );
+  } catch {
+    return false;
+  }
 }
 
 export interface CitationCheckResult {
@@ -795,6 +909,9 @@ function stripQuotes(value: string): string {
  * - the exact title of a knowledge entry passed in `knowledgeTitles`
  * - "Operational notes: <unit|building|property|city> (<resourceId>)" for a
  *   layer of this unit that has notes
+ * - "cleaning_and_repairs #<jobId>" (or "Learned note (cleaning_and_repairs
+ *   #<jobId>)") when the job id is in `repairJobIds`; normalized to
+ *   "cleaning_and_repairs #<jobId>". "LEARNED:<caseId>" is never valid.
  * Several citations may be separated by ";".
  */
 export function checkRuleCitation(rule: string, sources: CitationSources): CitationCheckResult {
@@ -901,6 +1018,16 @@ export function checkRuleCitation(rule: string, sources: CitationSources): Citat
     const title = titleByLower.get(part.toLowerCase());
     if (title) {
       normalized.push(title);
+      continue;
+    }
+
+    const jobId = parseRepairJobCitation(part);
+    if (jobId !== null) {
+      if (sources.repairJobIds?.includes(jobId)) {
+        normalized.push(repairJobCitation(jobId));
+      } else {
+        invalidParts.push(part);
+      }
       continue;
     }
 

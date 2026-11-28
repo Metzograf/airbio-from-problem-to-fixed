@@ -17,3 +17,6 @@ build/
 .DS_Store
 *.tsbuildinfo
 next-env.d.ts
+
+# Runtime learning overlay store
+.runtime/

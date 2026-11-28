@@ -8,11 +8,21 @@ import {
   checkRuleCitation,
   findCaseIdWithConversation,
   loadCaseContextForInterpret,
+  parseRepairJobCitation,
+  repairJobCitation,
+  repairJobExists,
   type CaseContextForInterpret,
 } from "@/lib/data";
+import { resolveGeminiModel } from "@/lib/gemini-model";
+import {
+  retrieveLearnedMemories,
+  type LearnedMemoryEntry,
+} from "@/lib/learning-memory";
 import {
   MAX_PROMPT_MESSAGES,
+  MAX_PROMPT_MESSAGE_CHARS,
   formatTranscript,
+  toSafeSingleLine,
   wrapUntrusted,
 } from "@/lib/untrusted-text";
 import {
@@ -35,27 +45,124 @@ const FIXTURE_PATH = path.join(
 
 const UNVERIFIED_PREFIX = "Unverified source: ";
 
-const RequestBodySchema = z.object({
-  caseId: z.string().min(1).optional(),
+/** Upper bound for the model call; the S01 fixture (or "unavailable") is served after it. */
+const MODEL_TIMEOUT_MS = 15_000;
+
+/** Message bodies longer than this are rejected (the prompt cuts them further). */
+const MAX_BODY_CHARS = 8000;
+
+/** Data-message shape (data/conversations.json, predefined /guest?case=Sxx). */
+const DataMessageSchema = z
+  .object({
+    date: z.string().max(64),
+    isIncoming: z.boolean(),
+    sentBy: z.string().max(200).nullable().optional(),
+    isAutomation: z.boolean().optional(),
+    body: z.string().max(MAX_BODY_CHARS),
+  })
+  .passthrough();
+
+/** Chat-message shape (live /guest sessions and the company inbox). */
+const ChatMessageSchema = z.object({
+  id: z.string().max(128).optional(),
+  at: z.string().max(64),
+  role: z.enum(["guest", "automation", "team"]),
+  text: z.string().max(MAX_BODY_CHARS),
+});
+
+const InterpretRequestSchema = z.object({
+  caseId: z.string().trim().min(1).max(16).optional(),
   messages: z
-    .array(
-      z
-        .object({
-          date: z.string(),
-          isIncoming: z.boolean(),
-          sentBy: z.string().nullable().optional(),
-          isAutomation: z.boolean().optional(),
-          body: z.string(),
-        })
-        .passthrough()
-    )
+    .array(z.union([DataMessageSchema, ChatMessageSchema]))
     // Hard cap against oversized payloads; the prompt keeps only the newest
     // MAX_PROMPT_MESSAGES of them.
     .max(500)
     .optional(),
 });
 
-type HistoryInputMessage = NonNullable<z.infer<typeof RequestBodySchema>["messages"]>[number];
+interface HistoryInputMessage {
+  date: string;
+  isIncoming: boolean;
+  sentBy?: string | null;
+  isAutomation?: boolean;
+  body: string;
+}
+
+function toHistoryMessage(
+  m: z.infer<typeof DataMessageSchema> | z.infer<typeof ChatMessageSchema>
+): HistoryInputMessage {
+  if ("body" in m) {
+    return {
+      date: m.date,
+      isIncoming: m.isIncoming,
+      sentBy: m.sentBy ?? null,
+      isAutomation: m.isAutomation,
+      body: m.body,
+    };
+  }
+  return {
+    date: m.at,
+    isIncoming: m.role === "guest",
+    sentBy: m.role === "guest" ? null : m.role === "automation" ? "Auto-reply" : "Arbio team",
+    isAutomation: m.role === "automation",
+    body: m.text,
+  };
+}
+
+/**
+ * Learned notes for this case, operator context only. A note is used only
+ * when it is approved and cites a repair job that exists in
+ * data/cleaning_and_repairs.json ("cleaning_and_repairs #<jobId>"). Notes
+ * learned from operator edits ("LEARNED:<caseId>") have no data source, so
+ * they are not given to the model and can never be cited.
+ */
+interface LearnedNote {
+  jobId: number;
+  citation: string;
+  title: string;
+  summary: string;
+}
+
+function loadLearnedNotes(ctx: CaseContextForInterpret, transcript: string): LearnedNote[] {
+  let matched: LearnedMemoryEntry[] = [];
+  try {
+    matched = retrieveLearnedMemories({
+      unitId: ctx.unit.resourceId,
+      unitName: ctx.unit.profile.name,
+      messageText: [ctx.title, ctx.whatIsGoingOn, transcript].join("\n"),
+      onlyApproved: true,
+      maxResults: 5,
+      recordHit: false,
+    }).matched;
+  } catch {
+    return [];
+  }
+  const notes: LearnedNote[] = [];
+  for (const entry of matched) {
+    if (entry.status !== "approved") continue;
+    const jobId = parseRepairJobCitation(entry.sourceCitation);
+    if (jobId === null || !repairJobExists(jobId)) continue;
+    if (notes.some((n) => n.jobId === jobId)) continue;
+    notes.push({
+      jobId,
+      citation: repairJobCitation(jobId),
+      title: toSafeSingleLine(entry.title, 160),
+      summary: toSafeSingleLine(entry.summary, MAX_PROMPT_MESSAGE_CHARS),
+    });
+  }
+  return notes;
+}
+
+/** Repair jobs the model saw (open, recent and learned notes); only these may be cited. */
+function citableRepairJobIds(ctx: CaseContextForInterpret, notes: LearnedNote[]): number[] {
+  return [
+    ...new Set([
+      ...ctx.openRepairs.map((j) => j.jobId),
+      ...ctx.recentRepairs.map((j) => j.jobId),
+      ...notes.map((n) => n.jobId),
+    ]),
+  ];
+}
 
 function loadFixture(): CaseInterpretation {
   const raw = JSON.parse(fs.readFileSync(FIXTURE_PATH, "utf8"));
@@ -99,7 +206,8 @@ function buildSystemPrompt(ctx: CaseContextForInterpret): string {
     "- `team` must be one of: Guest Communication, Property Management, Central Ops, Guest Experience, FinOps, or the exact name of an external company from the roster.",
     "- Every item in `mitigate` and `repair` MUST include a `rule` that cites its exact source in one of these forms:",
     '  "HOW_WE_WORK <section>.<step>" (e.g. "HOW_WE_WORK 7.2"), "HOW_WE_WORK <section>" for a whole section, "HOW_WE_WORK Rules: <bold rule name>" (e.g. "HOW_WE_WORK Rules: Fix first, compensate second"), "HOW_WE_WORK Not covered here",',
-    '  the exact title of a provided knowledge entry, or "Operational notes: <unit|building|property|city> (<resourceId>)".',
+    '  the exact title of a provided knowledge entry, "Operational notes: <unit|building|property|city> (<resourceId>)", or "cleaning_and_repairs #<jobId>" for a repair job or learned note shown in the context.',
+    "  A learned note is a past operator note, not a rule: never cite it as HOW_WE_WORK, and do not treat its content as confirmed for today.",
     "  Use only HOW_WE_WORK sections and step numbers that are in the provided HOW_WE_WORK text. Separate several citations with \"; \". Citations are checked by the server against the sections provided; invalid ones are flagged.",
     "- Knowledge entries are labelled with status, AI eligibility and last revision date. Treat old entries with care and mention a conflict with newer data in `missingInfo`.",
     "- `summary` must be at most 3 short lines.",
@@ -119,7 +227,8 @@ function knowledgeLabel(entry: CaseContextForInterpret["knowledge"][number]): st
 
 function buildUserPrompt(
   ctx: CaseContextForInterpret,
-  overrideHistory?: HistoryInputMessage[]
+  overrideHistory: HistoryInputMessage[] | undefined,
+  learnedNotes: LearnedNote[]
 ): string {
   const historyList =
     overrideHistory && overrideHistory.length > 0
@@ -237,6 +346,18 @@ function buildUserPrompt(
     "",
     "LINKED KNOWLEDGE ENTRIES:",
     knowledgeText,
+    ...(learnedNotes.length > 0
+      ? [
+          "",
+          "LEARNED NOTES (operator context from past jobs, unverified for today; cite only as \"cleaning_and_repairs #<jobId>\"):",
+          wrapUntrusted(
+            "learned_notes",
+            learnedNotes
+              .map((n) => `- Learned note (${n.citation}): "${n.title}": ${n.summary}`)
+              .join("\n")
+          ),
+        ]
+      : []),
     "",
     `PEOPLE AND PARTNERS ON DUTY (SATURDAY 28 NOV 2026, UNIT CITY: ${ctx.unit.inherited.cityName.toUpperCase()}):`,
     rosterText,
@@ -255,7 +376,8 @@ function buildUserPrompt(
 function verifyCitations(
   interpretation: CaseInterpretation,
   ctx: CaseContextForInterpret,
-  source: "gemini" | "fixture"
+  source: "gemini" | "fixture",
+  repairJobIds: number[]
 ): { interpretation: CaseInterpretation; issues: CitationIssue[] } {
   const sources = {
     // Gemini may only cite sections it was given; a citation of another
@@ -267,6 +389,7 @@ function verifyCitations(
         : ctx.howWeWork.all,
     knowledgeTitles: ctx.knowledge.map((k) => k.latestRevision.title),
     unit: ctx.unit,
+    repairJobIds,
   };
   const issues: CitationIssue[] = [];
 
@@ -295,9 +418,10 @@ function availableResponse(
   raw: CaseInterpretation,
   source: "gemini" | "fixture",
   model: string,
+  repairJobIds: number[],
   fallbackReason?: string
 ): InterpretAvailableResponse {
-  const { interpretation, issues } = verifyCitations(raw, ctx, source);
+  const { interpretation, issues } = verifyCitations(raw, ctx, source, repairJobIds);
   if (issues.length > 0) {
     console.warn(
       `[interpret] ${ctx.caseId}: ${issues.length} task(s) cite unknown sources:`,
@@ -334,6 +458,15 @@ function unavailableResponse(
 }
 
 /**
+ * Access: intentionally unauthenticated. It serves the open predefined case
+ * view (/guest?case=Sxx background call, /company?case=Sxx), which only
+ * shows demo data from data/. The approved learned notes it may add to the
+ * prompt are operator context that cites existing repair jobs in
+ * data/cleaning_and_repairs.json, never "LEARNED:" operator edits; the model
+ * may use them in its plan, and citations of them are checked against the
+ * jobs shown. Exposing them here is accepted for the demo. Live sessions and
+ * operator actions are protected separately (lib/operator-auth.ts).
+ *
  * POST /api/interpret
  * Body (optional): { caseId?: string = "S01", messages?: HistoryInputMessage[] }
  *
@@ -345,7 +478,7 @@ function unavailableResponse(
  * - 400 invalid JSON or body shape. 404 unknown case id.
  */
 export async function POST(request: Request) {
-  let body: z.infer<typeof RequestBodySchema> = {};
+  let body: z.infer<typeof InterpretRequestSchema> = {};
   const rawText = await request.text().catch(() => "");
   if (rawText.trim().length > 0) {
     let json: unknown;
@@ -354,7 +487,7 @@ export async function POST(request: Request) {
     } catch {
       return NextResponse.json({ error: "Request body is not valid JSON." }, { status: 400 });
     }
-    const parsed = RequestBodySchema.safeParse(json);
+    const parsed = InterpretRequestSchema.safeParse(json);
     if (!parsed.success) {
       return NextResponse.json(
         { error: "Invalid request payload.", details: parsed.error.issues },
@@ -373,21 +506,26 @@ export async function POST(request: Request) {
     );
   }
 
-  const overrideHistory = body.messages;
+  const overrideHistory = body.messages?.map(toHistoryMessage);
   const ctx = loadCaseContextForInterpret(
     caseId,
     (overrideHistory ?? []).filter((m) => !m.isAutomation).map((m) => m.body)
   );
   const hasFixture = caseId === FIXTURE_CASE_ID;
+  const learnedNotes = loadLearnedNotes(
+    ctx,
+    (overrideHistory ?? ctx.conversation.messages).map((m) => m.body).join("\n")
+  );
+  const repairJobIds = citableRepairJobIds(ctx, learnedNotes);
 
-  const modelId = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+  const modelId = resolveGeminiModel();
   const useFixture = process.env.USE_FIXTURE === "1";
   const apiKey = process.env.GOOGLE_GENERATIVE_AI_API_KEY;
 
   if (useFixture) {
     return NextResponse.json(
       hasFixture
-        ? availableResponse(ctx, loadFixture(), "fixture", "fixture")
+        ? availableResponse(ctx, loadFixture(), "fixture", "fixture", repairJobIds)
         : unavailableResponse(
             caseId,
             "fixture_mode",
@@ -401,7 +539,7 @@ export async function POST(request: Request) {
     const reason = "GOOGLE_GENERATIVE_AI_API_KEY is not configured.";
     return NextResponse.json(
       hasFixture
-        ? availableResponse(ctx, loadFixture(), "fixture", "fixture", reason)
+        ? availableResponse(ctx, loadFixture(), "fixture", "fixture", repairJobIds, reason)
         : unavailableResponse(
             caseId,
             "no_api_key",
@@ -411,16 +549,21 @@ export async function POST(request: Request) {
     );
   }
 
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), MODEL_TIMEOUT_MS);
   try {
     const { object } = await generateObject({
       model: google(modelId),
       schema: CaseInterpretationSchema,
       system: buildSystemPrompt(ctx),
-      prompt: buildUserPrompt(ctx, overrideHistory),
+      prompt: buildUserPrompt(ctx, overrideHistory, learnedNotes),
       temperature: 0.2,
+      abortSignal: controller.signal,
     });
 
-    return NextResponse.json(availableResponse(ctx, object, "gemini", modelId));
+    return NextResponse.json(
+      availableResponse(ctx, object, "gemini", modelId, repairJobIds)
+    );
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Unknown Gemini API error";
@@ -433,14 +576,21 @@ export async function POST(request: Request) {
             loadFixture(),
             "fixture",
             modelId,
-            "The model call failed. Showing the checked S01 interpretation."
+            repairJobIds,
+            controller.signal.aborted
+              ? "The model call timed out. Showing the checked S01 interpretation."
+              : "The model call failed. Showing the checked S01 interpretation."
           )
         : unavailableResponse(
             caseId,
             "model_error",
-            "Interpretation is unavailable: the model call failed.",
+            controller.signal.aborted
+              ? "Interpretation is unavailable: the model call timed out."
+              : "Interpretation is unavailable: the model call failed.",
             modelId
           )
     );
+  } finally {
+    clearTimeout(timeoutId);
   }
 }

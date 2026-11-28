@@ -1,6 +1,22 @@
 import type { ArbioTeam, ParallelTicket } from "@/lib/playbooks";
 
 /**
+ * Same rule as `isInternalTicket` in lib/playbooks.ts, repeated here so this
+ * module keeps type-only imports (it is loaded on its own by tests and bundled
+ * into client components).
+ */
+function isInternal(ticket: ParallelTicket): boolean {
+  return (
+    ticket.internalOnly === true ||
+    ticket.guestVisible === false ||
+    ticket.track === "internal" ||
+    ticket.track === "comms" ||
+    ticket.id === "tkt-repair-owner" ||
+    ticket.team === "Guest Experience"
+  );
+}
+
+/**
  * Turns a department's raw internal reply into a guest-safe DRAFT that Guest
  * Communication reads, edits and approves before anything reaches the guest.
  * Shared by `lib/case-store.ts` and `lib/live-demo-store.ts`.
@@ -155,7 +171,7 @@ export function formatGuestSafeDraft(
 
   // 1. Internal tickets, internal topics and negations: neutral line only.
   if (
-    ticket.internalOnly ||
+    isInternal(ticket) ||
     !text ||
     INTERNAL_REGEX.test(text) ||
     NEGATION_REGEX.test(text)
@@ -262,4 +278,180 @@ export function formatGuestSafeDraft(
     targetStep: 2,
     targetTimeWindow: "UPDATED NOW",
   };
+}
+
+// ---------------------------------------------------------------------------
+// Output guard for free guest-facing text fields
+// ---------------------------------------------------------------------------
+
+/**
+ * Staff, partner and owner names from data/people.json (Employee, Technician,
+ * Cleaner, cleaning teams, owners). Guests see teams, not people; the one
+ * exception is the Guest Communication intro ("this is Lena from the Arbio
+ * team"), which comes from the playbooks, not from these free-text fields.
+ * Mirrored here (not imported) because this module is bundled into client
+ * components; tests/guest-safe-draft.test.mjs checks the list against the data.
+ */
+export const STAFF_AND_PARTNER_NAMES: readonly string[] = [
+  "Lena Hartmann",
+  "Tomás Ribeiro",
+  "Aylin Demir",
+  "Marek Nowak",
+  "Jonas Albrecht",
+  "Sophie Wendt",
+  "Katharina Gruber",
+  "Stefan Huber",
+  "Priya Menon",
+  "Felix Brandt",
+  "Nadia Rossi",
+  "Haustechnik Kowalczyk",
+  "ElektroBlitz Berlin",
+  "Installateur Wagner",
+  "Schädlingsfrei Wien",
+  "CleanCrew Berlin",
+  "Olena Shevchenko",
+  "Ana Popescu",
+  "Sauber & Co Wien",
+  "Mirela Kovač",
+  "Dario Lukić",
+  "Lindenhof Grundbesitz GmbH",
+  "Mehmet Aksoy",
+  "Sabine Reiter",
+  "Herbert Lechner",
+];
+
+/**
+ * Unit and building names from data/units.json and properties.json. A free
+ * guest field never names a flat: an "another flat" offer only comes through
+ * an approved team message (HOW_WE_WORK 10.4, 10.5).
+ */
+export const UNIT_AND_BUILDING_NAMES: readonly string[] = [
+  "Lindenhof",
+  "Kanalblick",
+  "Hofgarten",
+  "Stadtbahn",
+  "Studio 11",
+  "Balcony 21",
+  "Garden Flat",
+  "Loft 31",
+  "Work and Stay",
+  "Classic 3",
+  "Family 7",
+  "Penthouse",
+];
+
+const NAME_CHARS = "A-Za-zÀ-ÖØ-öø-ÿĀ-ž";
+/** Whole-word match that also works for names with accents (č, ć, ß, á). */
+function wordRegex(words: readonly string[]): RegExp {
+  const alt = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  return new RegExp(`(^|[^${NAME_CHARS}])(${alt})(?=$|[^${NAME_CHARS}])`, "iu");
+}
+
+/** First names and distinctive surnames / brand words from the list above. */
+const NAME_WORDS = wordRegex([
+  ...STAFF_AND_PARTNER_NAMES.flatMap((n) => n.split(/\s+/)).filter(
+    (w) => !["Berlin", "Wien", "GmbH", "&", "Co", "Haustechnik", "Installateur"].includes(w)
+  ),
+  "Tomas",
+  "Weiß",
+  "Weiss",
+  "Brandl",
+]);
+
+/** Surnames checked again with spaces and dots removed ("K o w a l c z y k"). */
+const COLLAPSED_SURNAMES = [
+  "hartmann", "ribeiro", "nowak", "albrecht", "wendt", "gruber", "menon",
+  "brandt", "kowalczyk", "elektroblitz", "wagner", "schädlingsfrei", "cleancrew",
+  "shevchenko", "popescu", "kovač", "lukić", "grundbesitz", "aksoy", "lechner",
+  "weiß", "weiss", "brandl",
+  // Company names written with spaces or a different spelling.
+  "electroblitz", "saubercowien", "sauber&co", "schadlingsfrei",
+];
+
+/**
+ * Joins runs of single letters ("S o p h i e", "K.o.w.a.l") so spaced-out
+ * names are matched as whole words. Normal words are left alone, so short
+ * first names ("Ana", "Lena") never match inside other words.
+ */
+function joinSpacedLetters(text: string): string {
+  return text.replace(
+    /(?<![\p{L}])\p{L}(?:[\s.\-_]+\p{L}(?![\p{L}]))+/gu,
+    (run) => run.replace(/[\s.\-_]+/g, "")
+  );
+}
+
+const UNIT_WORDS = wordRegex(UNIT_AND_BUILDING_NAMES);
+
+/**
+ * Promises the data does not support (FIX_BRIEF): a second or extra heater,
+ * a 16:00 to 16:30 window, a warm or held flat, a hotel, "no extra cost",
+ * paying money back.
+ */
+const UNSUPPORTED_PROMISES = new RegExp(
+  [
+    "\\b(second|another|extra|additional|more|2nd|zweite\\w*|weitere\\w*|noch ein\\w*)\\b(\\W+[\\wäöüß-]+){0,3}?\\W+(electric\\s+|portable\\s+)?(heaters?|heizlüfter\\w*|heizgerät\\w*|radiators?|heizkörper\\w*)",
+    "\\b(heaters?|heizlüfter)\\s*(no\\.?|nr\\.?|number|#)\\s*\\d",
+    "\\bhotel\\w*",
+    "no extra cost|ohne (aufpreis|zusatzkosten)",
+    "warm (apartment|flat|wohnung)|warme (ersatz)?wohnung",
+    "(apartment|flat|wohnung) is (held|ready|reserved)|is held for you",
+    "\\breserv\\w*|\\bersatzwohnung\\w*|\\b(steht|stehen|ist) (für (dich|euch|sie) )?bereit\\b",
+    "\\b(apartment|flat|wohnung|unit|place|room|zimmer)\\s+(is\\s+|ist\\s+)?(now\\s+|jetzt\\s+)?(ready|available|free|frei|bereit)\\b",
+    "pay (you )?back|paid back|money back|reimburs\\w*|zurückzahl\\w*|zurück ?erstatt\\w*",
+  ].join("|"),
+  "iu"
+);
+
+/**
+ * Any clock time in free text: HH:MM, HH.MM, 5 pm, 5:30 pm, 17 Uhr, and
+ * spelled-out times ("half past five", "noon", "halb sechs").
+ */
+const ANY_TIME =
+  /\b([01]?\d|2[0-3])[:.][0-5]\d\b|\b(1[0-2]|0?[1-9])(\s*[:.]\s*[0-5]\d)?\s*(am|pm|a\.m\.|p\.m\.)(?![a-z])|\b([01]?\d|2[0-3])\s*uhr\b|\b(half past|quarter (past|to)|o'?clock|noon|midday|midnight|mittags?|mitternacht|viertel (nach|vor)|halb (eins|zwei|drei|vier|fünf|sechs|sieben|acht|neun|zehn|elf|zwölf))\b/i;
+
+/**
+ * Codes and secrets: four or more digits, also with separators ("4 4 7 1",
+ * "4-4-7-1#"), any digit next to "#", and letter-digit tokens that look like
+ * passwords ("Dachboden-3376", "Neukoelln2020").
+ */
+const CODE_LIKE =
+  /\d(?:[\s./\-–_]*\d){3,}|\d\s*#|#\s*\d|\b[A-Za-zÄÖÜäöüß]{3,}[-_]?\d{2,}\b/;
+
+/** E-mail addresses and money amounts. */
+const CONTACT_OR_MONEY =
+  /[\w.+-]+@[\w-]+\.[\w.]+|\d+(?:[.,]\d+)?\s*(?:eur|euro|€)|€\s*\d/i;
+
+/**
+ * True when a free-text field may be shown to a guest as is. Blocks: staff,
+ * partner and owner names (first names too, also spaced out), unit and
+ * building names, internal topics (owner, budget, refund, percentages, codes,
+ * wifi), any clock time, digit runs and password-like tokens, e-mails and
+ * amounts, and promises the data does not support. Deliberately strict: a
+ * blocked field falls back to fixed wording ("Work on your request"), which
+ * costs nothing, while a leaked code or promise cannot be taken back.
+ * Confirmed visit times go through `isConfirmedWindowLabel`, not this check.
+ */
+export function isGuestSafeFreeText(text: string): boolean {
+  const t = text.trim();
+  if (!t) return false;
+  if (INTERNAL_REGEX.test(t)) return false;
+  if (NAME_WORDS.test(t)) return false;
+  const joined = joinSpacedLetters(t);
+  if (joined !== t && (NAME_WORDS.test(joined) || UNIT_WORDS.test(joined))) return false;
+  const collapsed = t.toLowerCase().replace(/[\s.\-_]+/g, "");
+  if (COLLAPSED_SURNAMES.some((n) => collapsed.includes(n))) return false;
+  if (UNIT_WORDS.test(t)) return false;
+  if (UNSUPPORTED_PROMISES.test(t)) return false;
+  if (ANY_TIME.test(t)) return false;
+  if (CODE_LIKE.test(t)) return false;
+  if (CONTACT_OR_MONEY.test(t)) return false;
+  return true;
+}
+
+/**
+ * The only time format a guest view shows on a ticket: a confirmed day and
+ * HH:MM as produced from an approved draft ("Today 16:00", "Mon 08:00").
+ */
+export function isConfirmedWindowLabel(text: string): boolean {
+  return /^(Today|Tomorrow|Mon|Tue|Wed|Thu|Fri|Sat|Sun) ([01]\d|2[0-3]):[0-5]\d$/.test(text.trim());
 }

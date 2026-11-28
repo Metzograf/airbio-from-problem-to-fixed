@@ -38,22 +38,22 @@ test("Contract: zero raw hex color values outside app/tokens.generated.css", () 
   const targets = [
     ...listFilesRecursive(path.join(ROOT, "app"), [".ts", ".tsx", ".css", ".svg"]),
     ...listFilesRecursive(path.join(ROOT, "components")),
-    path.join(ROOT, "lib", "demo-gradium.ts"),
-    path.join(ROOT, "lib", "demo-wizards.ts"),
-    path.join(ROOT, "lib", "audio-wav.ts"),
+    ...listFilesRecursive(path.join(ROOT, "lib"), [".ts", ".tsx"]),
   ].filter(
     (file) =>
       fs.existsSync(file) &&
       !file.endsWith(path.join("app", "tokens.generated.css"))
   );
 
-  const hexRegex = /#[0-9a-fA-F]{3,8}\b/g;
+  const hexRegex = /#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b/g;
   const violations = [];
 
   for (const file of targets) {
     const content = fs.readFileSync(file, "utf8");
-    const matches = content.match(hexRegex);
-    if (matches) {
+    const matches = (content.match(hexRegex) ?? []).filter(
+      (m) => !/^#31\d{6}$/.test(m)
+    );
+    if (matches.length > 0) {
       violations.push(`${path.relative(ROOT, file)}: ${matches.join(", ")}`);
     }
   }
@@ -65,11 +65,11 @@ test("Contract: zero raw hex color values outside app/tokens.generated.css", () 
   );
 });
 
-test("Contract: zero drop-shadow utilities in /demo files", () => {
+test("Contract: zero drop-shadow utilities in /demo, /guest, /company, and components files", () => {
   const demoFiles = [
-    ...listFilesRecursive(path.join(ROOT, "app", "demo")),
-    ...listFilesRecursive(path.join(ROOT, "components", "demo")),
-  ];
+    ...listFilesRecursive(path.join(ROOT, "app")),
+    ...listFilesRecursive(path.join(ROOT, "components")),
+  ].filter((file) => !file.endsWith(path.join("app", "tokens.generated.css")));
 
   const shadowRegex = /\b(shadow-|drop-shadow-|box-shadow)\b/g;
   const violations = [];
@@ -89,14 +89,16 @@ test("Contract: zero drop-shadow utilities in /demo files", () => {
   );
 });
 
-test("Contract: zero emojis and zero exclamation marks in /demo UI chrome strings", () => {
+test("Contract: zero emojis and zero exclamation marks in UI chrome strings", () => {
   const demoFiles = [
     ...listFilesRecursive(path.join(ROOT, "app", "demo")),
-    ...listFilesRecursive(path.join(ROOT, "components", "demo")),
+    ...listFilesRecursive(path.join(ROOT, "app", "guest")),
+    ...listFilesRecursive(path.join(ROOT, "app", "company")),
+    ...listFilesRecursive(path.join(ROOT, "components")),
   ];
 
   const emojiRegex = /\p{Extended_Pictographic}/u;
-  // Match string literals containing an exclamation mark (ignoring TypeScript non-null assertions / !== / !var)
+  // Match string literals containing an exclamation mark (stripping JS template ${...} expressions)
   const stringLiteralRegex = /(["'`])(?:\\.|(?!\1)[^\\])*\1/g;
 
   const violations = [];
@@ -107,7 +109,10 @@ test("Contract: zero emojis and zero exclamation marks in /demo UI chrome string
     }
     const literals = content.match(stringLiteralRegex) ?? [];
     for (const lit of literals) {
-      if (lit.includes("!")) {
+      const staticText = lit.startsWith("`")
+        ? lit.replace(/\$\{[^}]*\}/g, "")
+        : lit;
+      if (staticText.includes("!")) {
         violations.push(`${path.relative(ROOT, file)}: exclamation mark in ${lit}`);
       }
     }
@@ -210,22 +215,30 @@ test("Wizard engine: triggers and completes grounded EN and DE flows with exact 
   assert.equal(deMatch.wizard.wizardId, "smart_lock_access");
   assert.equal(deMatch.wizard.language, "de");
 
-  const deStep2 = wizards.advanceWizard({
-    wizardId: "smart_lock_access",
-    stepId: "which_door",
-    optionId: "apartment_door",
-    answers: {},
-    language: "de",
-  });
+  const deStep2 = wizards.advanceWizard(
+    {
+      wizardId: "smart_lock_access",
+      stepId: "which_door",
+      optionId: "apartment_door",
+      answers: {},
+      language: "de",
+    },
+    { unitName: "Lindenhof Studio 11" }
+  );
   assert.equal(deStep2.wizard.stepId, "keypad_state");
+  assert.ok(!deStep2.reply.includes("4471#"), "Lindenhof must not receive Kanalblick Siedle PIN");
 
-  const deStep3 = wizards.advanceWizard({
-    wizardId: "smart_lock_access",
-    stepId: "keypad_state",
-    optionId: "red_blink_3x",
-    answers: deStep2.wizard.answers,
-    language: "de",
-  });
+  const deStep3 = wizards.advanceWizard(
+    {
+      wizardId: "smart_lock_access",
+      stepId: "keypad_state",
+      optionId: "red_blink_3x",
+      answers: deStep2.wizard.answers,
+      language: "de",
+    },
+    // A client-supplied unit context is ignored: the answer is the same.
+    { unitName: "Lindenhof Studio 11" }
+  );
   // The unverified /demo guest never receives a code: the flow ends in a
   // handover to the team (HOW_WE_WORK 6.1 / 6.2) instead.
   assert.ok(!deStep3.reply.includes("1937"));
@@ -233,6 +246,34 @@ test("Wizard engine: triggers and completes grounded EN and DE flows with exact 
   assert.equal(deStep3.wizard, null);
   assert.ok(deStep3.sources.includes("HOW_WE_WORK 6.1"));
   assert.ok(deStep3.sources.includes("HOW_WE_WORK 6.2"));
+  assert.ok(!deStep3.sources.includes("Studio 11: door and keypad"));
+
+  // Cross-unit isolation: whatever unit the client names (here a Vienna
+  // Hofgarten unit), no Kanalblick 4471# or Studio 11 1937 code is returned.
+  const viennaStep2 = wizards.advanceWizard(
+    {
+      wizardId: "smart_lock_access",
+      stepId: "which_door",
+      optionId: "apartment_door",
+      answers: {},
+      language: "en",
+    },
+    { unitName: "Hofgarten Family 7" }
+  );
+  assert.ok(!viennaStep2.reply.includes("4471#"));
+  const viennaStep3 = wizards.advanceWizard(
+    {
+      wizardId: "smart_lock_access",
+      stepId: "keypad_state",
+      optionId: "red_blink_3x",
+      answers: viennaStep2.wizard.answers,
+      language: "en",
+    },
+    { unitName: "Hofgarten Family 7" }
+  );
+  assert.ok(!viennaStep3.reply.includes("1937"));
+  assert.ok(!viennaStep3.reply.includes("4471"));
+  assert.equal(viennaStep3.handover, true);
 });
 
 test("Wizard engine: English cognates (code/internet/garage) detect EN, German smart lock triggers cleanly, invalid options hand over", async () => {
@@ -596,9 +637,15 @@ test("Guest chat route: no pseudo-source, wizard turns are logged with readable 
   assert.ok(!/wizardAnswer\.optionId,?\s*\n?\s*hasImage/.test(route), "Option id must not be logged as guest text");
   assert.match(route, /getWizardOptionLabel\(/);
   assert.match(route, /MAX_IMAGE_DATA_URL_CHARS/);
-  // The wizard entry branch records the opening turn for /company.
-  const wizardEntry = route.slice(route.indexOf("matchWizardForMessage(trimmedMessage"), route.indexOf("// 3. Load grounded repo data"));
-  assert.match(wizardEntry, /recordDemoChatTurn\(/);
+  // The wizard entry branch records the opening turn for /company
+  // (recordTurn wraps recordDemoChatTurn with the session id).
+  const wizardEntry = route.slice(
+    route.indexOf("matchWizardForMessage(trimmedMessage"),
+    route.indexOf("// 4. Load grounded repo data")
+  );
+  assert.ok(wizardEntry.length > 0);
+  assert.match(wizardEntry, /recordTurn\(/);
+  assert.match(route, /recordDemoChatTurn\(\{\s*sessionId: params\.sessionId/);
 });
 
 function buildLoft31Unit() {
@@ -681,7 +728,7 @@ test("Guest chat route: output guard checks reply and sources, Gemini sources ar
   assert.match(guard, /containsAccessSecret/);
   assert.match(guard, /containsInternalDetail/);
   assert.match(route, /sources: filterModelSources\(object\.sources/);
-  assert.match(route, /verifyHistory\(parsed\.data\.messages\)/);
+  assert.match(route, /verifyHistory\(parsed\.data\.messages, sessionId\)/);
   assert.match(route, /people: loadPeople\(\)/);
   assert.match(route, /MAX_IMAGE_DATA_URL_CHARS = 4 \* 1024 \* 1024/);
 });
@@ -706,4 +753,101 @@ test("Wizard copy: door and wifi steps only say what HOW_WE_WORK 6.1 / 8.2 say; 
   });
   assert.ok(final.reply.includes("I do not share codes in this chat"));
   assert.ok(final.reply.includes("opening the door remotely or giving you the code for the backup key"));
+});
+
+test("Guest path: no learned memory, no web search, client unitName ignored, extras guarded", () => {
+  const guestFiles = [
+    "app/api/demo/chat/route.ts",
+    "app/api/auto-reply/route.ts",
+    "lib/arbio-system-prompt.ts",
+    "lib/demo-wizards.ts",
+  ];
+  for (const rel of guestFiles) {
+    const content = fs.readFileSync(path.join(ROOT, rel), "utf8");
+    assert.ok(!/from "@\/lib\/learning-memory"/.test(content), `${rel} must not import learned memory`);
+    assert.ok(!/from "@\/lib\/tavily-search"/.test(content), `${rel} must not import web search`);
+    assert.ok(!/learnedContext|tavilyContext|bestAutoReply/.test(content), `${rel} must not use learned or web context`);
+  }
+  const route = fs.readFileSync(path.join(ROOT, "app", "api", "demo", "chat", "route.ts"), "utf8");
+  // unitName is parsed for compatibility but never destructured or forwarded.
+  assert.ok(!/const \{[^}]*\bunitName\b[^}]*\} = parsed\.data/.test(route));
+  assert.match(route, /const unitName = boundUnitName\(sampleUnit\)/);
+  assert.match(route, /SAFE_IMAGE_DATA_URL_RE/);
+  assert.match(route, /toGuestSafeLiveCase\(/);
+  assert.match(route, /guardFollowUpQuestions\(object\.followUpQuestions\)/);
+  assert.match(route, /guardHandoverSummary\(object\.handoverSummary\)/);
+  assert.match(route, /askHandoverConfirmation: false/);
+  assert.ok(!/askHandoverConfirmation: true/.test(route));
+  // Session ids: only the client-generated s-<uuid> shape, never a case id.
+  const reSrc = /const SESSION_ID_RE =\s*\n?\s*(\/.+\/i?);/.exec(route);
+  assert.ok(reSrc, "SESSION_ID_RE must be defined");
+  const sessionRe = eval(reSrc[1]);
+  assert.ok(sessionRe.test("s-123e4567-e89b-12d3-a456-426614174000"));
+  assert.ok(sessionRe.test("s-0123456789abcdef0123456789abcdef"));
+  for (const bad of ["CASE-01", "S01", "default-session", "s-abc", "s-123e4567-e89b-12d3-a456-42661417400g"]) {
+    assert.ok(!sessionRe.test(bad), `session id ${bad} must be rejected`);
+  }
+  // No turn is recorded without a session id, and big photos are not stored.
+  assert.match(route, /if \(!params\.sessionId\) return \{ liveCase: null, dispatchApproved: false \}/);
+  assert.match(route, /MAX_STORED_IMAGE_DATA_URL_CHARS = 1024 \* 1024/);
+  assert.ok(!/imageDataUrl: (params\.)?hasImage \? (params\.)?imageDataUrl/.test(route));
+});
+
+test("Guest system prompt: confidence rules never override handover and access rules", async () => {
+  const promptModule = await loadTsModule("lib/arbio-system-prompt.ts");
+  const dataDir = path.join(ROOT, "data");
+  const units = JSON.parse(fs.readFileSync(path.join(dataDir, "units.json"), "utf8"));
+  const loft = units.find((u) => u.resourceId === "unt-a80ad179fd0b");
+  const unit = {
+    ...loft,
+    hierarchy: {},
+    inherited: { fullAddress: "Berlin", checkOutTime: "11:00", propertyName: "Lindenhof", cityName: "Berlin" },
+  };
+  const prompt = promptModule.buildArbioAutoReplySystemPrompt({ unit, knowledge: [] });
+  assert.match(prompt, /rules 1 to 11 always win/);
+  assert.match(prompt, /followUpQuestions/);
+  assert.ok(!/14:30|17:30|16:00|no extra cost|second heater/i.test(prompt));
+  assert.ok(!/LEARNED|Tavily|web search/i.test(prompt.replace(/web search results/gi, "")));
+  assert.ok(prompt.includes(promptModule.ARBIO_HANDOVER_DE));
+  assert.equal(
+    promptModule.ARBIO_HANDOVER_DE,
+    "Ich habe das an meine Kolleginnen und Kollegen weitergegeben, sie melden sich in Kürze."
+  );
+});
+
+test("Interpret citations: repair jobs only when shown, LEARNED never valid", async () => {
+  const data = await loadTsModule("lib/data.ts");
+  const unit = data.loadUnitWithInheritance();
+  const howWeWork = data.loadHowWeWork();
+  const base = { howWeWork, knowledgeTitles: [], unit };
+
+  assert.equal(data.parseRepairJobCitation("cleaning_and_repairs #31360996"), 31360996);
+  assert.equal(
+    data.parseRepairJobCitation("Learned note (cleaning_and_repairs #31360996)"),
+    31360996
+  );
+  assert.equal(data.parseRepairJobCitation("LEARNED:S01"), null);
+  assert.equal(data.repairJobExists(31360996), true);
+  assert.equal(data.repairJobExists(99999999), false);
+
+  const ok = data.checkRuleCitation("HOW_WE_WORK 7.2; Learned note (cleaning_and_repairs #31360996)", {
+    ...base,
+    repairJobIds: [31360996],
+  });
+  assert.equal(ok.valid, true);
+  assert.equal(ok.normalized, "HOW_WE_WORK 7.2; cleaning_and_repairs #31360996");
+
+  const notShown = data.checkRuleCitation("cleaning_and_repairs #31360996", base);
+  assert.equal(notShown.valid, false);
+  const learned = data.checkRuleCitation("LEARNED:S01", { ...base, repairJobIds: [31360996] });
+  assert.equal(learned.valid, false);
+  const learnedAsHww = data.checkRuleCitation("HOW_WE_WORK LEARNED:S01", base);
+  assert.equal(learnedAsHww.valid, false);
+
+  const interpret = fs.readFileSync(path.join(ROOT, "app", "api", "interpret", "route.ts"), "utf8");
+  assert.match(interpret, /resolveGeminiModel\(\)/);
+  assert.match(interpret, /abortSignal: controller\.signal/);
+  assert.match(interpret, /InterpretRequestSchema\.safeParse/);
+  assert.match(interpret, /parseRepairJobCitation\(entry\.sourceCitation\)/);
+  assert.match(interpret, /repairJobExists\(jobId\)/);
 });

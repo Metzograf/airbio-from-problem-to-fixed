@@ -70,6 +70,43 @@ function writeAsciiString(view: DataView, offset: number, value: string): void {
   }
 }
 
+export function encodePcm16Bytes(samples: Float32Array): Uint8Array {
+  const buffer = new ArrayBuffer(samples.length * 2);
+  const view = new DataView(buffer);
+  let offset = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    const int16 = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+    view.setInt16(offset, Math.round(int16), true);
+    offset += 2;
+  }
+  return new Uint8Array(buffer);
+}
+
+export function trimSilence(
+  samples: Float32Array,
+  sampleRate: number = TARGET_SAMPLE_RATE,
+  threshold: number = 0.008
+): Float32Array {
+  if (samples.length === 0) return samples;
+  const margin = Math.round(sampleRate * 0.12); // keep 120ms natural pad
+  let start = 0;
+  while (start < samples.length && Math.abs(samples[start]) < threshold) {
+    start += 1;
+  }
+  if (start >= samples.length) {
+    // Pure silence: return a minimal 200ms slice so upstream returns empty quickly
+    return samples.subarray(0, Math.min(samples.length, Math.round(sampleRate * 0.2)));
+  }
+  let end = samples.length - 1;
+  while (end > start && Math.abs(samples[end]) < threshold) {
+    end -= 1;
+  }
+  const safeStart = Math.max(0, start - margin);
+  const safeEnd = Math.min(samples.length, end + 1 + margin);
+  return samples.subarray(safeStart, safeEnd);
+}
+
 export function encodePcmToWav(
   samples: Float32Array,
   sampleRate: number = TARGET_SAMPLE_RATE
@@ -118,6 +155,7 @@ export interface StartWavRecorderOptions {
   audioContext: AudioContext;
   onLevel?: (level: number) => void;
   onElapsedSeconds?: (seconds: number) => void;
+  onPcmChunk?: (pcm16Bytes: Uint8Array) => void;
   onAutoStop?: (blob: Blob) => void;
   maxSeconds?: number;
 }
@@ -169,10 +207,29 @@ export async function startWavRecorder(
   muteGain.gain.value = 0;
 
   const chunks: Float32Array[] = [];
+  let pendingStreamChunks: Float32Array[] = [];
+  let pendingStreamSamples = 0;
   let totalSamples = 0;
   let stopped = false;
   const startedAt = Date.now();
   const maxSeconds = options.maxSeconds ?? MAX_RECORDING_SECONDS;
+  const inputRate = ctx.sampleRate || 48000;
+  // Emit a live PCM16 stream packet roughly every ~250ms of audio
+  const streamBatchSamples = Math.max(2048, Math.round(inputRate * 0.25));
+
+  function flushPendingStreamBatch(): void {
+    if (!options.onPcmChunk || pendingStreamSamples === 0) return;
+    const mergedBatch = new Float32Array(pendingStreamSamples);
+    let offset = 0;
+    for (const part of pendingStreamChunks) {
+      mergedBatch.set(part, offset);
+      offset += part.length;
+    }
+    pendingStreamChunks = [];
+    pendingStreamSamples = 0;
+    const resampledBatch = downsampleTo24kHz(mergedBatch, inputRate);
+    options.onPcmChunk(encodePcm16Bytes(resampledBatch));
+  }
 
   processor.onaudioprocess = (event: AudioProcessingEvent) => {
     if (stopped) return;
@@ -181,6 +238,13 @@ export async function startWavRecorder(
     copy.set(channelData);
     chunks.push(copy);
     totalSamples += copy.length;
+    if (options.onPcmChunk) {
+      pendingStreamChunks.push(copy);
+      pendingStreamSamples += copy.length;
+      if (pendingStreamSamples >= streamBatchSamples) {
+        flushPendingStreamBatch();
+      }
+    }
     options.onLevel?.(computeRms(copy));
   };
 
@@ -226,7 +290,7 @@ export async function startWavRecorder(
   }
 
   async function stopInternal(): Promise<Blob> {
-    const inputRate = ctx.sampleRate || 48000;
+    flushPendingStreamBatch();
     await teardown();
     const merged = new Float32Array(totalSamples);
     let offset = 0;
@@ -235,7 +299,8 @@ export async function startWavRecorder(
       offset += chunk.length;
     }
     const resampled = downsampleTo24kHz(merged, inputRate);
-    return encodePcmToWav(resampled, TARGET_SAMPLE_RATE);
+    const trimmed = trimSilence(resampled, TARGET_SAMPLE_RATE);
+    return encodePcmToWav(trimmed, TARGET_SAMPLE_RATE);
   }
 
   return {

@@ -1,63 +1,70 @@
 "use client";
 
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+/**
+ * Live team inbox (bare `/company` and `/company/<sessionId>`): every guest
+ * session started in `/guest` appears here, behind operator access. The
+ * predefined single-case inbox for `/company?case=Sxx` is
+ * components/CompanyCaseWorkspace.tsx.
+ *
+ * Learned memory is operator-side only: notes are shown here with their exact
+ * source, edits to tickets create proposed notes, and nothing from memory is
+ * sent to guests.
+ */
+
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import type { CaseSummary, ConversationMessage } from "@/lib/data";
-import type { CaseInterpretation, TaskItem } from "@/lib/schemas";
 import type {
+  CaseSeverity,
   LiveCaseState,
   LivePendingGuestDraft,
 } from "@/lib/live-demo-store";
-import {
-  activateParallelPlan,
-  approveAllTicketsDispatch,
-  approveGuestUpdateDraft,
-  dismissGuestUpdateDraft,
-  appendTeamGuestMessage,
-  getCaseStoreState,
-  markInterpretationPending,
-  markInterpretationUnavailable,
-  recordCaseInterpretation,
-  submitDepartmentReply,
-  updateTicketStatusInStore,
-  useCaseStore,
-} from "@/lib/case-store";
-import {
-  createPatternBlueprint,
-  type ArbioTeam,
-  type GuestProgressState,
-  type ParallelTicket,
-  type TicketStatus,
+import type {
+  ArbioTeam,
+  ParallelTicket,
+  TicketStatus,
+  TicketTrack,
 } from "@/lib/playbooks";
+import type { LearnedMemoryEntry } from "@/lib/learning-memory";
+import { toGuestStatusView } from "@/lib/guest-status-view";
+import { GuestProgressCard } from "@/components/GuestProgressCard";
 import {
   Badge,
   Button,
-  buttonClasses,
   Card,
-  ChannelBadge,
-  GUEST_ROADMAP_STEPS,
   OwnerChip,
   TrackLabel,
   type StatusTone,
 } from "@/components/ui";
 
-type InboxBucket = "new" | "in_progress" | "resolved" | "archived";
-type RoleView = "All Roles" | ArbioTeam;
+type RoleView =
+  | "Guest Communication"
+  | "Property Management"
+  | "Central Ops"
+  | "Guest Experience"
+  | "All Roles";
 
-const ROLES: RoleView[] = [
-  "All Roles",
-  "Guest Communication",
-  "Property Management",
-  "Central Ops",
-  "Guest Experience",
+// Subtitles follow data/people.json. Guest Experience works Mon–Fri only, so
+// it is marked as such rather than shown as reachable on the weekend.
+const ROLES: Array<{ id: RoleView; initials: string; subtitle: string }> = [
+  {
+    id: "Guest Communication",
+    initials: "GC",
+    subtitle: "Lena Hartmann 07–15 · Tomás Ribeiro 15–23",
+  },
+  { id: "Property Management", initials: "PM", subtitle: "Sophie Wendt" },
+  { id: "Central Ops", initials: "CO", subtitle: "Felix Brandt" },
+  { id: "Guest Experience", initials: "GE", subtitle: "Priya Menon · Mon–Fri" },
+  { id: "All Roles", initials: "OP", subtitle: "Full operations" },
 ];
+
+const SEVERITY_RANK: Record<CaseSeverity, number> = {
+  urgent: 0,
+  high: 1,
+  medium: 2,
+  low: 3,
+  unclear: 4,
+};
 
 const STATUS_BADGE_MAP: Record<
   TicketStatus,
@@ -71,71 +78,185 @@ const STATUS_BADGE_MAP: Record<
 };
 
 /**
- * Preset department updates for the S01 heating case only. Every line restates
- * a fact from data/ (events, people.json, unit notes) or HOW_WE_WORK; nothing
- * beyond that. Other cases get no presets, because a preset written for one
- * case would put wrong facts into another.
- * Guest Experience is Mon–Fri only (people.json), so it has no Saturday preset.
+ * Preset department updates for the S01 heating case (Lindenhof Loft 31)
+ * only. Every line restates a fact from data/ (events, people.json, unit and
+ * property notes) or HOW_WE_WORK; nothing beyond that. Other units get no
+ * presets, because a preset written for one case would put wrong facts into
+ * another. Guest Experience is Mon–Fri only (people.json), so it has no
+ * Saturday preset.
  */
-const S01_CASE_ID = "S01";
 const S01_UNIT_NAME = "Lindenhof Loft 31";
 const S01_QUICK_REPLIES_BY_TEAM: Record<ArbioTeam, string[]> = {
   "Property Management": [
-    "Haustechnik Kowalczyk can come today at 16:00 with the weekend surcharge (180 EUR call-out plus hours), or Monday 08:00 at the normal rate.",
+    "Electric heater from the hallway cupboard handed over (one heater in the flat).",
+    "Haustechnik Kowalczyk can come today at 16:00 with the weekend surcharge (180 EUR call-out plus hours), or Monday 08:00.",
     "Ignition electrode broken, part arrives Monday. No safe temporary fix.",
-    "Owner out of office until Monday 30 November. Owner wants a call before any repair over 300 EUR.",
+    "Owner out of office until Monday. Owner wants a call before any repair over 300 EUR.",
   ],
   "Central Ops": ["Availability check: no free Berlin unit for tonight."],
-  "Guest Communication": [],
+  "Guest Communication": [
+    "Visit announced to the guest. Nobody enters if the guest says no (HOW_WE_WORK 7.4).",
+  ],
   "Guest Experience": [],
 };
 
-type Severity = CaseInterpretation["severity"];
+function sortByPriorityThenFCFS(list: LiveCaseState[]): LiveCaseState[] {
+  return [...list].sort((a, b) => {
+    const rankDiff = SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity];
+    if (rankDiff !== 0) return rankDiff;
+    return a.createdAt - b.createdAt;
+  });
+}
 
-/**
- * Severity dot. `null` means no triage exists yet: situations.json carries no
- * priority, so severity only comes from a case interpretation (or the live
- * case object). Without one the dot is an empty ring, not an invented level.
- */
-function SeverityDot({ severity }: { severity: Severity | null }) {
-  if (!severity) {
-    return (
-      <span
-        role="img"
-        aria-label="Triage pending"
-        title="Triage pending"
-        className="inline-block h-2.5 w-2.5 shrink-0 rounded-full border border-[var(--divider-strong)] bg-bg"
-      />
-    );
-  }
-
-  const colorClass =
-    severity === "urgent"
-      ? "bg-[var(--status-urgent-fg)]"
-      : severity === "high"
-        ? "bg-[var(--status-high-fg)]"
-        : "bg-[var(--text-muted)]";
+function SeverityDot({ severity }: { severity: CaseSeverity }) {
+  const styles: Record<CaseSeverity, string> = {
+    urgent: "bg-[var(--status-urgent-fg)]",
+    high: "bg-[var(--status-high-fg)]",
+    medium: "bg-[var(--status-medium-dot)]",
+    low: "border-2 border-[var(--text-muted)] bg-transparent",
+    unclear: "bg-[var(--text-muted)]",
+  };
 
   return (
     <span
-      role="img"
-      aria-label={`Severity ${severity}`}
+      aria-label={severity}
       title={severity.toUpperCase()}
-      className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${colorClass}`}
+      className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${styles[severity]}`}
     />
   );
 }
 
-function SeverityBadge({ severity }: { severity: Severity | null }) {
-  if (!severity) {
-    return <Badge variant="neutral">TRIAGE PENDING</Badge>;
-  }
+function CollapsibleCategory({
+  label,
+  items,
+  selectedId,
+  defaultOpen,
+  highlightCount = false,
+  onSelect,
+}: {
+  label: string;
+  items: LiveCaseState[];
+  selectedId: string | null;
+  defaultOpen: boolean;
+  highlightCount?: boolean;
+  onSelect: (id: string) => void;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+
+  // Auto-expand category when the selected/deep-linked case lives inside it
+  useEffect(() => {
+    if (
+      selectedId &&
+      items.some((i) => i.sessionId === selectedId || i.id === selectedId)
+    ) {
+      setOpen(true);
+    }
+  }, [selectedId, items]);
+
   return (
-    <Badge variant="status" status={severity}>
-      {severity}
-    </Badge>
+    <div className="flex flex-col gap-1">
+      <button
+        type="button"
+        onClick={() => setOpen((prev) => !prev)}
+        aria-expanded={open}
+        className="flex w-full items-center justify-between gap-2 rounded-[var(--radius-lg)] px-2 py-1.5 text-left transition-colors hover:bg-bg-tint cursor-pointer"
+      >
+        <span className="flex items-center gap-1.5 font-mono text-label-s uppercase text-fg-muted">
+          <svg
+            width="10"
+            height="10"
+            viewBox="0 0 10 10"
+            fill="none"
+            aria-hidden="true"
+            className={`transition-transform duration-[var(--duration)] ${open ? "rotate-90" : ""}`}
+          >
+            <path
+              d="M3.25 2L6.75 5L3.25 8"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+          <span>{label}</span>
+        </span>
+        <span
+          className={[
+            "rounded-[var(--radius-pill)] px-1.5 py-0.5 font-mono text-label-s tabular-nums",
+            highlightCount && items.length > 0
+              ? "bg-brand text-[var(--text-on-brand)]"
+              : "text-fg-muted",
+          ].join(" ")}
+        >
+          {items.length}
+        </span>
+      </button>
+
+      {open ? (
+        items.length === 0 ? (
+          <p className="px-3 py-1 text-xs text-fg-muted">Empty</p>
+        ) : (
+          <div className="flex flex-col gap-1">
+            {items.map((item) => {
+              const isSelected =
+                item.sessionId === selectedId || item.id === selectedId;
+              const latestGuestMsg =
+                item.messages
+                  .filter((m) => m.role === "user")
+                  .slice(-1)[0]?.text ?? item.patternLabel;
+
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => onSelect(item.sessionId)}
+                  aria-current={isSelected ? "true" : undefined}
+                  className={[
+                    "flex w-full items-start gap-2.5 rounded-[var(--radius-xl)] border px-3 py-2.5 text-left transition-colors cursor-pointer",
+                    isSelected
+                      ? "border-[var(--divider-medium)] bg-bg text-fg"
+                      : "border-transparent text-fg-subtle hover:bg-bg-tint hover:text-fg",
+                  ].join(" ")}
+                >
+                  <div className="pt-1.5">
+                    <SeverityDot severity={item.severity} />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-xs font-medium text-fg">
+                        {item.id} · {item.guestName} · {item.unitName}
+                      </span>
+                      <span className="font-mono text-label-s tabular-nums text-fg-muted shrink-0">
+                        {item.messages.slice(-1)[0]?.timestamp ?? ""}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 truncate text-xs text-fg-subtle">
+                      {latestGuestMsg}
+                    </p>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )
+      ) : null}
+    </div>
   );
 }
+
+const DEFAULT_OWNER_BY_TEAM: Record<ArbioTeam, string> = {
+  "Guest Communication": "Lena Hartmann",
+  "Property Management": "Sophie Wendt",
+  "Central Ops": "Felix Brandt",
+  "Guest Experience": "Priya Menon (Mon–Fri)",
+};
+
+const ALL_TEAMS: ArbioTeam[] = [
+  "Guest Communication",
+  "Property Management",
+  "Central Ops",
+  "Guest Experience",
+];
 
 function CollapsibleSubTicket({
   ticket,
@@ -143,16 +264,52 @@ function CollapsibleSubTicket({
   presets,
   onSetStatus,
   onSubmitReply,
+  onEditTicket,
+  onDeleteTicket,
 }: {
   ticket: ParallelTicket;
   dispatchApproved: boolean;
   presets: string[];
   onSetStatus: (status: TicketStatus) => void;
   onSubmitReply: (replyText: string) => void;
+  onEditTicket: (patch: {
+    title: string;
+    detail: string;
+    track: TicketTrack;
+    team: ArbioTeam;
+    owner: string;
+    dueLabel: string;
+  }) => void;
+  onDeleteTicket: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [editTitle, setEditTitle] = useState(ticket.title);
+  const [editDetail, setEditDetail] = useState(ticket.detail);
+  const [editTrack, setEditTrack] = useState<TicketTrack>(ticket.track);
+  const [editTeam, setEditTeam] = useState<ArbioTeam>(ticket.team);
+  const [editOwner, setEditOwner] = useState(ticket.owner);
+  const [editDue, setEditDue] = useState(ticket.dueLabel);
   const [replyText, setReplyText] = useState("");
   const statusMeta = STATUS_BADGE_MAP[ticket.status];
+
+  useEffect(() => {
+    if (!confirmDelete) return;
+    const t = setTimeout(() => setConfirmDelete(false), 4000);
+    return () => clearTimeout(t);
+  }, [confirmDelete]);
+
+  function openEditor() {
+    setEditTitle(ticket.title);
+    setEditDetail(ticket.detail);
+    setEditTrack(ticket.track);
+    setEditTeam(ticket.team);
+    setEditOwner(ticket.owner);
+    setEditDue(ticket.dueLabel);
+    setConfirmDelete(false);
+    setEditing(true);
+  }
 
   return (
     <div
@@ -161,11 +318,9 @@ function CollapsibleSubTicket({
         ticket.adaptedReason ? "border-l-[3px] border-l-brand" : "",
       ].join(" ")}
     >
-      {/* Compact Header Row — click to expand */}
       <button
         type="button"
         onClick={() => setExpanded((prev) => !prev)}
-        aria-expanded={expanded}
         className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left cursor-pointer hover:bg-bg-tint rounded-[var(--radius-xl)]"
       >
         <div className="flex min-w-0 items-center gap-2.5">
@@ -174,7 +329,7 @@ function CollapsibleSubTicket({
             <p className="truncate text-sm font-medium text-fg">
               {ticket.title}
             </p>
-            <p className="mt-0.5 truncate text-xs leading-4 text-fg-muted">
+            <p className="mt-0.5 truncate font-mono text-label-s uppercase text-fg-muted">
               {ticket.team} · {ticket.owner} · {ticket.dueLabel}
             </p>
           </div>
@@ -189,98 +344,239 @@ function CollapsibleSubTicket({
         </div>
       </button>
 
-      {/* Expanded Details + Department Reply */}
       {expanded ? (
         <div className="flex flex-col gap-3 border-t border-divider px-4 py-3.5">
-          <p className="text-sm leading-[21px] text-fg-subtle">
-            {ticket.detail}
-          </p>
+          {editing ? (
+            <div className="flex flex-col gap-2.5 rounded-[var(--radius-xl)] bg-bg-secondary p-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <select
+                  value={editTrack}
+                  onChange={(e) => setEditTrack(e.target.value as TicketTrack)}
+                  className="h-9 rounded-[var(--radius-lg)] border border-divider bg-bg px-2.5 text-xs text-fg focus:border-[var(--divider-strong)] focus:outline-none"
+                >
+                  <option value="bridge">BRIDGE</option>
+                  <option value="repair">REPAIR</option>
+                  <option value="comms">COMMS</option>
+                  <option value="internal">INTERNAL</option>
+                </select>
 
-          {ticket.adaptedReason ? (
-            <div className="rounded-[var(--radius-lg)] bg-brand px-3 py-1.5 text-xs leading-4 text-[var(--text-on-brand)]">
-              {ticket.adaptedReason}
-            </div>
-          ) : null}
-
-          {ticket.internalNote ? (
-            <div className="rounded-[var(--radius-lg)] bg-bg-secondary px-3 py-2">
-              <span className="font-mono text-label-s uppercase text-fg-muted">
-                INTERNAL ONLY
-              </span>
-              <p className="mt-0.5 text-xs leading-4 text-fg-subtle">
-                {ticket.internalNote}
-              </p>
-            </div>
-          ) : null}
-
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <OwnerChip team={ticket.team} name={ticket.owner} />
-            <Badge variant="neutral">{ticket.rule}</Badge>
-          </div>
-
-          {dispatchApproved ? (
-            <div className="flex flex-col gap-2 rounded-[var(--radius-xl)] bg-bg-secondary p-3">
-              <span className="font-mono text-label-s uppercase text-fg-muted">
-                TEAM UPDATE
-              </span>
-              {presets.length > 0 ? (
-                <div className="flex flex-wrap gap-1.5">
-                  {presets.map((preset) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      onClick={() => setReplyText(preset)}
-                      className="rounded-[var(--radius-lg)] bg-bg px-2.5 py-1 text-left text-xs text-fg-subtle hover:bg-bg-tint hover:text-fg cursor-pointer"
-                    >
-                      {preset}
-                    </button>
+                <select
+                  value={editTeam}
+                  onChange={(e) => {
+                    const nextTeam = e.target.value as ArbioTeam;
+                    setEditTeam(nextTeam);
+                    setEditOwner(DEFAULT_OWNER_BY_TEAM[nextTeam]);
+                  }}
+                  className="h-9 rounded-[var(--radius-lg)] border border-divider bg-bg px-2.5 text-xs text-fg focus:border-[var(--divider-strong)] focus:outline-none"
+                >
+                  {ALL_TEAMS.map((tm) => (
+                    <option key={tm} value={tm}>
+                      {tm}
+                    </option>
                   ))}
-                </div>
-              ) : null}
-              <div className="flex items-end gap-2">
-                <textarea
-                  rows={2}
-                  value={replyText}
-                  onChange={(e) => setReplyText(e.target.value)}
-                  placeholder="Write update for Guest Communication..."
-                  className="flex-1 rounded-[var(--radius-lg)] border border-divider bg-bg p-2 text-sm text-fg placeholder:text-fg-muted focus:border-[var(--divider-strong)] focus:outline-none"
+                </select>
+
+                <input
+                  type="text"
+                  value={editDue}
+                  onChange={(e) => setEditDue(e.target.value)}
+                  placeholder="Due (e.g. BY 11:00)"
+                  className="h-9 rounded-[var(--radius-lg)] border border-divider bg-bg px-2.5 text-xs text-fg focus:border-[var(--divider-strong)] focus:outline-none"
                 />
+              </div>
+
+              <input
+                type="text"
+                value={editTitle}
+                onChange={(e) => setEditTitle(e.target.value)}
+                placeholder="Ticket title"
+                className="h-9 rounded-[var(--radius-lg)] border border-divider bg-bg px-3 text-sm text-fg focus:border-[var(--divider-strong)] focus:outline-none"
+              />
+
+              <textarea
+                rows={2}
+                value={editDetail}
+                onChange={(e) => setEditDetail(e.target.value)}
+                placeholder="Ticket details"
+                className="rounded-[var(--radius-lg)] border border-divider bg-bg p-2.5 text-sm text-fg focus:border-[var(--divider-strong)] focus:outline-none"
+              />
+
+              <div className="flex items-center justify-between gap-2 pt-1">
                 <Button
-                  variant="highlight"
+                  variant={confirmDelete ? "primary" : "tertiary"}
                   size="sm"
-                  disabled={!replyText.trim()}
+                  onBlur={() => setConfirmDelete(false)}
                   onClick={() => {
-                    if (!replyText.trim()) return;
-                    onSubmitReply(replyText.trim());
-                    setReplyText("");
+                    if (!confirmDelete) {
+                      setConfirmDelete(true);
+                      return;
+                    }
+                    setConfirmDelete(false);
+                    setEditing(false);
+                    onDeleteTicket();
                   }}
                 >
-                  Send to GC
+                  {confirmDelete ? "Confirm delete" : "Delete"}
                 </Button>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    variant="tertiary"
+                    size="sm"
+                    onClick={() => setEditing(false)}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={!editTitle.trim()}
+                    onClick={() => {
+                      onEditTicket({
+                        title: editTitle.trim(),
+                        detail: editDetail.trim(),
+                        track: editTrack,
+                        team: editTeam,
+                        owner: editOwner.trim() || DEFAULT_OWNER_BY_TEAM[editTeam],
+                        dueLabel: editDue.trim() || "TODAY",
+                      });
+                      setEditing(false);
+                    }}
+                  >
+                    Save
+                  </Button>
+                </div>
               </div>
             </div>
-          ) : null}
+          ) : (
+            <>
+              <p className="text-sm leading-[21px] text-fg-subtle">
+                {ticket.detail}
+              </p>
 
-          <div className="flex items-center justify-end gap-2">
-            {ticket.status !== "done" ? (
-              <Button
-                variant="primary"
-                size="sm"
-                onClick={() => onSetStatus("done")}
-              >
-                Mark done
-              </Button>
-            ) : (
-              <Button
-                variant="tertiary"
-                size="sm"
-                onClick={() => onSetStatus("in_progress")}
-              >
-                Reopen
-              </Button>
-            )}
-          </div>
+              {ticket.adaptedReason ? (
+                <div className="rounded-[var(--radius-lg)] bg-brand px-3 py-1.5 text-xs text-[var(--text-on-brand)]">
+                  {ticket.adaptedReason}
+                </div>
+              ) : null}
+
+              {ticket.internalNote ? (
+                <div className="rounded-[var(--radius-lg)] bg-bg-secondary px-3 py-2">
+                  <span className="font-mono text-label-s uppercase text-fg-muted">
+                    INTERNAL ONLY
+                  </span>
+                  <p className="mt-0.5 text-xs leading-4 text-fg-subtle">
+                    {ticket.internalNote}
+                  </p>
+                </div>
+              ) : null}
+
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <OwnerChip team={ticket.team} name={ticket.owner} />
+                <Badge variant="neutral">{ticket.rule}</Badge>
+              </div>
+
+              {dispatchApproved ? (
+                <div className="flex flex-col gap-2 rounded-[var(--radius-xl)] bg-bg-secondary p-3">
+                  <span className="font-mono text-label-s uppercase text-fg-muted">
+                    TEAM UPDATE
+                  </span>
+                  {presets.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {presets.map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => setReplyText(preset)}
+                          className="rounded-[var(--radius-lg)] bg-bg px-2.5 py-1 text-left text-xs text-fg-subtle hover:bg-bg-tint hover:text-fg cursor-pointer"
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                  <div className="flex items-end gap-2">
+                    <textarea
+                      rows={2}
+                      value={replyText}
+                      onChange={(e) => setReplyText(e.target.value)}
+                      placeholder="Write update for Guest Communication..."
+                      className="flex-1 rounded-[var(--radius-lg)] border border-divider bg-bg p-2 text-sm text-fg placeholder:text-fg-muted focus:border-[var(--divider-strong)] focus:outline-none"
+                    />
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={!replyText.trim()}
+                      onClick={() => {
+                        if (!replyText.trim()) return;
+                        onSubmitReply(replyText.trim());
+                        setReplyText("");
+                      }}
+                    >
+                      Send to GC
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
+
+              <div className="flex items-center justify-between gap-2">
+                <Button variant="tertiary" size="sm" onClick={openEditor}>
+                  Edit / Move team
+                </Button>
+                {ticket.status !== "done" ? (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={() => onSetStatus("done")}
+                  >
+                    Mark done
+                  </Button>
+                ) : (
+                  <Button
+                    variant="tertiary"
+                    size="sm"
+                    onClick={() => onSetStatus("in_progress")}
+                  >
+                    Reopen
+                  </Button>
+                )}
+              </div>
+            </>
+          )}
         </div>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Exact source of a learned note, in its original spelling (not uppercased),
+ * e.g. `cleaning_and_repairs #31360996` or a knowledge entry title, plus any
+ * related sources. A wording suggestion is shown for operators to adapt by
+ * hand; it is never sent to a guest automatically.
+ */
+function MemorySourceLine({ entry }: { entry: LearnedMemoryEntry }) {
+  const related = (entry.relatedSources ?? []).filter(
+    (src) => src && src !== entry.sourceCitation
+  );
+  return (
+    <div className="flex flex-col gap-1">
+      <p className="flex flex-wrap items-baseline gap-1.5 text-xs leading-4 text-fg-muted">
+        <span className="font-mono text-label-s uppercase">SOURCE</span>
+        <span className="break-all text-fg-subtle">
+          {entry.sourceCitation || "No source"}
+        </span>
+      </p>
+      {related.length > 0 ? (
+        <p className="flex flex-wrap items-baseline gap-1.5 text-xs leading-4 text-fg-muted">
+          <span className="font-mono text-label-s uppercase">ALSO SEE</span>
+          <span className="break-all text-fg-subtle">{related.join("; ")}</span>
+        </p>
+      ) : null}
+      {entry.operatorSuggestion ? (
+        <p className="flex flex-wrap items-baseline gap-1.5 text-xs leading-4 text-fg-muted">
+          <span className="font-mono text-label-s uppercase">PAST WORDING</span>
+          <span className="text-fg-subtle">{entry.operatorSuggestion}</span>
+        </p>
       ) : null}
     </div>
   );
@@ -288,922 +584,734 @@ function CollapsibleSubTicket({
 
 function PendingGuestDraftItem({
   draft,
+  canApprove,
   onApprove,
   onDismiss,
 }: {
   draft: LivePendingGuestDraft;
+  canApprove: boolean;
   onApprove: (text: string) => void;
   onDismiss: () => void;
 }) {
   const [text, setText] = useState(draft.guestMessageDraft);
+  const [confirmDismiss, setConfirmDismiss] = useState(false);
+
+  useEffect(() => {
+    if (!confirmDismiss) return;
+    const t = setTimeout(() => setConfirmDismiss(false), 4000);
+    return () => clearTimeout(t);
+  }, [confirmDismiss]);
+
   return (
     <div className="flex flex-col gap-2 rounded-[var(--radius-xl)] border border-[var(--divider-medium)] bg-bg p-3">
       <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-2">
-          <Badge variant="brand">GUEST DRAFT</Badge>
-          <span className="truncate text-xs text-fg-subtle">
-            from {draft.department}
-          </span>
-        </div>
+        <Badge variant="brand">
+          DRAFT · {ROLES.find((r) => r.id === draft.department)?.initials ?? "OPS"}
+        </Badge>
         <span className="font-mono text-label-s uppercase text-fg-muted tabular-nums">
           {draft.createdAt}
         </span>
       </div>
+      {draft.internalReply ? (
+        <div className="rounded-[var(--radius-lg)] bg-bg-secondary px-2.5 py-1.5">
+          <span className="block font-mono text-label-s uppercase text-fg-muted">
+            INTERNAL NOTE · {draft.author}
+          </span>
+          <p className="mt-0.5 text-xs leading-4 text-fg-subtle">
+            {draft.internalReply}
+          </p>
+        </div>
+      ) : null}
       <textarea
         rows={3}
         value={text}
+        disabled={!canApprove}
         onChange={(e) => setText(e.target.value)}
-        className="w-full rounded-[var(--radius-lg)] border border-divider bg-bg-secondary p-2 text-xs leading-5 text-fg focus:border-[var(--divider-strong)] focus:bg-bg focus:outline-none"
+        className="w-full rounded-[var(--radius-lg)] border border-divider bg-bg-secondary p-2 text-xs leading-5 text-fg focus:border-[var(--divider-strong)] focus:bg-bg focus:outline-none disabled:opacity-60"
       />
       <div className="flex items-center justify-end gap-1.5">
-        <Button variant="tertiary" size="sm" onClick={onDismiss}>
-          Dismiss
-        </Button>
-        <Button
-          variant="highlight"
-          size="sm"
-          disabled={!text.trim()}
-          onClick={() => onApprove(text)}
-        >
-          Approve & send
-        </Button>
-      </div>
-    </div>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/* Case interpretation (/api/interpret)                                */
-/* ------------------------------------------------------------------ */
-
-/** What the interpretation panel shows while no interpretation is stored. */
-type InterpretFetchState =
-  | { state: "loading" }
-  | { state: "unavailable"; reason: string | null }
-  | { state: "error"; reason: string | null };
-
-/**
- * Request status lives in lib/case-store (`interpretationStatus`), shared by
- * /guest and /company: `markInterpretationPending` dedupes, so a request the
- * guest view started shows as loading here and is not sent twice. Case-store
- * has no field for why a request failed, so this display-only map keeps that
- * detail. It is written before `markInterpretationUnavailable` emits, so the
- * re-render reads it. Requests started by the guest view have no detail and
- * show the generic unavailable text.
- * Everything is in memory: a full page reload starts at "idle" again, so the
- * next visit to a case triggers a new /api/interpret call.
- */
-const interpretFailureDetail = new Map<
-  string,
-  { state: "unavailable" | "error"; reason: string | null }
->();
-
-/** Abort a hanging model call so the case does not stay "pending". */
-const INTERPRET_TIMEOUT_MS = 45_000;
-
-function failInterpretation(
-  caseId: string,
-  state: "unavailable" | "error",
-  reason: string | null
-): void {
-  interpretFailureDetail.set(caseId, { state, reason });
-  markInterpretationUnavailable(caseId);
-}
-
-/**
- * Calls /api/interpret for one case. Module-level on purpose: it writes only
- * to lib/case-store (and the detail map), never to component state, so a
- * request that settles after its component unmounted still updates the view
- * that is mounted now. Every started request ends in
- * `recordCaseInterpretation` or `markInterpretationUnavailable`.
- */
-async function requestInterpretation(
-  caseId: string,
-  history: ConversationMessage[]
-): Promise<void> {
-  if (!markInterpretationPending(caseId)) return;
-  interpretFailureDetail.delete(caseId);
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), INTERPRET_TIMEOUT_MS);
-  try {
-    const res = await fetch("/api/interpret", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      signal: controller.signal,
-      body: JSON.stringify({
-        caseId,
-        messages: history.map((m) => ({
-          date: m.date,
-          isIncoming: m.isIncoming,
-          isAutomation: m.isAutomation,
-          sentBy: m.sentBy,
-          body: m.body,
-        })),
-      }),
-    });
-    let payload: unknown = null;
-    try {
-      payload = await res.json();
-    } catch {
-      payload = null;
-    }
-    const result = readInterpretPayload(payload, caseId);
-    if (result.kind === "ok") {
-      recordCaseInterpretation(caseId, result.interpretation, result.source);
-    } else if (
-      res.ok ||
-      (payload as { available?: unknown } | null)?.available === false
-    ) {
-      failInterpretation(caseId, "unavailable", result.reason);
-    } else {
-      failInterpretation(
-        caseId,
-        "error",
-        result.reason ?? `Request failed with status ${res.status}.`
-      );
-    }
-  } catch {
-    failInterpretation(
-      caseId,
-      "error",
-      controller.signal.aborted ? "The request timed out." : null
-    );
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
-/** Prefix the interpret route adds to rules that cite no known source. */
-const UNVERIFIED_RULE_PREFIX = "Unverified source:";
-
-const SEVERITIES: readonly Severity[] = ["urgent", "high", "medium", "low"];
-const SCOPES: readonly CaseInterpretation["scope"][] = [
-  "reservation",
-  "unit",
-  "building",
-];
-
-function toStringList(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter(
-        (v): v is string => typeof v === "string" && v.trim().length > 0
-      )
-    : [];
-}
-
-function toTaskList(value: unknown): TaskItem[] {
-  if (!Array.isArray(value)) return [];
-  return value.flatMap((raw): TaskItem[] => {
-    if (!raw || typeof raw !== "object") return [];
-    const t = raw as Record<string, unknown>;
-    if (typeof t.action !== "string" || !t.action.trim()) return [];
-    return [
-      {
-        action: t.action,
-        team: typeof t.team === "string" ? t.team : "",
-        person: typeof t.person === "string" ? t.person : null,
-        dueInMinutes: typeof t.dueInMinutes === "number" ? t.dueInMinutes : 0,
-        rule: typeof t.rule === "string" ? t.rule : "",
-      },
-    ];
-  });
-}
-
-/** Lenient structural check, so schema additions do not blank the panel. */
-function normalizeInterpretation(value: unknown): CaseInterpretation | null {
-  if (!value || typeof value !== "object") return null;
-  const o = value as Record<string, unknown>;
-  if (typeof o.summary !== "string") return null;
-  if (!SEVERITIES.includes(o.severity as Severity)) return null;
-  if (!SCOPES.includes(o.scope as CaseInterpretation["scope"])) return null;
-  return {
-    caseType: typeof o.caseType === "string" ? o.caseType : "",
-    severity: o.severity as Severity,
-    scope: o.scope as CaseInterpretation["scope"],
-    summary: o.summary,
-    alreadyTried: toStringList(o.alreadyTried),
-    escalate: o.escalate === true,
-    escalationReasons: toStringList(o.escalationReasons),
-    missingInfo: toStringList(o.missingInfo),
-    mitigate: toTaskList(o.mitigate),
-    repair: toTaskList(o.repair),
-    guestMessageDraft:
-      typeof o.guestMessageDraft === "string" ? o.guestMessageDraft : "",
-  };
-}
-
-/**
- * Reads an /api/interpret response defensively. Matches InterpretResponse in
- * lib/schemas.ts (`available: true` with an interpretation, or
- * `available: false` with `reason` and a short English `message`) and also
- * tolerates other "unavailable" flags (`ok:false`, `unavailable:true`,
- * `status:"unavailable"`, `source:"unavailable"`, or no interpretation).
- */
-function readInterpretPayload(
-  payload: unknown,
-  caseId: string
-):
-  | {
-      kind: "ok";
-      interpretation: CaseInterpretation;
-      source: "gemini" | "fixture";
-    }
-  | { kind: "unavailable"; reason: string | null } {
-  if (!payload || typeof payload !== "object") {
-    return { kind: "unavailable", reason: null };
-  }
-  const p = payload as Record<string, unknown>;
-  const reason =
-    [p.message, p.reason, p.error].find(
-      (v): v is string => typeof v === "string" && v.trim().length > 0
-    ) ?? null;
-
-  if (
-    p.ok === false ||
-    p.available === false ||
-    p.unavailable === true ||
-    p.status === "unavailable" ||
-    p.source === "unavailable"
-  ) {
-    return { kind: "unavailable", reason };
-  }
-
-  // A response for another case (stale request) is not shown.
-  if (typeof p.caseId === "string" && p.caseId !== caseId) {
-    return { kind: "unavailable", reason: null };
-  }
-
-  const interpretation = normalizeInterpretation(p.interpretation);
-  if (!interpretation) return { kind: "unavailable", reason };
-
-  const source = p.source === "gemini" ? "gemini" : "fixture";
-  // The offline fixture describes S01. Never show it on another case.
-  if (source === "fixture" && caseId !== S01_CASE_ID) {
-    return {
-      kind: "unavailable",
-      reason: "The offline sample interpretation covers S01 only.",
-    };
-  }
-  return { kind: "ok", interpretation, source };
-}
-
-function InterpretationList({
-  label,
-  items,
-  empty,
-}: {
-  label: string;
-  items: string[];
-  empty: string;
-}) {
-  return (
-    <div className="flex flex-col gap-1.5">
-      <span className="font-mono text-label-s uppercase text-fg-muted">
-        {label}
-      </span>
-      {items.length === 0 ? (
-        <p className="text-xs leading-4 text-fg-muted">{empty}</p>
-      ) : (
-        <ul className="flex flex-col gap-1">
-          {items.map((item, idx) => (
-            <li
-              key={`${idx}-${item}`}
-              className="flex items-start gap-2 text-sm leading-[20px] text-fg"
-            >
-              <span
-                aria-hidden="true"
-                className="mt-2 h-1 w-1 shrink-0 rounded-full bg-[var(--text-muted)]"
-              />
-              <span>{item}</span>
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
-  );
-}
-
-function InterpretationPanel({
-  caseId,
-  interpretation,
-  source,
-  fetchState,
-  onRequest,
-  onUseDraft,
-}: {
-  caseId: string;
-  interpretation: CaseInterpretation | null;
-  source: "gemini" | "fixture" | null;
-  fetchState: InterpretFetchState | undefined;
-  onRequest: () => void;
-  onUseDraft: (text: string) => void;
-}) {
-  const [draftText, setDraftText] = useState(
-    interpretation?.guestMessageDraft ?? ""
-  );
-  const [draftMoved, setDraftMoved] = useState(false);
-
-  // Reset the editable draft whenever a new interpretation arrives.
-  useEffect(() => {
-    setDraftText(interpretation?.guestMessageDraft ?? "");
-    setDraftMoved(false);
-  }, [interpretation, caseId]);
-
-  const header = (
-    <div className="flex items-center justify-between gap-2 flex-wrap">
-      <h2 className="font-display text-h3 font-normal text-fg">
-        Case interpretation
-      </h2>
-      {interpretation ? (
-        <Badge variant="neutral">
-          {source === "gemini" ? "GEMINI" : "OFFLINE SAMPLE"}
-        </Badge>
-      ) : null}
-    </div>
-  );
-
-  if (!interpretation) {
-    const state = fetchState?.state;
-    return (
-      <section
-        aria-label="Case interpretation"
-        aria-busy={state === "loading"}
-        className="flex flex-col gap-3 rounded-[var(--radius-card)] bg-bg-secondary p-5"
-      >
-        {header}
-        {state === "loading" ? (
-          <div className="flex items-center gap-2" role="status">
-            <span className="h-1.5 w-1.5 rounded-full bg-[var(--text-muted)] animate-pulse" />
-            <span className="h-1.5 w-1.5 rounded-full bg-[var(--text-muted)] animate-pulse [animation-delay:150ms]" />
-            <span className="h-1.5 w-1.5 rounded-full bg-[var(--text-muted)] animate-pulse [animation-delay:300ms]" />
-            <span className="text-sm text-fg-subtle">
-              Reading the conversation and case data.
-            </span>
-          </div>
-        ) : state === "unavailable" || state === "error" ? (
-          <div className="flex flex-col gap-2">
-            <Badge variant="neutral" className="self-start">
-              UNAVAILABLE
-            </Badge>
-            <p className="text-sm leading-[21px] text-fg-subtle">
-              {state === "unavailable"
-                ? "There is no automated interpretation for this case right now. Triage it from the conversation and HOW_WE_WORK."
-                : "The interpretation could not be loaded. Triage it from the conversation and HOW_WE_WORK, or try again."}
-            </p>
-            {fetchState?.reason ? (
-              <p className="text-xs leading-4 text-fg-muted">
-                {fetchState.reason}
-              </p>
-            ) : null}
-            <div>
-              <Button variant="tertiary" size="sm" onClick={onRequest}>
-                Try again
-              </Button>
-            </div>
-          </div>
-        ) : (
-          <div className="flex items-center justify-between gap-3 flex-wrap">
-            <p className="text-sm leading-[21px] text-fg-subtle">
-              No interpretation yet for this case.
-            </p>
-            <Button variant="tertiary" size="sm" onClick={onRequest}>
-              Interpret case
-            </Button>
-          </div>
-        )}
-      </section>
-    );
-  }
-
-  const citations: Array<TaskItem & { track: "bridge" | "repair" }> = [
-    ...interpretation.mitigate.map((t) => ({ ...t, track: "bridge" as const })),
-    ...interpretation.repair.map((t) => ({ ...t, track: "repair" as const })),
-  ];
-
-  return (
-    <section
-      aria-label="Case interpretation"
-      className="flex flex-col gap-4 rounded-[var(--radius-card)] bg-bg-secondary p-5"
-    >
-      {header}
-
-      <div className="flex flex-col gap-1.5">
-        {interpretation.caseType ? (
-          <p className="text-sm font-medium text-fg">
-            {interpretation.caseType}
-          </p>
-        ) : null}
-        <p className="text-sm leading-[21px] text-fg-subtle">
-          {interpretation.summary}
-        </p>
-      </div>
-
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-        <div className="flex flex-col gap-1.5">
-          <div className="flex items-center gap-2">
-            <span className="font-mono text-label-s uppercase text-fg-muted">
-              ESCALATION
-            </span>
-            <Badge
-              variant={interpretation.escalate ? "status" : "neutral"}
-              status="high"
-            >
-              {interpretation.escalate ? "ESCALATE" : "NO ESCALATION"}
-            </Badge>
-          </div>
-          <InterpretationList
-            label="Reasons"
-            items={interpretation.escalationReasons}
-            empty="No escalation reasons given."
-          />
-        </div>
-        <InterpretationList
-          label="Missing info"
-          items={interpretation.missingInfo}
-          empty="Nothing listed as missing."
-        />
-      </div>
-
-      {interpretation.alreadyTried.length > 0 ? (
-        <InterpretationList
-          label="Already tried"
-          items={interpretation.alreadyTried}
-          empty=""
-        />
-      ) : null}
-
-      <div className="flex flex-col gap-2">
-        <span className="font-mono text-label-s uppercase text-fg-muted">
-          Rule citations
-        </span>
-        {citations.length === 0 ? (
-          <p className="text-xs leading-4 text-fg-muted">
-            No actions with cited rules.
-          </p>
-        ) : (
-          <ul className="flex flex-col divide-y divide-[var(--divider-subtle)] rounded-[var(--radius-xl)] bg-bg">
-            {citations.map((task, idx) => {
-              const unverified = task.rule.startsWith(UNVERIFIED_RULE_PREFIX);
-              const ruleText = unverified
-                ? task.rule.slice(UNVERIFIED_RULE_PREFIX.length)
-                : task.rule;
-              // One line per cited source, original casing, so knowledge
-              // titles stay exact (e.g. "Gastherme Vaillant ecoTEC: reset
-              // and error codes; HOW_WE_WORK 7.3" becomes two lines).
-              const sourceParts = ruleText
-                .split(";")
-                .map((part) => part.trim())
-                .filter(Boolean);
-              return (
-                <li
-                  key={`${task.track}-${idx}`}
-                  className="flex flex-col gap-1.5 px-3.5 py-2.5"
-                >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex min-w-0 items-start gap-2">
-                      <TrackLabel track={task.track} className="shrink-0" />
-                      <p className="min-w-0 text-sm leading-[20px] text-fg">
-                        {task.action}
-                      </p>
-                    </div>
-                    {sourceParts.length === 0 ? (
-                      <Badge variant="status" status="high" className="shrink-0">
-                        NO SOURCE
-                      </Badge>
-                    ) : unverified ? (
-                      <Badge variant="status" status="high" className="shrink-0">
-                        UNVERIFIED
-                      </Badge>
-                    ) : null}
-                  </div>
-                  {sourceParts.length > 0 ? (
-                    <ul className="flex flex-col gap-0.5">
-                      {sourceParts.map((part, partIdx) => (
-                        <li
-                          key={`${partIdx}-${part}`}
-                          className={[
-                            "break-words text-xs leading-4",
-                            unverified
-                              ? "text-[var(--status-high-fg)]"
-                              : "text-fg-muted",
-                          ].join(" ")}
-                        >
-                          {unverified ? "Unverified source: " : "Source: "}
-                          {part}
-                        </li>
-                      ))}
-                    </ul>
-                  ) : null}
-                  {task.team || task.person ? (
-                    <p className="text-xs leading-4 text-fg-muted">
-                      {[task.team, task.person].filter(Boolean).join(" · ")}
-                    </p>
-                  ) : null}
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </div>
-
-      {interpretation.guestMessageDraft.trim() ? (
-        <div className="flex flex-col gap-2 rounded-[var(--radius-xl)] border border-[var(--divider-medium)] bg-bg p-3">
-          <div className="flex items-center justify-between gap-2">
-            <Badge variant="brand">GUEST DRAFT</Badge>
-            <span className="font-mono text-label-s uppercase text-fg-muted">
-              NOT SENT
-            </span>
-          </div>
-          <textarea
-            rows={4}
-            value={draftText}
-            onChange={(e) => {
-              setDraftText(e.target.value);
-              setDraftMoved(false);
-            }}
-            aria-label="Guest message draft"
-            className="w-full rounded-[var(--radius-lg)] border border-divider bg-bg-secondary p-2 text-sm leading-5 text-fg focus:border-[var(--divider-strong)] focus:bg-bg focus:outline-none"
-          />
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <p className="text-xs leading-4 text-fg-muted">
-              {draftMoved
-                ? "Draft is in the reply box. Review it there and send it yourself."
-                : "Suggested draft. Nothing reaches the guest until you send it from the reply box."}
-            </p>
+        {canApprove ? (
+          <>
             <Button
-              variant="secondary"
+              variant={confirmDismiss ? "primary" : "tertiary"}
               size="sm"
-              disabled={!draftText.trim()}
+              onBlur={() => setConfirmDismiss(false)}
               onClick={() => {
-                onUseDraft(draftText.trim());
-                setDraftMoved(true);
+                if (!confirmDismiss) {
+                  setConfirmDismiss(true);
+                  return;
+                }
+                setConfirmDismiss(false);
+                onDismiss();
               }}
             >
-              Use as reply
+              {confirmDismiss ? "Confirm dismiss" : "Dismiss"}
             </Button>
-          </div>
-        </div>
-      ) : null}
-    </section>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={!text.trim()}
+              onClick={() => onApprove(text)}
+            >
+              Approve & send
+            </Button>
+          </>
+        ) : (
+          <span className="font-mono text-label-s uppercase text-fg-muted">
+            GC APPROVAL NEEDED
+          </span>
+        )}
+      </div>
+    </div>
   );
 }
 
 export interface CompanyInboxWorkspaceProps {
-  mode: "live" | "predefined";
-  cases: CaseSummary[];
-  selectedCaseId: string;
-  caseTitle: string;
-  whatIsGoingOn: string;
-  guestName: string;
-  guestFirstName: string;
-  unitName: string;
-  cityName: string;
-  channelName: string;
-  initialPredefinedMessages: ConversationMessage[];
+  initialSessionId?: string;
+  /**
+   * Only passed in development without ARBIO_OPERATOR_TOKEN. With a
+   * configured secret the HttpOnly session cookie authorizes every request,
+   * so no token is handed to the page.
+   */
+  operatorToken?: string;
+  requiresOperatorUnlock?: boolean;
+  /** Production without ARBIO_OPERATOR_TOKEN: access fails closed. */
+  operatorAccessUnavailable?: boolean;
 }
 
 export function CompanyInboxWorkspace({
-  mode,
-  cases,
-  selectedCaseId,
-  caseTitle,
-  whatIsGoingOn,
-  guestName,
-  guestFirstName,
-  unitName,
-  cityName,
-  channelName,
-  initialPredefinedMessages,
-}: CompanyInboxWorkspaceProps) {
+  initialSessionId,
+  operatorToken: initialOperatorToken,
+  requiresOperatorUnlock = false,
+  operatorAccessUnavailable = false,
+}: CompanyInboxWorkspaceProps = {}) {
   const router = useRouter();
-  const [bucket, setBucket] = useState<InboxBucket>("new");
+  const [operatorToken, setOperatorToken] = useState<string>(
+    initialOperatorToken ?? ""
+  );
+  const [locked, setLocked] = useState<boolean>(
+    operatorAccessUnavailable || (requiresOperatorUnlock && !initialOperatorToken)
+  );
+  const [unlockInput, setUnlockInput] = useState("");
+  const [unlockError, setUnlockError] = useState<string | null>(null);
+  const [allCases, setAllCases] = useState<LiveCaseState[]>([]);
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
+    initialSessionId ?? null
+  );
   const [roleView, setRoleView] = useState<RoleView>("Guest Communication");
-  const [liveCase, setLiveCase] = useState<LiveCaseState | null>(null);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+
+  // Restore saved role from localStorage on reload
+  // Restore saved role & persisted chat collapse preferences from localStorage on reload
+  const [chatOpen, setChatOpen] = useState(true);
+  const [operatorCardCollapsed, setOperatorCardCollapsed] = useState(false);
+
+  useEffect(() => {
+    try {
+      const savedRole = window.localStorage.getItem("arbio:company:role");
+      if (savedRole && ROLES.some((r) => r.id === savedRole)) {
+        setRoleView(savedRole as RoleView);
+      }
+      const savedChatOpen = window.localStorage.getItem(
+        "arbio:company:chat-open"
+      );
+      if (savedChatOpen === "false") {
+        setChatOpen(false);
+      }
+      const savedCardCollapsed = window.localStorage.getItem(
+        "arbio:company:status-card-collapsed"
+      );
+      if (savedCardCollapsed === "true") {
+        setOperatorCardCollapsed(true);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const handleToggleChatOpen = () => {
+    setChatOpen((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("arbio:company:chat-open", String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const handleToggleOperatorCardCollapsed = () => {
+    setOperatorCardCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(
+          "arbio:company:status-card-collapsed",
+          String(next)
+        );
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const handleRoleChange = (nextRole: RoleView) => {
+    setRoleView(nextRole);
+    setAccountMenuOpen(false);
+    if (rolePopoverRef.current?.matches(":popover-open")) {
+      rolePopoverRef.current.hidePopover();
+    }
+    try {
+      window.localStorage.setItem("arbio:company:role", nextRole);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleSelectCase = (sessionId: string) => {
+    setSelectedSessionId(sessionId);
+    router.replace(`/company/${encodeURIComponent(sessionId)}`, {
+      scroll: false,
+    });
+  };
   const [busy, setBusy] = useState(false);
-  const [directChatInput, setDirectChatInput] = useState("");
-  const [liveNotice, setLiveNotice] = useState<{
+  const [searchQuery, setSearchQuery] = useState("");
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [feedback, setFeedback] = useState<{
+    tone: "info" | "warning";
+    message: string;
+  } | null>(null);
+  const [missingSessionNotice, setMissingSessionNotice] = useState<
+    string | null
+  >(null);
+  const [caseNotice, setCaseNotice] = useState<{
     label: string;
     text: string;
   } | null>(null);
-  const [predefinedLocalMsgs, setPredefinedLocalMsgs] = useState<
-    Array<{ id: string; role: "user" | "assistant" | "team"; text: string; timestamp: string }>
-  >(() =>
-    initialPredefinedMessages.slice(-8).map((m) => ({
-      id: m.id,
-      role: m.isIncoming ? "user" : m.isAutomation ? "assistant" : "team",
-      text: m.body,
-      timestamp: m.date.slice(11, 16),
-    }))
-  );
+  const [confirmResetCase, setConfirmResetCase] = useState(false);
+  // Data-backed timeline events (data/situations.json) for the selected case,
+  // as listed by /api/live-cases. Applying one updates status, due label and
+  // notes of existing tickets; guest text only ever arrives as a draft.
+  const [availableEvents, setAvailableEvents] = useState<
+    Array<{ id: string; timeShort: string; label: string }>
+  >([]);
+  // Full record of the selected case (GET ?sessionId= / action responses).
+  // The cases list may omit heavy fields such as photo data, so guest photos
+  // are only read from this record.
+  const [selectedLiveCase, setSelectedLiveCase] =
+    useState<LiveCaseState | null>(null);
+  const selectedSessionIdRef = useRef<string | null>(initialSessionId ?? null);
+  selectedSessionIdRef.current = selectedSessionId;
+  const [lightboxImage, setLightboxImage] = useState<string | null>(null);
+  const [directChatInput, setDirectChatInput] = useState("");
+  const [refinePrompt, setRefinePrompt] = useState("");
+  const [refining, setRefining] = useState(false);
+  const [proposal, setProposal] = useState<{
+    changeSummary: string;
+    proposedTickets: ParallelTicket[];
+  } | null>(null);
+  // Operator-requested web search (lib/tavily-search via /api/live-cases/refine).
+  // Unverified web content: shown here only, never merged into tickets or sent
+  // to a guest.
+  const [webSearchResult, setWebSearchResult] = useState<{
+    used: boolean;
+    query: string;
+    answer?: string;
+    snippets: Array<{ title: string; url: string; content: string }>;
+    label?: string;
+  } | null>(null);
+  const [addingTicket, setAddingTicket] = useState(false);
+  const [newTitle, setNewTitle] = useState("");
+  const [newDetail, setNewDetail] = useState("");
+  const [newTrack, setNewTrack] = useState<TicketTrack>("bridge");
+  const [newTeam, setNewTeam] = useState<ArbioTeam>("Property Management");
+  const [newDue, setNewDue] = useState("TODAY");
+  const [learnedEntries, setLearnedEntries] = useState<LearnedMemoryEntry[]>([]);
+  const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
+  const [memoryFilterUnitOnly, setMemoryFilterUnitOnly] = useState(true);
+  const [confirmClearMemory, setConfirmClearMemory] = useState(false);
+  const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
+  const [editRuleTitle, setEditRuleTitle] = useState("");
+  const [editRuleSummary, setEditRuleSummary] = useState("");
+  const [addingRule, setAddingRule] = useState(false);
+  const [ruleScope, setRuleScope] = useState<"unit" | "building" | "equipment">("building");
+  const [ruleTitle, setRuleTitle] = useState("");
+  const [ruleSummary, setRuleSummary] = useState("");
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const rolePopoverId = useId();
+  const roleTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const rolePopoverRef = useRef<HTMLDivElement | null>(null);
+  const chatBottomRef = useRef<HTMLDivElement | null>(null);
+  const lightboxCloseRef = useRef<HTMLButtonElement | null>(null);
 
-  // Store for predefined mode
-  const storedPre = useCaseStore(selectedCaseId);
-  const blueprint = useMemo(
-    () =>
-      createPatternBlueprint(
-        selectedCaseId,
-        caseTitle,
-        whatIsGoingOn,
-        guestFirstName,
-        unitName
-      ),
-    [selectedCaseId, caseTitle, whatIsGoingOn, guestFirstName, unitName]
-  );
-
-  // Case interpretation request state (predefined mode only; the live case
-  // from /demo has no case id in data/ to interpret against).
-  const replyInputRef = useRef<HTMLTextAreaElement | null>(null);
-  const interpretationStatus = storedPre.interpretationStatus ?? "idle";
-  const interpretFetchState: InterpretFetchState | undefined =
-    interpretationStatus === "pending"
-      ? { state: "loading" }
-      : interpretationStatus === "unavailable"
-        ? (interpretFailureDetail.get(selectedCaseId) ?? {
-            state: "unavailable",
-            reason: null,
-          })
-        : undefined;
-
-  // A new request (possibly started by /guest) makes an older failure detail
-  // stale, so it is dropped once the case is pending again.
-  useEffect(() => {
-    if (interpretationStatus === "pending") {
-      interpretFailureDetail.delete(selectedCaseId);
+  const updateRolePopoverFallbackPosition = useCallback(() => {
+    if (
+      typeof CSS !== "undefined" &&
+      CSS.supports("position-area: block-end")
+    ) {
+      return;
     }
-  }, [interpretationStatus, selectedCaseId]);
-
-  // Interpret the selected case once per session if nothing is stored yet.
-  // The guest view stores an interpretation after handover; this covers cases
-  // opened directly in the company view.
-  useEffect(() => {
-    if (mode !== "predefined") return;
-    if (storedPre.interpretation) return;
-    // Only from "idle": pending is running (maybe started by /guest), and
-    // unavailable waits for an explicit "Try again".
-    if (interpretationStatus !== "idle") return;
-    void requestInterpretation(selectedCaseId, initialPredefinedMessages);
-  }, [
-    mode,
-    selectedCaseId,
-    storedPre.interpretation,
-    interpretationStatus,
-    initialPredefinedMessages,
-  ]);
-
-  function handleUseInterpretationDraft(text: string) {
-    setDirectChatInput(text);
-    replyInputRef.current?.focus();
-  }
-
-  // Sync predefined messages when switching cases
-  useEffect(() => {
-    setPredefinedLocalMsgs(
-      initialPredefinedMessages.slice(-8).map((m) => ({
-        id: m.id,
-        role: m.isIncoming ? "user" : m.isAutomation ? "assistant" : "team",
-        text: m.body,
-        timestamp: m.date.slice(11, 16),
-      }))
+    const trigger = roleTriggerRef.current;
+    const panel = rolePopoverRef.current;
+    if (!trigger || !panel) return;
+    const rect = trigger.getBoundingClientRect();
+    const panelWidth = panel.offsetWidth || 240;
+    const panelHeight = panel.offsetHeight || 260;
+    const gap = 8;
+    const left = Math.max(
+      gap,
+      Math.min(rect.right - panelWidth, window.innerWidth - panelWidth - gap)
     );
-  }, [selectedCaseId, initialPredefinedMessages]);
+    const fitsBelow =
+      rect.bottom + gap + panelHeight <= window.innerHeight - gap;
+    const top = fitsBelow
+      ? rect.bottom + gap
+      : Math.max(gap, rect.top - gap - panelHeight);
+    panel.style.setProperty("--popover-top", `${top}px`);
+    panel.style.setProperty("--popover-left", `${left}px`);
+  }, []);
 
-  // Poll /api/live-cases in live mode
-  const fetchLive = useCallback(async () => {
-    if (mode !== "live") return;
+  const operatorHeaders = useMemo(
+    () =>
+      operatorToken
+        ? ({ "x-arbio-operator-token": operatorToken } as Record<string, string>)
+        : ({} as Record<string, string>),
+    [operatorToken]
+  );
+
+  const fetchLearning = useCallback(async (unitFilter?: string) => {
+    if (locked) return;
     try {
-      const res = await fetch("/api/live-cases", { cache: "no-store" });
+      const qs = unitFilter
+        ? `?unitName=${encodeURIComponent(unitFilter)}`
+        : "";
+      const res = await fetch(`/api/learning${qs}`, {
+        cache: "no-store",
+        headers: operatorHeaders,
+      });
       if (!res.ok) return;
-      const data = (await res.json()) as { liveCase: LiveCaseState | null };
-      setLiveCase(data.liveCase);
+      const data = (await res.json()) as { entries?: LearnedMemoryEntry[] };
+      setLearnedEntries(data.entries ?? []);
     } catch {
       // ignore transient errors
     }
-  }, [mode]);
+  }, [locked, operatorHeaders]);
 
-  useEffect(() => {
-    if (mode !== "live") return;
-    void fetchLive();
-    const interval = setInterval(() => void fetchLive(), 2000);
-    return () => clearInterval(interval);
-  }, [mode, fetchLive]);
-
-  async function postLiveAction(payload: Record<string, unknown>) {
+  async function postLearningAction(
+    payload: Record<string, unknown>,
+    notice?: string
+  ) {
     setBusy(true);
     try {
-      const res = await fetch("/api/live-cases", {
+      const res = await fetch("/api/learning", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...operatorHeaders,
+        },
         body: JSON.stringify(payload),
       });
       if (res.ok) {
-        const data = (await res.json()) as { liveCase: LiveCaseState | null };
-        setLiveCase(data.liveCase);
+        await fetchLearning(
+          memoryFilterUnitOnly && activeCase ? activeCase.unitName : undefined
+        );
+        if (notice) {
+          setFeedback({ tone: "info", message: notice });
+        }
       }
     } finally {
       setBusy(false);
     }
   }
 
-  // Unified case projection for both LIVE and PREDEFINED modes
-  const activePlanActivated =
-    mode === "live"
-      ? Boolean(liveCase?.planActivated)
-      : storedPre.planActivated;
-  const activeDispatchApproved =
-    mode === "live"
-      ? Boolean(liveCase?.dispatchApproved)
-      : storedPre.dispatchApproved;
-  const activeTickets =
-    mode === "live" ? (liveCase?.tickets ?? []) : storedPre.tickets;
-  const activeProgress =
-    mode === "live" ? (liveCase?.progress ?? null) : storedPre.progress;
-  const activePendingDrafts =
-    mode === "live"
-      ? (liveCase?.pendingGuestUpdates ?? [])
-      : storedPre.pendingGuestUpdates;
-  // Severity: situations.json has no priority field, so it is never derived
-  // from the case id. Predefined cases use the stored interpretation; the live
-  // case uses the severity its store reports. Otherwise: triage pending.
-  const activeSeverity: Severity | null =
-    mode === "live"
-      ? (liveCase?.severity ?? null)
-      : (storedPre.interpretation?.severity ?? null);
-  const presetsEnabled =
-    mode === "live"
-      ? liveCase?.unitName === S01_UNIT_NAME
-      : selectedCaseId === S01_CASE_ID;
-  const activePatternLabel =
-    mode === "live"
-      ? (liveCase?.patternLabel ?? "Incoming Guest Case")
-      : blueprint.patternLabel;
-
-  const activeMessages =
-    mode === "live"
-      ? (liveCase?.messages ?? [])
-      : [
-          ...predefinedLocalMsgs,
-          ...storedPre.approvedGuestMessages.map((m) => ({
-            id: m.id,
-            role: "team" as const,
-            text: m.text,
-            timestamp: m.time,
-          })),
-        ];
-
-  const visibleTickets =
-    roleView === "All Roles" || roleView === "Guest Communication"
-      ? activeTickets
-      : activeTickets.filter((t) => t.team === roleView);
-
-  // Determine which bucket the current case belongs to
-  const currentBucket: InboxBucket = activeProgress?.currentStep === 4
-    ? "resolved"
-    : activeDispatchApproved
-      ? "in_progress"
-      : "new";
-
-  const bucketCounts = {
-    new:
-      mode === "live"
-        ? liveCase && currentBucket === "new"
-          ? 1
-          : 0
-        : currentBucket === "new"
-          ? cases.length
-          : Math.max(0, cases.length - 1),
-    in_progress:
-      mode === "live"
-        ? liveCase && currentBucket === "in_progress"
-          ? 1
-          : 0
-        : currentBucket === "in_progress"
-          ? 1
-          : 0,
-    resolved:
-      mode === "live"
-        ? liveCase && currentBucket === "resolved"
-          ? 1
-          : 0
-        : currentBucket === "resolved"
-          ? 1
-          : 0,
-    archived: 0,
-  };
-
-  function handleGenerateDrafts() {
-    if (mode === "live") {
-      void postLiveAction({ action: "generate_plan" });
-    } else {
-      // Times come from the case conversation in data/, not fixed S01 values:
-      // first guest message today = reported, latest team message = updated.
-      const todays = initialPredefinedMessages.filter((m) =>
-        m.date.startsWith("2026-11-28")
+  const fetchCases = useCallback(async () => {
+    if (locked) return;
+    try {
+      const selected = selectedSessionIdRef.current;
+      const res = await fetch(
+        selected
+          ? `/api/live-cases?scope=operator&sessionId=${encodeURIComponent(selected)}`
+          : "/api/live-cases?scope=operator",
+        {
+          cache: "no-store",
+          headers: operatorHeaders,
+        }
       );
-      const firstGuest = todays.find((m) => m.isIncoming);
-      const lastTeam = [...todays]
-        .reverse()
-        .find((m) => !m.isIncoming && !m.isAutomation);
-      const reportedTime = firstGuest
-        ? firstGuest.date.slice(11, 16)
-        : (todays[0]?.date.slice(11, 16) ?? "");
-      const initialProgress: GuestProgressState = {
-        ...blueprint.initialProgress,
-        reportedTime,
-        lastUpdatedAt: lastTeam ? lastTeam.date.slice(11, 16) : reportedTime,
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        cases?: LiveCaseState[];
+        liveCase?: LiveCaseState | null;
+        availableEvents?: Array<{ id: string; timeShort: string; label: string }>;
       };
-      activateParallelPlan(
-        selectedCaseId,
-        blueprint.initialTickets,
-        initialProgress,
-        false
-      );
+      const list = data.cases ?? [];
+      setAllCases(list);
+      if (selected && data.liveCase?.sessionId === selected) {
+        setAvailableEvents(data.availableEvents ?? []);
+        setSelectedLiveCase(data.liveCase);
+      }
+      setSelectedSessionId((prev) => {
+        if (
+          prev &&
+          list.some((c) => c.sessionId === prev || c.id === prev)
+        ) {
+          return prev;
+        }
+        if (
+          initialSessionId &&
+          list.length > 0 &&
+          !list.some(
+            (c) =>
+              c.sessionId === initialSessionId || c.id === initialSessionId
+          )
+        ) {
+          setMissingSessionNotice(
+            `Session ${initialSessionId} is no longer active. Showing latest case.`
+          );
+          return list[0]?.sessionId ?? null;
+        }
+        return initialSessionId ?? list[0]?.sessionId ?? null;
+      });
+    } catch {
+      // ignore transient errors
     }
-  }
+  }, [initialSessionId, locked, operatorHeaders]);
 
-  function handleApproveDispatch() {
-    if (mode === "live") {
-      void postLiveAction({ action: "approve_dispatch" });
-    } else {
-      approveAllTicketsDispatch(selectedCaseId);
-    }
-    setBucket("in_progress");
-  }
+  useEffect(() => {
+    void fetchCases();
+    const interval = setInterval(() => void fetchCases(), 2000);
+    return () => clearInterval(interval);
+  }, [fetchCases]);
 
-  function handleDirectSend() {
-    const trimmed = directChatInput.trim();
-    if (!trimmed) return;
-    setDirectChatInput("");
+  useEffect(() => {
+    if (!accountMenuOpen) return;
+    window.addEventListener("resize", updateRolePopoverFallbackPosition);
+    return () => {
+      window.removeEventListener("resize", updateRolePopoverFallbackPosition);
+    };
+  }, [accountMenuOpen, updateRolePopoverFallbackPosition]);
 
-    if (mode === "live") {
-      void postLiveAction({ action: "send_team_message", text: trimmed });
-    } else {
-      // Stored in lib/case-store, so the /guest view renders it as a team
-      // message. The company chat shows it from the same store entry
-      // (approvedGuestMessages), so it is not added locally as well.
-      appendTeamGuestMessage(selectedCaseId, trimmed, nextSimulatedTime());
-    }
-  }
+  useEffect(() => {
+    if (!lightboxImage) return;
+    lightboxCloseRef.current?.focus();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setLightboxImage(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [lightboxImage]);
 
-  /**
-   * Time for a team reply in predefined mode, on the simulated day: one
-   * minute after the latest message of 28.11. known here, so the guest chat
-   * keeps its order. Wall-clock time only when the case has no message that
-   * day.
-   */
-  function nextSimulatedTime(): string {
-    const times = [
-      ...initialPredefinedMessages
-        .filter((m) => m.date.startsWith("2026-11-28"))
-        .map((m) => m.date.slice(11, 16)),
-      ...storedPre.approvedGuestMessages.map((m) => m.time),
-    ].filter((t) => /^\d{2}:\d{2}$/.test(t));
-    if (times.length === 0) {
-      return new Intl.DateTimeFormat("en-GB", {
-        hour: "2-digit",
-        minute: "2-digit",
-      }).format(new Date());
-    }
-    const latest = times.sort().at(-1) as string;
-    const total = Math.min(
-      Number(latest.slice(0, 2)) * 60 + Number(latest.slice(3, 5)) + 1,
-      23 * 60 + 59
-    );
-    const pad = (n: number) => String(n).padStart(2, "0");
-    return `${pad(Math.floor(total / 60))}:${pad(total % 60)}`;
-  }
+  useEffect(() => {
+    if (!confirmClearAll) return;
+    const t = setTimeout(() => setConfirmClearAll(false), 4000);
+    return () => clearTimeout(t);
+  }, [confirmClearAll]);
 
-  /**
-   * Guarded live reset: sends the version this view last saw. If /demo or
-   * another tab changed the case since, the server answers 409; nothing is
-   * reset, a calm notice explains it, and the latest version is loaded.
-   */
-  async function handleLiveReset() {
-    if (!liveCase) return;
+  useEffect(() => {
+    if (!confirmResetCase) return;
+    const t = setTimeout(() => setConfirmResetCase(false), 4000);
+    return () => clearTimeout(t);
+  }, [confirmResetCase]);
+
+  useEffect(() => {
+    if (!confirmClearMemory) return;
+    const t = setTimeout(() => setConfirmClearMemory(false), 4000);
+    return () => clearTimeout(t);
+  }, [confirmClearMemory]);
+
+  useEffect(() => {
+    if (!feedback || feedback.tone !== "info") return;
+    const t = setTimeout(() => setFeedback(null), 3500);
+    return () => clearTimeout(t);
+  }, [feedback]);
+
+  async function postAction(
+    payload: Record<string, unknown>,
+    successMessage?: string
+  ): Promise<boolean> {
     setBusy(true);
-    setLiveNotice(null);
     try {
       const res = await fetch("/api/live-cases", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...operatorHeaders,
+        },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        setFeedback({
+          tone: "warning",
+          message: "Action could not be saved. Please try again.",
+        });
+        return false;
+      }
+      const data = (await res.json()) as {
+        cases?: LiveCaseState[];
+        liveCase?: LiveCaseState | null;
+        availableEvents?: Array<{ id: string; timeShort: string; label: string }>;
+      };
+      if (data.cases) {
+        setAllCases(data.cases);
+      }
+      if (
+        data.liveCase &&
+        data.liveCase.sessionId === selectedSessionIdRef.current
+      ) {
+        setSelectedLiveCase(data.liveCase);
+      }
+      if (data.availableEvents) {
+        setAvailableEvents(data.availableEvents);
+      }
+      if (successMessage) {
+        setFeedback({ tone: "info", message: successMessage });
+      }
+      return true;
+    } catch {
+      setFeedback({
+        tone: "warning",
+        message: "Connection failed. Please try again.",
+      });
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Filter cases by search query before categorizing
+  const filteredCases = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return allCases;
+    return allCases.filter((c) => {
+      const latest = c.messages.slice(-1)[0]?.text ?? "";
+      return (
+        c.id.toLowerCase().includes(q) ||
+        c.sessionId.toLowerCase().includes(q) ||
+        c.unitName.toLowerCase().includes(q) ||
+        c.guestName.toLowerCase().includes(q) ||
+        c.patternLabel.toLowerCase().includes(q) ||
+        c.severity.toLowerCase().includes(q) ||
+        latest.toLowerCase().includes(q)
+      );
+    });
+  }, [allCases, searchQuery]);
+
+  // Categorize & sort: Priority (Urgent -> High -> Medium -> Low -> Unclear), then FCFS (createdAt asc)
+  const categorized = useMemo(() => {
+    const aiHandled = sortByPriorityThenFCFS(
+      filteredCases.filter((c) => !c.handover && !c.planActivated && !c.resolved)
+    );
+    const newCases = sortByPriorityThenFCFS(
+      filteredCases.filter(
+        (c) => (c.handover || c.planActivated) && !c.dispatchApproved && !c.resolved
+      )
+    );
+    const inProgress = sortByPriorityThenFCFS(
+      filteredCases.filter((c) => c.dispatchApproved && !c.resolved)
+    );
+    const resolved = sortByPriorityThenFCFS(
+      filteredCases.filter((c) => c.resolved)
+    );
+    return { newCases, inProgress, aiHandled, resolved };
+  }, [filteredCases]);
+
+  const activeCase =
+    allCases.find(
+      (c) => c.sessionId === selectedSessionId || c.id === selectedSessionId
+    ) ??
+    categorized.newCases[0] ??
+    categorized.inProgress[0] ??
+    categorized.aiHandled[0] ??
+    categorized.resolved[0] ??
+    null;
+
+  // Reset case-scoped draft/proposal inputs whenever switching cases to prevent cross-case overwrites
+  const activeCaseId = activeCase?.id ?? null;
+  useEffect(() => {
+    setProposal(null);
+    setWebSearchResult(null);
+    setRefinePrompt("");
+    setAddingTicket(false);
+    setNewTitle("");
+    setNewDetail("");
+    setDirectChatInput("");
+    setAvailableEvents([]);
+    setSelectedLiveCase(null);
+  }, [activeCaseId]);
+
+  useEffect(() => {
+    const t = setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => clearInterval(t);
+  }, []);
+
+  const activeUnitFilter =
+    memoryFilterUnitOnly && activeCase ? activeCase.unitName : undefined;
+
+  useEffect(() => {
+    void fetchLearning(activeUnitFilter);
+    const interval = setInterval(() => void fetchLearning(activeUnitFilter), 3000);
+    return () => clearInterval(interval);
+  }, [fetchLearning, activeUnitFilter]);
+  // Chat history with photos: from the full selected record when it matches
+  // the open case, otherwise the list entry (which may carry no photo data).
+  const activeChatMessages =
+    activeCase && selectedLiveCase?.sessionId === activeCase.sessionId
+      ? selectedLiveCase.messages
+      : (activeCase?.messages ?? []);
+  const activeMsgCount = activeCase?.messages.length ?? 0;
+  useEffect(() => {
+    chatBottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [activeCaseId, activeMsgCount]);
+
+  const activeRoleMeta =
+    ROLES.find((r) => r.id === roleView) ?? ROLES[0];
+
+  const canSendToGuest =
+    roleView === "Guest Communication" || roleView === "All Roles";
+
+  const isFilteredByRole = !canSendToGuest;
+
+  const visibleTickets = activeCase
+    ? canSendToGuest
+      ? activeCase.tickets
+      : activeCase.tickets.filter((t) => t.team === roleView)
+    : [];
+
+  const activeGuestView = useMemo(() => {
+    if (!activeCase || (!activeCase.handover && !activeCase.planActivated)) {
+      return null;
+    }
+    return toGuestStatusView(
+      {
+        createdAt: activeCase.createdAt,
+        causeFoundAt: activeCase.causeFoundAt,
+        dispatchedAt: activeCase.dispatchedAt,
+        repairedAt: activeCase.repairedAt,
+        guestConfirmedAt: activeCase.guestConfirmedAt,
+        lastGuestUpdateAt: activeCase.lastGuestUpdateAt,
+        updateIntervalMin: activeCase.updateIntervalMin,
+        dispatchApproved: activeCase.dispatchApproved,
+        patternId: activeCase.patternId,
+        patternLabel: activeCase.patternLabel,
+        tickets: activeCase.tickets,
+        outcomeHeadline: activeCase.outcomeHeadline,
+        customSubline: activeCase.customSubline,
+        customRightNow: activeCase.customRightNow,
+      },
+      nowMs
+    );
+  }, [activeCase, nowMs]);
+
+  async function handleRefineSubmit(withWebSearch = false) {
+    if (!activeCase || !refinePrompt.trim() || refining) return;
+    setRefining(true);
+    setFeedback(null);
+    if (withWebSearch) setWebSearchResult(null);
+    try {
+      const baseTickets = proposal?.proposedTickets ?? activeCase.tickets;
+      const res = await fetch("/api/live-cases/refine", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...operatorHeaders,
+        },
+        body: JSON.stringify({
+          instruction: refinePrompt.trim(),
+          currentTickets: baseTickets,
+          caseSummary: `${activeCase.id} · ${activeCase.unitName} · ${activeCase.patternLabel}`,
+          unitName: activeCase.unitName,
+          // Explicit operator action only. The query is built server-side from
+          // the operator's instruction and scrubbed of personal data.
+          ...(withWebSearch ? { webSearch: true } : {}),
+        }),
+      });
+      if (!res.ok) {
+        setFeedback({
+          tone: "warning",
+          message: "Could not refine the plan. Please try again.",
+        });
+        return;
+      }
+      const data = (await res.json()) as {
+        changeSummary: string;
+        proposedTickets: ParallelTicket[];
+        webSearch?: {
+          used: boolean;
+          query: string;
+          answer?: string;
+          snippets: Array<{ title: string; url: string; content: string }>;
+          label?: string;
+        };
+      };
+      setProposal({
+        changeSummary: data.changeSummary,
+        proposedTickets: data.proposedTickets,
+      });
+      if (withWebSearch) {
+        setWebSearchResult(
+          data.webSearch ?? { used: false, query: "", snippets: [] }
+        );
+      }
+      setRefinePrompt("");
+    } catch {
+      setFeedback({
+        tone: "warning",
+        message: "Refine request failed. Please try again.",
+      });
+    } finally {
+      setRefining(false);
+    }
+  }
+
+  /**
+   * Guarded reset of the open case: sends the version this view last saw. If
+   * the guest or another tab changed the case since, the server answers 409;
+   * nothing is reset, a calm notice explains it, and the latest version is
+   * loaded.
+   */
+  async function handleResetCase() {
+    if (!activeCase) return;
+    setBusy(true);
+    setCaseNotice(null);
+    try {
+      const res = await fetch("/api/live-cases", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...operatorHeaders,
+        },
         body: JSON.stringify({
           action: "reset",
-          ifUpdatedAt: liveCase.updatedAt,
+          sessionId: activeCase.sessionId,
+          ifUpdatedAt: activeCase.updatedAt,
         }),
       });
       if (res.status === 409) {
-        setLiveNotice({
+        setCaseNotice({
           label: "CASE CHANGED",
           text: "The case changed since you loaded it. The latest version is shown now. Reset again if you still want to clear it.",
         });
-        await fetchLive();
+        await fetchCases();
         return;
       }
-      if (res.ok) {
-        const data = (await res.json()) as { liveCase: LiveCaseState | null };
-        setLiveCase(data.liveCase);
+      if (!res.ok) {
+        setCaseNotice({
+          label: "RESET FAILED",
+          text: "The reset did not go through. Please try again.",
+        });
+        return;
       }
+      const data = (await res.json()) as { cases?: LiveCaseState[] };
+      if (data.cases) {
+        setAllCases(data.cases);
+      } else {
+        await fetchCases();
+      }
+      setFeedback({ tone: "info", message: "Case reset." });
     } catch {
-      setLiveNotice({
+      setCaseNotice({
         label: "RESET FAILED",
         text: "The reset did not go through. Please try again.",
       });
@@ -1212,488 +1320,1708 @@ export function CompanyInboxWorkspace({
     }
   }
 
-  const hasActiveCase = mode === "predefined" || Boolean(liveCase);
+  async function handleDirectSend() {
+    if (!activeCase || !directChatInput.trim() || !canSendToGuest) return;
+    const text = directChatInput.trim();
+    const ok = await postAction(
+      {
+        action: "send_team_message",
+        caseKey: activeCase.sessionId,
+        text,
+      },
+      "Message sent to guest."
+    );
+    if (ok) {
+      setDirectChatInput("");
+    }
+  }
+
+  async function handleOperatorUnlock() {
+    if (!unlockInput.trim()) return;
+    setBusy(true);
+    setUnlockError(null);
+    try {
+      const res = await fetch("/api/operator-session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ secret: unlockInput.trim() }),
+      });
+      if (!res.ok) {
+        setUnlockError(
+          res.status === 503
+            ? "Operator access is not configured on this server."
+            : "Invalid operator token."
+        );
+        return;
+      }
+      const data = (await res.json()) as { operatorToken?: string };
+      if (data.operatorToken) {
+        setOperatorToken(data.operatorToken);
+      }
+      setUnlockInput("");
+      setLocked(false);
+    } catch {
+      setUnlockError("Could not verify operator token.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (locked && operatorAccessUnavailable) {
+    return (
+      <div className="flex min-h-screen w-full items-center justify-center bg-bg p-8 text-fg">
+        <Card surface="secondary" density="default" className="flex w-full max-w-md flex-col gap-3">
+          <span className="font-mono text-label-s uppercase text-fg-muted">
+            OPERATOR ACCESS
+          </span>
+          <h1 className="font-display text-h3 font-normal text-fg">
+            Operator access is not configured
+          </h1>
+          <p className="text-sm leading-[21px] text-fg-subtle">
+            Set ARBIO_OPERATOR_TOKEN on the server to open the live inbox. The
+            predefined cases stay available.
+          </p>
+          <div className="flex justify-end">
+            <Link href="/company?case=S01">
+              <Button variant="tertiary" size="sm">
+                Open predefined cases
+              </Button>
+            </Link>
+          </div>
+        </Card>
+      </div>
+    );
+  }
+
+  if (locked) {
+    return (
+      <div className="flex min-h-screen w-full items-center justify-center bg-bg p-8 text-fg">
+        <Card surface="secondary" density="default" className="flex w-full max-w-md flex-col gap-3">
+          <span className="font-mono text-label-s uppercase text-fg-muted">
+            OPERATOR ACCESS
+          </span>
+          <h1 className="font-display text-h3 font-normal text-fg">
+            Enter operator token
+          </h1>
+          <input
+            type="password"
+            value={unlockInput}
+            onChange={(e) => setUnlockInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                void handleOperatorUnlock();
+              }
+            }}
+            placeholder="ARBIO_OPERATOR_TOKEN"
+            className="h-10 rounded-[var(--radius-lg)] border border-divider bg-bg px-3 text-sm text-fg focus:border-[var(--divider-strong)] focus:outline-none"
+          />
+          {unlockError ? (
+            <p className="text-xs text-[var(--status-high-fg)]">{unlockError}</p>
+          ) : null}
+          <div className="flex justify-end">
+            <Button
+              variant="highlight"
+              size="sm"
+              disabled={!unlockInput.trim() || busy}
+              onClick={() => void handleOperatorUnlock()}
+            >
+              Unlock workspace
+            </Button>
+          </div>
+        </Card>
+      </div>
+    );
+  }
 
   return (
-    <div className="mx-auto flex w-full max-w-[1440px] flex-1 bg-bg">
-      {/* LEFT SIDEBAR: INBOX BUCKETS (New / In Progress / Resolved / Archived) */}
-      <aside className="hidden md:flex w-[256px] shrink-0 flex-col justify-between border-r border-divider bg-bg-secondary/60 px-4 py-5">
-        <div className="flex flex-col gap-5">
-          <div className="flex items-center justify-between px-2">
-            <div className="flex items-center gap-2">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src="/arbio-logo.svg" alt="Arbio" className="h-5 w-auto" />
-              <Badge variant={mode === "live" ? "brand" : "neutral"}>
-                {mode === "live" ? "LIVE" : "PRE"}
-              </Badge>
+    <div className="flex min-h-screen xl:h-screen xl:overflow-hidden w-full bg-bg text-fg">
+      {/* LEFT SIDEBAR: ACCOUNT ROLE DROPDOWN + COLLAPSIBLE INBOX CATEGORIES */}
+      <aside className="flex w-[280px] shrink-0 flex-col justify-between border-r border-divider bg-bg-secondary/60 px-3.5 py-4 xl:h-full min-h-0">
+        <div className="flex flex-1 flex-col gap-3 min-h-0">
+          {/* Top-left: Arbio Logo + Account Icon Dropdown for Role Switching */}
+          <div className="flex items-center justify-between gap-2 px-1">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src="/arbio-logo.svg" alt="Arbio" className="h-5 w-auto" />
+
+            <div className="relative">
+              <button
+                ref={roleTriggerRef}
+                type="button"
+                popoverTarget={rolePopoverId}
+                aria-expanded={accountMenuOpen}
+                aria-label="Switch role"
+                title={`Role: ${roleView}`}
+                className="flex h-9 items-center gap-2 rounded-[var(--radius-pill)] border border-divider bg-bg px-2 pr-2.5 transition-colors hover:bg-bg-tint cursor-pointer"
+              >
+                <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-inverse font-mono text-label-s text-fg-inverse">
+                  {activeRoleMeta.initials}
+                </span>
+                <svg
+                  width="10"
+                  height="10"
+                  viewBox="0 0 10 10"
+                  fill="none"
+                  aria-hidden="true"
+                  className={`text-fg-muted transition-transform duration-[var(--duration)] ${accountMenuOpen ? "rotate-180" : ""}`}
+                >
+                  <path
+                    d="M2.5 3.75L5 6.25L7.5 3.75"
+                    stroke="currentColor"
+                    strokeWidth="1.4"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </button>
+
+              <div
+                ref={rolePopoverRef}
+                id={rolePopoverId}
+                popover="auto"
+                role="group"
+                aria-label="Switch role"
+                onToggle={(e) => {
+                  const isOpen = e.newState === "open";
+                  setAccountMenuOpen(isOpen);
+                  if (isOpen) {
+                    updateRolePopoverFallbackPosition();
+                  }
+                }}
+                className="anchored-role-popover w-60 rounded-[var(--radius-xl)] border border-divider bg-bg p-1.5 text-fg"
+              >
+                <div className="px-2.5 py-1.5 font-mono text-label-s uppercase text-fg-muted">
+                  SWITCH ROLE
+                </div>
+                {ROLES.map((r) => {
+                  const selected = r.id === roleView;
+                  return (
+                    <button
+                      key={r.id}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => handleRoleChange(r.id)}
+                      className={[
+                        "flex w-full items-center gap-2.5 rounded-[var(--radius-lg)] px-2.5 py-2 text-left transition-colors cursor-pointer",
+                        selected
+                          ? "bg-bg-secondary text-fg"
+                          : "text-fg-subtle hover:bg-bg-tint hover:text-fg",
+                      ].join(" ")}
+                    >
+                      <span
+                        className={[
+                          "inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full font-mono text-label-s",
+                          selected
+                            ? "bg-brand text-[var(--text-on-brand)]"
+                            : "bg-bg-soft text-fg-subtle",
+                        ].join(" ")}
+                      >
+                        {r.initials}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-xs font-medium text-fg">
+                          {r.id}
+                        </p>
+                        <p className="truncate text-[11px] text-fg-muted">
+                          {r.subtitle}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
 
-          <nav aria-label="Case inbox status" className="flex flex-col gap-1">
-            {(
-              [
-                { id: "new", label: "New cases" },
-                { id: "in_progress", label: "In progress" },
-                { id: "resolved", label: "Resolved" },
-                { id: "archived", label: "Archived" },
-              ] as const
-            ).map((item) => {
-              const isActive = bucket === item.id;
-              const count = bucketCounts[item.id];
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setBucket(item.id)}
-                  className={[
-                    "flex w-full items-center justify-between gap-2 rounded-[var(--radius-xl)] px-3 py-2.5 text-left text-sm transition-colors cursor-pointer",
-                    isActive
-                      ? "bg-bg font-medium text-fg"
-                      : "text-fg-subtle hover:bg-bg-tint hover:text-fg",
-                  ].join(" ")}
-                >
-                  <span>{item.label}</span>
-                  {count > 0 ? (
-                    <span
-                      className={[
-                        "rounded-[var(--radius-pill)] px-2 py-0.5 font-mono text-label-s tabular-nums",
-                        item.id === "new" && count > 0
-                          ? "bg-brand text-[var(--text-on-brand)]"
-                          : "bg-bg-secondary text-fg-muted",
-                      ].join(" ")}
-                    >
-                      {count}
-                    </span>
-                  ) : null}
-                </button>
-              );
-            })}
-          </nav>
+          <div className="flex items-center justify-between gap-2 px-1">
+            <span className="font-mono text-label-s uppercase text-fg-muted">
+              {roleView}
+            </span>
+          </div>
 
-          {/* Compact Case List with Traffic-Light Severity Dots */}
-          {bucket !== "archived" ? (
-            <div className="flex flex-col gap-1.5 border-t border-divider pt-4">
-              {mode === "live" ? (
-                liveCase ? (
-                  <div className="flex items-start gap-2.5 rounded-[var(--radius-xl)] bg-bg p-3">
-                    <div className="pt-1">
-                      <SeverityDot severity={liveCase.severity} />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-medium text-fg">
-                        {liveCase.id} · {liveCase.unitName}
-                      </p>
-                      <p className="mt-0.5 truncate text-xs text-fg-subtle">
-                        {liveCase.messages.filter((m) => m.role === "user").slice(-1)[0]?.text ??
-                          liveCase.patternLabel}
-                      </p>
-                    </div>
-                  </div>
-                ) : (
-                  <p className="px-2 text-xs text-fg-muted">
-                    Waiting for live case from /demo
-                  </p>
-                )
-              ) : (
-                <div className="flex max-h-[340px] flex-col gap-1 overflow-y-auto pr-0.5">
-                  {cases.map((c) => {
-                    const isSelected = c.id === selectedCaseId;
-                    const sev: Severity | null = isSelected
-                      ? activeSeverity
-                      : (getCaseStoreState(c.id).interpretation?.severity ??
-                        null);
-                    return (
-                      <button
-                        key={c.id}
-                        type="button"
-                        onClick={() =>
-                          router.push(`/company?pre=1&case=${encodeURIComponent(c.id)}`)
-                        }
-                        className={[
-                          "flex w-full items-start gap-2.5 rounded-[var(--radius-xl)] px-3 py-2.5 text-left transition-colors cursor-pointer",
-                          isSelected
-                            ? "bg-bg text-fg"
-                            : "text-fg-subtle hover:bg-bg-tint hover:text-fg",
-                        ].join(" ")}
-                      >
-                        <div className="pt-1.5">
-                          <SeverityDot severity={sev} />
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-xs font-medium text-fg">
-                            {c.id} · {c.unitName}
-                          </p>
-                          <p className="truncate text-xs text-fg-subtle">
-                            {c.title}
-                          </p>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          ) : null}
+          {/* Inbox Search */}
+          <div className="px-0.5">
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Filter cases..."
+              aria-label="Filter cases"
+              className="h-9 w-full rounded-[var(--radius-lg)] border border-divider bg-bg px-2.5 text-xs text-fg placeholder:text-fg-muted focus:border-[var(--divider-strong)] focus:outline-none"
+            />
+          </div>
+
+          {/* Priority Legend */}
+          <div
+            className="flex flex-wrap items-center gap-x-2.5 gap-y-1 px-1 text-[10px] font-mono uppercase text-fg-muted"
+            aria-label="Priority legend"
+          >
+            <span className="inline-flex items-center gap-1">
+              <SeverityDot severity="urgent" /> Urgent
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <SeverityDot severity="high" /> High
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <SeverityDot severity="medium" /> Med
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <SeverityDot severity="low" /> Low
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <SeverityDot severity="unclear" /> Unclear
+            </span>
+          </div>
+
+          {/* Collapsible Categories with Priority + FCFS Sorted Chats */}
+          <div className="flex flex-1 flex-col gap-3 overflow-y-auto pr-0.5">
+            <CollapsibleCategory
+              label="New Cases"
+              items={categorized.newCases}
+              selectedId={activeCase?.sessionId ?? null}
+              defaultOpen
+              highlightCount
+              onSelect={handleSelectCase}
+            />
+
+            <CollapsibleCategory
+              label="In Progress"
+              items={categorized.inProgress}
+              selectedId={activeCase?.sessionId ?? null}
+              defaultOpen
+              onSelect={handleSelectCase}
+            />
+
+            <CollapsibleCategory
+              label="AI Handled"
+              items={categorized.aiHandled}
+              selectedId={activeCase?.sessionId ?? null}
+              defaultOpen={false}
+              onSelect={handleSelectCase}
+            />
+
+            <CollapsibleCategory
+              label="Resolved"
+              items={categorized.resolved}
+              selectedId={activeCase?.sessionId ?? null}
+              defaultOpen={false}
+              onSelect={handleSelectCase}
+            />
+          </div>
         </div>
 
-        <div className="flex flex-col gap-1.5 border-t border-divider pt-4">
-          <Link
-            href="/demo"
-            className="flex items-center justify-between rounded-[var(--radius-xl)] border border-divider bg-bg px-3 py-2 font-mono text-label-s uppercase text-fg hover:bg-bg-tint"
+        {/* Footer Controls */}
+        <div className="flex shrink-0 flex-col gap-1.5 border-t border-divider pt-3">
+          <button
+            type="button"
+            onClick={() => setMemoryDrawerOpen((prev) => !prev)}
+            className={[
+              "flex w-full items-center justify-between rounded-[var(--radius-lg)] border px-3 py-2 font-mono text-label-s uppercase transition-colors cursor-pointer",
+              memoryDrawerOpen
+                ? "border-[var(--divider-strong)] bg-inverse text-fg-inverse"
+                : "border-divider bg-bg text-fg hover:bg-bg-tint",
+            ].join(" ")}
           >
-            <span>MOBILE DEMO</span>
-            <span>/DEMO</span>
-          </Link>
+            <span>LEARNED MEMORY</span>
+            <span
+              className={[
+                "rounded-[var(--radius-pill)] px-1.5 py-0.5 tabular-nums",
+                learnedEntries.some((e) => e.status === "proposed")
+                  ? "bg-brand text-[var(--text-on-brand)]"
+                  : "opacity-80",
+              ].join(" ")}
+            >
+              {learnedEntries.length}
+            </span>
+          </button>
+          {allCases.length > 0 ? (
+            <button
+              type="button"
+              disabled={busy}
+              onBlur={() => setConfirmClearAll(false)}
+              onClick={() => {
+                if (!confirmClearAll) {
+                  setConfirmClearAll(true);
+                  return;
+                }
+                setConfirmClearAll(false);
+                void postAction({ action: "reset" }, "All chats cleared.");
+              }}
+              className={[
+                "flex w-full items-center justify-between rounded-[var(--radius-lg)] px-2.5 py-2 font-mono text-label-s uppercase transition-colors cursor-pointer",
+                confirmClearAll
+                  ? "bg-inverse text-fg-inverse"
+                  : "text-fg-muted hover:bg-bg-tint hover:text-fg",
+              ].join(" ")}
+            >
+              <span>
+                {confirmClearAll ? "CONFIRM CLEAR" : "CLEAR CHATS"}
+              </span>
+              <span>{allCases.length}</span>
+            </button>
+          ) : null}
           <Link
             href={
-              mode === "live"
-                ? `/company?pre=1&case=${encodeURIComponent(selectedCaseId)}`
-                : "/company"
+              activeCase
+                ? `/guest/${encodeURIComponent(activeCase.sessionId)}`
+                : "/guest"
             }
-            className="flex items-center justify-between rounded-[var(--radius-xl)] border border-divider bg-bg px-3 py-2 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-tint hover:text-fg"
+            className="flex items-center justify-between rounded-[var(--radius-lg)] border border-divider bg-bg px-3 py-2 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-tint hover:text-fg"
           >
-            <span>{mode === "live" ? "PREDEFINED" : "LIVE MODE"}</span>
-            <span>{mode === "live" ? "?PRE=1" : "LIVE"}</span>
+            <span>GUEST CHAT</span>
+            <span className="truncate max-w-[110px]">
+              {activeCase ? activeCase.sessionId : "/GUEST"}
+            </span>
           </Link>
         </div>
       </aside>
 
-      {/* MAIN AREA: TOP ROLE SELECTOR + 2-COLUMN OPERATOR / CHAT SPLIT */}
-      <div className="flex min-w-0 flex-1 flex-col">
-        {/* Top Role Bar */}
-        <div className="flex items-center justify-between gap-4 border-b border-divider bg-bg px-6 py-3 flex-wrap">
-          <div className="flex items-center gap-2 flex-wrap">
-            {ROLES.map((r) => (
-              <button
-                key={r}
-                type="button"
-                onClick={() => setRoleView(r)}
-                className={[
-                  "inline-flex h-8 items-center rounded-[var(--radius-pill)] px-3 font-mono text-label-s uppercase transition-colors cursor-pointer",
-                  roleView === r
-                    ? "bg-inverse text-fg-inverse"
-                    : "border border-divider bg-bg text-fg-subtle hover:bg-bg-tint hover:text-fg",
-                ].join(" ")}
-              >
-                {r}
-              </button>
-            ))}
-          </div>
-
-          {mode === "live" && liveCase ? (
-            <Button
-              variant="tertiary"
-              size="sm"
-              disabled={busy}
-              onClick={() => void handleLiveReset()}
-            >
-              Reset live
-            </Button>
-          ) : null}
-        </div>
-
-        {mode === "live" && liveNotice ? (
-          <div
-            role="status"
-            className="flex items-start justify-between gap-3 border-b border-divider bg-bg-secondary px-6 py-2.5"
+      {/* MAIN AREA: 2-COLUMN OPERATOR ROOM + RIGHT LIVE GUEST CHAT */}
+      {!activeCase && !memoryDrawerOpen ? (
+        <main className="flex flex-1 items-center justify-center p-8">
+          <Card
+            surface="secondary"
+            density="default"
+            className="flex max-w-lg flex-col items-center gap-3 py-12 text-center"
           >
-            <div className="flex min-w-0 flex-col gap-1">
-              <span className="font-mono text-label-s uppercase text-fg-muted">
-                {liveNotice.label}
-              </span>
-              <p className="text-sm leading-[20px] text-fg-subtle">
-                {liveNotice.text}
+            <h1 className="font-display text-h2 font-normal text-fg">
+              Waiting for guest chats
+            </h1>
+            <p className="text-sm leading-[21px] text-fg-subtle">
+              Every conversation started in /guest appears here automatically.
+              AI-resolved chats stay tucked under AI Handled; escalated cases
+              land in New Cases sorted by priority.
+            </p>
+            <div className="flex items-center gap-2 pt-2">
+              <Link href="/guest">
+                <Button variant="highlight" size="sm">
+                  Open /guest
+                </Button>
+              </Link>
+              <Link href="/guest?debug=true">
+                <Button variant="tertiary" size="sm">
+                  Open /guest?debug=true
+                </Button>
+              </Link>
+              <Button
+                variant="tertiary"
+                size="sm"
+                onClick={() => {
+                  setMemoryFilterUnitOnly(false);
+                  setMemoryDrawerOpen(true);
+                }}
+              >
+                Learned memory ({learnedEntries.length})
+              </Button>
+            </div>
+          </Card>
+        </main>
+      ) : !activeCase && memoryDrawerOpen ? (
+        <main className="flex flex-1 flex-col gap-5 overflow-y-auto p-6">
+          {feedback ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className={[
+                "flex items-center justify-between gap-2 rounded-[var(--radius-xl)] px-3.5 py-2 text-xs",
+                feedback.tone === "warning"
+                  ? "bg-[var(--status-high-bg)] text-[var(--status-high-fg)]"
+                  : "border border-divider bg-bg-secondary text-fg",
+              ].join(" ")}
+            >
+              <span>{feedback.message}</span>
+              <button
+                type="button"
+                onClick={() => setFeedback(null)}
+                className="font-mono text-label-s uppercase opacity-80 hover:opacity-100 cursor-pointer"
+              >
+                DISMISS
+              </button>
+            </div>
+          ) : null}
+
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div>
+              <h1 className="font-display text-h2 font-normal text-fg">
+                Learned operational memory
+              </h1>
+              <p className="text-sm text-fg-subtle">
+                Operator notes from past repairs and team decisions, each with
+                its source. Proposed notes wait for approval. Notes are never
+                sent to guests.
               </p>
             </div>
-            <Button
-              variant="tertiary"
-              size="sm"
-              onClick={() => setLiveNotice(null)}
-            >
-              Dismiss
-            </Button>
+            <div className="flex items-center gap-2 flex-wrap">
+              {learnedEntries.length > 0 ? (
+                <Button
+                  variant={confirmClearMemory ? "primary" : "tertiary"}
+                  size="sm"
+                  disabled={busy}
+                  onBlur={() => setConfirmClearMemory(false)}
+                  onClick={() => {
+                    if (!confirmClearMemory) {
+                      setConfirmClearMemory(true);
+                      return;
+                    }
+                    setConfirmClearMemory(false);
+                    setEditingRuleId(null);
+                    void postLearningAction(
+                      { action: "clear_all" },
+                      "All learned notes deleted."
+                    );
+                  }}
+                >
+                  {confirmClearMemory ? "Confirm clear all" : "Clear all"}
+                </Button>
+              ) : (
+                <Button
+                  variant="tertiary"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() =>
+                    void postLearningAction(
+                      { action: "reset_bootstrap" },
+                      "Default seed notes restored."
+                    )
+                  }
+                >
+                  Restore defaults
+                </Button>
+              )}
+              <Button
+                variant="tertiary"
+                size="sm"
+                onClick={() => setMemoryDrawerOpen(false)}
+              >
+                Close memory
+              </Button>
+            </div>
           </div>
-        ) : null}
 
-        {bucket === "archived" ? (
-          <main className="flex flex-1 items-center justify-center p-8">
+          {learnedEntries.length === 0 ? (
             <Card
               surface="secondary"
               density="default"
-              className="max-w-md text-center"
+              className="flex flex-col items-start gap-2"
             >
-              <h2 className="font-display text-h3 font-normal text-fg">
-                No archived cases
-              </h2>
-              <p className="mt-1.5 text-sm text-fg-subtle">
-                Closed and archived cases are hidden from the active inbox.
+              <p className="text-sm font-medium text-fg">
+                No learned notes stored
+              </p>
+              <p className="text-xs leading-5 text-fg-subtle">
+                Ticket edits and verified team updates create proposed notes
+                for review.
               </p>
             </Card>
-          </main>
-        ) : !hasActiveCase ? (
-          <main className="flex flex-1 items-center justify-center p-8">
-            <Card
-              surface="secondary"
-              density="default"
-              className="flex max-w-lg flex-col items-center gap-3 py-12 text-center"
-            >
-              <h2 className="font-display text-h2 font-normal text-fg">
-                Waiting for live messages from /demo
-              </h2>
-              <p className="text-sm leading-[21px] text-fg-subtle">
-                Open /demo on your phone or in a second tab. As soon as a guest
-                writes or escalates, the case appears here with its traffic-light
-                priority, draft sub-tickets, and live chat.
+          ) : (
+            <div className="flex flex-col gap-2.5">
+              {learnedEntries.map((entry) => {
+                const isEditing = editingRuleId === entry.id;
+                return (
+                  <Card
+                    key={entry.id}
+                    surface="secondary"
+                    density="compact"
+                    accentChanged={entry.status === "proposed"}
+                    className="flex flex-col gap-2"
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <Badge
+                          variant={
+                            entry.status === "proposed" ? "brand" : "inverse"
+                          }
+                        >
+                          {entry.status === "proposed"
+                            ? "PROPOSED NOTE"
+                            : "APPROVED NOTE"}
+                        </Badge>
+                        <Badge variant="neutral">
+                          {entry.scopeType.toUpperCase()} NOTE
+                        </Badge>
+                        <span className="text-xs text-fg-muted">
+                          {entry.scopeLabel}
+                        </span>
+                      </div>
+                      <span className="font-mono text-label-s uppercase tabular-nums text-fg-muted">
+                        USED {entry.hitCount}X
+                      </span>
+                    </div>
+
+                    {isEditing ? (
+                      <div className="flex flex-col gap-2 pt-1">
+                        <input
+                          type="text"
+                          value={editRuleTitle}
+                          onChange={(e) => setEditRuleTitle(e.target.value)}
+                          aria-label="Note title"
+                          className="h-9 rounded-[var(--radius-lg)] border border-divider bg-bg px-3 text-sm text-fg focus:border-[var(--divider-strong)] focus:outline-none"
+                        />
+                        <textarea
+                          rows={2}
+                          value={editRuleSummary}
+                          onChange={(e) => setEditRuleSummary(e.target.value)}
+                          aria-label="Note content"
+                          className="rounded-[var(--radius-lg)] border border-divider bg-bg p-2.5 text-xs leading-5 text-fg focus:border-[var(--divider-strong)] focus:outline-none"
+                        />
+                        <div className="flex items-center justify-end gap-1.5">
+                          <Button
+                            variant="tertiary"
+                            size="sm"
+                            onClick={() => setEditingRuleId(null)}
+                          >
+                            Cancel
+                          </Button>
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            disabled={
+                              busy ||
+                              !editRuleTitle.trim() ||
+                              !editRuleSummary.trim()
+                            }
+                            onClick={() => {
+                              void postLearningAction(
+                                {
+                                  action: "update_entry",
+                                  entryId: entry.id,
+                                  title: editRuleTitle.trim(),
+                                  summary: editRuleSummary.trim(),
+                                },
+                                "Note updated and moved back to review."
+                              );
+                              setEditingRuleId(null);
+                            }}
+                          >
+                            Save
+                          </Button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <p className="text-sm font-medium text-fg">
+                          {entry.title}
+                        </p>
+                        <p className="text-xs leading-5 text-fg-subtle">
+                          {entry.summary}
+                        </p>
+                        <MemorySourceLine entry={entry} />
+                        <div className="flex items-center justify-end gap-1.5 pt-1">
+                          <Button
+                            variant="tertiary"
+                            size="sm"
+                            disabled={busy}
+                            onClick={() => {
+                              setEditingRuleId(entry.id);
+                              setEditRuleTitle(entry.title);
+                              setEditRuleSummary(entry.summary);
+                            }}
+                          >
+                            Edit
+                          </Button>
+                          <Button
+                            variant="tertiary"
+                            size="sm"
+                            disabled={busy}
+                            onClick={() =>
+                              void postLearningAction(
+                                { action: "delete", entryId: entry.id },
+                                "Learned note deleted."
+                              )
+                            }
+                          >
+                            Delete
+                          </Button>
+                          {entry.status === "proposed" ? (
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              disabled={busy}
+                              onClick={() =>
+                                void postLearningAction(
+                                  {
+                                    action: "set_status",
+                                    entryId: entry.id,
+                                    status: "approved",
+                                  },
+                                  "Note approved for operator reference. It is not sent to guests."
+                                )
+                              }
+                            >
+                              Approve note
+                            </Button>
+                          ) : (
+                            <Button
+                              variant="tertiary"
+                              size="sm"
+                              disabled={busy}
+                              onClick={() =>
+                                void postLearningAction(
+                                  {
+                                    action: "set_status",
+                                    entryId: entry.id,
+                                    status: "proposed",
+                                  },
+                                  "Note moved back to review."
+                                )
+                              }
+                            >
+                              Back to review
+                            </Button>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </Card>
+                );
+              })}
+            </div>
+          )}
+        </main>
+      ) : activeCase ? (
+        <div
+          className={[
+            "grid min-h-0 flex-1 grid-cols-1 xl:h-full",
+            chatOpen
+              ? "xl:grid-cols-[minmax(0,1fr)_396px]"
+              : "xl:grid-cols-[minmax(0,1fr)_52px]",
+          ].join(" ")}
+        >
+          {/* CENTER: OPERATOR ROOM */}
+          <main className="flex min-w-0 flex-col gap-5 p-6 xl:h-full xl:overflow-y-auto">
+            {missingSessionNotice ? (
+              <div
+                role="status"
+                className="flex items-center justify-between gap-2 rounded-[var(--radius-xl)] border border-divider bg-bg-secondary px-3.5 py-2 text-xs text-fg-subtle"
+              >
+                <span>{missingSessionNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setMissingSessionNotice(null)}
+                  className="font-mono text-label-s uppercase text-fg-muted hover:text-fg cursor-pointer"
+                >
+                  DISMISS
+                </button>
+              </div>
+            ) : null}
+
+            {feedback ? (
+              <div
+                role="status"
+                aria-live="polite"
+                className={[
+                  "flex items-center justify-between gap-2 rounded-[var(--radius-xl)] px-3.5 py-2 text-xs",
+                  feedback.tone === "warning"
+                    ? "bg-[var(--status-high-bg)] text-[var(--status-high-fg)]"
+                    : "border border-divider bg-bg-secondary text-fg",
+                ].join(" ")}
+              >
+                <span>{feedback.message}</span>
+                <button
+                  type="button"
+                  onClick={() => setFeedback(null)}
+                  className="font-mono text-label-s uppercase opacity-80 hover:opacity-100 cursor-pointer"
+                >
+                  DISMISS
+                </button>
+              </div>
+            ) : null}
+
+            {caseNotice ? (
+              <div
+                role="status"
+                className="flex items-start justify-between gap-3 rounded-[var(--radius-xl)] border border-divider bg-bg-secondary px-3.5 py-2.5"
+              >
+                <div className="flex min-w-0 flex-col gap-1">
+                  <span className="font-mono text-label-s uppercase text-fg-muted">
+                    {caseNotice.label}
+                  </span>
+                  <p className="text-sm leading-[20px] text-fg-subtle">
+                    {caseNotice.text}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCaseNotice(null)}
+                  className="font-mono text-label-s uppercase text-fg-muted hover:text-fg cursor-pointer"
+                >
+                  DISMISS
+                </button>
+              </div>
+            ) : null}
+            <div className="flex items-start justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-3">
+                <SeverityDot severity={activeCase.severity} />
+                <div>
+                  <h1 className="font-display text-h2 font-normal text-fg">
+                    {activeCase.id} · {activeCase.unitName}
+                  </h1>
+                  <p className="text-sm text-fg-subtle">
+                    {activeCase.guestName} · {activeCase.reservationId} ·{" "}
+                    {activeCase.stayDatesLabel} · {activeCase.partySizeLabel} ·{" "}
+                    {activeCase.cityName}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                {activeGuestView?.isLate ? (
+                  <Badge variant="status" status="high">
+                    GUEST DELAY
+                  </Badge>
+                ) : null}
+                {activeGuestView?.isUpdateOverdue ? (
+                  <Badge variant="status" status="high">
+                    UPDATE OVERDUE
+                  </Badge>
+                ) : null}
+                {!activeCase.handover && !activeCase.planActivated ? (
+                  <Badge variant="neutral">AI HANDLED</Badge>
+                ) : null}
+                <Badge
+                  variant="status"
+                  status={
+                    activeCase.severity === "unclear"
+                      ? "low"
+                      : activeCase.severity
+                  }
+                >
+                  {activeCase.severity}
+                </Badge>
+                {canSendToGuest ? (
+                  <Button
+                    variant={confirmResetCase ? "primary" : "tertiary"}
+                    size="sm"
+                    disabled={busy}
+                    onBlur={() => setConfirmResetCase(false)}
+                    onClick={() => {
+                      if (!confirmResetCase) {
+                        setConfirmResetCase(true);
+                        return;
+                      }
+                      setConfirmResetCase(false);
+                      void handleResetCase();
+                    }}
+                  >
+                    {confirmResetCase ? "Confirm reset" : "Reset case"}
+                  </Button>
+                ) : null}
+              </div>
+            </div>
+
+            {/* Dark Arbio Summary Card */}
+            <div className="flex flex-col gap-4 rounded-[var(--radius-card)] bg-inverse p-5 text-fg-inverse">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-brand font-mono text-label-s text-[var(--text-on-brand)]">
+                    A
+                  </span>
+                  <span className="font-display text-lead font-normal">
+                    {activeCase.patternLabel}
+                  </span>
+                </div>
+                <span className="font-mono text-label-s uppercase opacity-75 tabular-nums">
+                  {activeCase.tickets.filter((t) => t.status === "done").length}
+                  /{activeCase.tickets.length} DONE
+                </span>
+              </div>
+
+              <p className="text-sm leading-[21px] opacity-85">
+                {activeCase.customSubline ??
+                  activeCase.progress?.guestStatusLine ??
+                  activeCase.messages
+                    .filter((m) => m.role === "user")
+                    .slice(-1)[0]?.text ??
+                  "Conversation active."}
               </p>
-              <div className="flex items-center gap-2 pt-2">
-                <Link
-                  href="/demo?demo=1"
-                  className={buttonClasses({ variant: "highlight", size: "sm" })}
-                >
-                  Open /demo?demo=1
-                </Link>
-                <Link
-                  href={`/company?pre=1&case=${encodeURIComponent(selectedCaseId)}`}
-                  className={buttonClasses({ variant: "tertiary", size: "sm" })}
-                >
-                  Open predefined cases
-                </Link>
-              </div>
-            </Card>
-          </main>
-        ) : (
-          /* 2-COLUMN SPLIT: LEFT OPERATOR ROOM + RIGHT LIVE CHAT & STATUS */
-          <div className="grid min-h-0 flex-1 grid-cols-1 xl:grid-cols-[minmax(0,1fr)_380px]">
-            {/* LEFT: OPERATOR ROOM (Summary + Next Step Sub-Tickets) */}
-            <main className="flex min-w-0 flex-col gap-5 p-6">
-              {/* Case Title Row with Traffic-Light Dot */}
-              <div className="flex items-start justify-between gap-3 flex-wrap">
-                <div className="flex items-center gap-3">
-                  <SeverityDot severity={activeSeverity} />
-                  <div>
-                    <h1 className="font-display text-h2 font-normal text-fg">
-                      {mode === "live"
-                        ? `${liveCase?.id} · ${liveCase?.unitName}`
-                        : `${selectedCaseId} · ${unitName}`}
-                    </h1>
-                    <p className="text-sm text-fg-subtle">
-                      {mode === "live"
-                        ? `${liveCase?.guestName} · ${liveCase?.cityName}`
-                        : `${guestName} · ${cityName} — ${caseTitle}`}
-                    </p>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <ChannelBadge
-                    channel={mode === "live" ? "direct" : channelName}
-                  />
-                  <SeverityBadge severity={activeSeverity} />
-                </div>
-              </div>
 
-              {/* Dark Arbio Summary Card */}
-              <div className="flex flex-col gap-4 rounded-[var(--radius-card)] bg-inverse p-5 text-fg-inverse">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2.5">
-                    <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-brand font-mono text-label-s text-[var(--text-on-brand)]">
-                      A
-                    </span>
-                    <span className="font-display text-lead font-normal">
-                      {activePatternLabel}
+              {activeCase.planUpdatedReason ? (
+                <div className="rounded-[var(--radius-lg)] bg-brand px-3 py-2 text-xs leading-4 text-[var(--text-on-brand)]">
+                  <span className="font-mono text-label-s uppercase">
+                    PLAN UPDATED:{" "}
+                  </span>
+                  <span>{activeCase.planUpdatedReason}</span>
+                </div>
+              ) : null}
+
+              {activeCase.appliedLearnings &&
+              activeCase.appliedLearnings.length > 0 ? (
+                <div className="flex items-center justify-between gap-2 rounded-[var(--radius-lg)] bg-[var(--color-dark-60)] px-3 py-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Badge variant="brand">MEMORY NOTE</Badge>
+                    <span className="truncate text-xs opacity-90">
+                      {activeCase.appliedLearnings[0]}
                     </span>
                   </div>
-                  <span className="font-mono text-label-s uppercase opacity-75">
-                    {activeTickets.filter((t) => t.status === "done").length}/
-                    {activeTickets.length} DONE
-                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setMemoryDrawerOpen(true)}
+                    className="shrink-0 font-mono text-label-s uppercase underline opacity-85 hover:opacity-100 cursor-pointer"
+                  >
+                    VIEW NOTES
+                  </button>
                 </div>
+              ) : null}
 
-                <p className="text-sm leading-[21px] opacity-85">
-                  {activeProgress?.guestStatusLine ??
-                    (mode === "live"
-                      ? liveCase?.messages
-                          .filter((m) => m.role === "user")
-                          .slice(-1)[0]?.text
-                      : whatIsGoingOn)}
-                </p>
-
-                <div className="flex items-center justify-between gap-2 rounded-[var(--radius-xl)] bg-[var(--color-dark-60)] px-3.5 py-2.5 flex-wrap">
-                  <span className="text-sm leading-[21px] opacity-80">
-                    {!activePlanActivated
-                      ? "Next step: generate sub-tickets."
-                      : !activeDispatchApproved
-                        ? `${activeTickets.length} sub-tickets ready for approval.`
-                        : "Dispatched to departments."}
-                  </span>
-                  {!activePlanActivated ? (
+              <div className="flex items-center justify-between gap-2 rounded-[var(--radius-xl)] bg-[var(--color-dark-60)] px-3.5 py-2.5 flex-wrap">
+                <span className="font-mono text-label-s uppercase opacity-80">
+                  {!activeCase.planActivated
+                    ? "AI ASSISTANT"
+                    : !activeCase.dispatchApproved
+                      ? "READY FOR APPROVAL"
+                      : "DISPATCHED"}
+                </span>
+                {!activeCase.planActivated ? (
+                  canSendToGuest ? (
                     <Button
                       variant="highlight"
                       size="sm"
                       disabled={busy}
-                      onClick={handleGenerateDrafts}
+                      onClick={() =>
+                        void postAction(
+                          {
+                            action: "generate_plan",
+                            caseKey: activeCase.sessionId,
+                          },
+                          "Draft sub-tickets generated."
+                        )
+                      }
                     >
-                      Generate draft tickets
+                      Create tickets
                     </Button>
-                  ) : !activeDispatchApproved ? (
+                  ) : (
+                    <span className="font-mono text-label-s uppercase opacity-75">
+                      GC APPROVAL NEEDED
+                    </span>
+                  )
+                ) : !activeCase.dispatchApproved ? (
+                  canSendToGuest ? (
                     <Button
                       variant="highlight"
                       size="sm"
                       disabled={busy}
-                      onClick={handleApproveDispatch}
+                      onClick={() =>
+                        void postAction(
+                          {
+                            action: "approve_dispatch",
+                            caseKey: activeCase.sessionId,
+                          },
+                          "Sub-tickets dispatched to departments."
+                        )
+                      }
                     >
                       Approve & dispatch all
                     </Button>
                   ) : (
-                    <Badge variant="brand">ACTIVE</Badge>
-                  )}
-                </div>
+                    <span className="font-mono text-label-s uppercase opacity-75">
+                      AWAITING APPROVAL
+                    </span>
+                  )
+                ) : (
+                  <Badge variant="brand">IN PROGRESS</Badge>
+                )}
               </div>
+            </div>
 
-              {/* Case interpretation from /api/interpret (predefined cases) */}
-              {mode === "predefined" ? (
-                <InterpretationPanel
-                  caseId={selectedCaseId}
-                  interpretation={storedPre.interpretation}
-                  source={storedPre.interpretationSource}
-                  fetchState={interpretFetchState}
-                  onRequest={() =>
-                    void requestInterpretation(
-                      selectedCaseId,
-                      initialPredefinedMessages
-                    )
-                  }
-                  onUseDraft={handleUseInterpretationDraft}
-                />
-              ) : null}
+            {/* Data-backed events (data/situations.json): replay what happened */}
+            {activeCase.planActivated && availableEvents.length > 0 ? (
+              <section className="flex flex-col gap-2.5 rounded-[var(--radius-card)] bg-bg-secondary p-4">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="font-mono text-label-m uppercase text-fg">
+                    CASE EVENTS
+                  </span>
+                  <span className="text-xs text-fg-muted">
+                    From data/situations.json. Updates ticket status and notes;
+                    guest text waits as a draft.
+                  </span>
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  {availableEvents.map((ev) => (
+                    <button
+                      key={ev.id}
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void postAction(
+                          {
+                            action: "apply_event",
+                            caseKey: activeCase.sessionId,
+                            eventId: ev.id,
+                          },
+                          "Event applied. Tickets updated from data."
+                        )
+                      }
+                      className="flex w-full items-start gap-3 rounded-[var(--radius-lg)] bg-bg px-3 py-2 text-left text-sm text-fg transition-colors hover:bg-bg-tint disabled:opacity-50 cursor-pointer"
+                    >
+                      <span className="shrink-0 font-mono text-label-s uppercase tabular-nums text-fg-muted pt-0.5">
+                        {ev.timeShort}
+                      </span>
+                      <span className="min-w-0 flex-1">{ev.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            ) : null}
 
-              {/* Sub-Tickets List (Collapsible Drafts / Active Tasks) */}
-              {activePlanActivated ? (
-                <section className="flex flex-col gap-2.5">
-                  <div className="flex items-center justify-between">
+            {/* Learned Memory Panel (Proposed 1-Click Approval + Active Building/Unit/Equipment Rules) */}
+            {memoryDrawerOpen ||
+            learnedEntries.some((e) => e.status === "proposed") ? (
+              <section className="flex flex-col gap-3 rounded-[var(--radius-card)] bg-bg-secondary p-4">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-mono text-label-m uppercase text-fg">
+                      LEARNED MEMORY
+                    </span>
+                    <Badge variant="neutral">
+                      {memoryFilterUnitOnly
+                        ? activeCase.unitName
+                        : "ALL PROPERTIES"}
+                    </Badge>
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmClearMemory(false);
+                        setMemoryFilterUnitOnly((prev) => !prev);
+                      }}
+                      className="rounded-[var(--radius-lg)] bg-bg px-2.5 py-1 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-tint hover:text-fg cursor-pointer"
+                    >
+                      {memoryFilterUnitOnly ? "SHOW ALL" : "UNIT ONLY"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAddingRule((prev) => !prev)}
+                      className="rounded-[var(--radius-lg)] bg-bg px-2.5 py-1 font-mono text-label-s uppercase text-fg hover:bg-bg-tint cursor-pointer"
+                    >
+                      {addingRule ? "CANCEL" : "ADD NOTE"}
+                    </button>
+                    {learnedEntries.length > 0 ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onBlur={() => setConfirmClearMemory(false)}
+                        onClick={() => {
+                          if (!confirmClearMemory) {
+                            setConfirmClearMemory(true);
+                            return;
+                          }
+                          setConfirmClearMemory(false);
+                          setEditingRuleId(null);
+                          void postLearningAction(
+                            memoryFilterUnitOnly
+                              ? {
+                                  action: "clear_all",
+                                  unitName: activeCase.unitName,
+                                }
+                              : { action: "clear_all" },
+                            memoryFilterUnitOnly
+                              ? `Learned notes for ${activeCase.unitName} deleted.`
+                              : "All learned notes deleted."
+                          );
+                        }}
+                        className={[
+                          "rounded-[var(--radius-lg)] px-2.5 py-1 font-mono text-label-s uppercase transition-colors cursor-pointer",
+                          confirmClearMemory
+                            ? "bg-inverse text-fg-inverse"
+                            : "bg-bg text-fg-subtle hover:bg-bg-tint hover:text-fg",
+                        ].join(" ")}
+                      >
+                        {confirmClearMemory ? "CONFIRM CLEAR" : "CLEAR ALL"}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          void postLearningAction(
+                            { action: "reset_bootstrap" },
+                            "Default seed notes restored."
+                          )
+                        }
+                        className="rounded-[var(--radius-lg)] bg-bg px-2.5 py-1 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-tint hover:text-fg cursor-pointer"
+                      >
+                        RESTORE SEED
+                      </button>
+                    )}
+                    {memoryDrawerOpen ? (
+                      <button
+                        type="button"
+                        onClick={() => setMemoryDrawerOpen(false)}
+                        className="rounded-[var(--radius-lg)] px-2 py-1 font-mono text-label-s uppercase text-fg-muted hover:text-fg cursor-pointer"
+                      >
+                        HIDE
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+
+                {addingRule ? (
+                  <div className="flex flex-col gap-2.5 rounded-[var(--radius-xl)] border border-divider bg-bg p-3">
+                    <div className="grid grid-cols-1 gap-2">
+                      <select
+                        value={ruleScope}
+                        onChange={(e) =>
+                          setRuleScope(
+                            e.target.value as "unit" | "building" | "equipment"
+                          )
+                        }
+                        className="h-9 rounded-[var(--radius-lg)] border border-divider bg-bg px-2.5 text-xs text-fg focus:border-[var(--divider-strong)] focus:outline-none"
+                      >
+                        <option value="building">
+                          Whole building ({activeCase.unitName})
+                        </option>
+                        <option value="unit">
+                          Only this unit ({activeCase.unitName})
+                        </option>
+                        <option value="equipment">
+                          Same equipment across units
+                        </option>
+                      </select>
+
+                    </div>
+
+                    <input
+                      type="text"
+                      value={ruleTitle}
+                      onChange={(e) => setRuleTitle(e.target.value)}
+                      placeholder="Short note title"
+                      className="h-9 rounded-[var(--radius-lg)] border border-divider bg-bg px-3 text-sm text-fg focus:border-[var(--divider-strong)] focus:outline-none"
+                    />
+
+                    <textarea
+                      rows={2}
+                      value={ruleSummary}
+                      onChange={(e) => setRuleSummary(e.target.value)}
+                      placeholder="Verified fact for operators, with where it comes from..."
+                      className="rounded-[var(--radius-lg)] border border-divider bg-bg p-2.5 text-sm text-fg focus:border-[var(--divider-strong)] focus:outline-none"
+                    />
+
+                    <div className="flex justify-end">
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={
+                          !ruleTitle.trim() || !ruleSummary.trim() || busy
+                        }
+                        onClick={() => {
+                          void postLearningAction(
+                            {
+                              action: "create_rule",
+                              unitName: activeCase.unitName,
+                              scopeType: ruleScope,
+                              title: ruleTitle.trim(),
+                              summary: ruleSummary.trim(),
+                              caseId: activeCase.id,
+                            },
+                            "Note saved for review. It is not sent to guests."
+                          );
+                          setRuleTitle("");
+                          setRuleSummary("");
+                          setAddingRule(false);
+                        }}
+                      >
+                        Save note
+                      </Button>
+                    </div>
+                  </div>
+                ) : null}
+
+                {learnedEntries.length === 0 ? (
+                  <p className="text-xs text-fg-muted">
+                    No learned notes for this scope yet. Ticket edits create proposed notes for review.
+                  </p>
+                ) : (
+                  <div className="flex flex-col gap-2">
+                    {(memoryDrawerOpen
+                      ? learnedEntries
+                      : learnedEntries.slice(0, 3)
+                    ).map((entry) => {
+                      const isEditing = editingRuleId === entry.id;
+                      return (
+                        <div
+                          key={entry.id}
+                          className={[
+                            "flex flex-col gap-1.5 rounded-[var(--radius-xl)] border border-divider bg-bg p-3",
+                            entry.status === "proposed"
+                              ? "border-l-[3px] border-l-brand"
+                              : "",
+                          ].join(" ")}
+                        >
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <Badge
+                                variant={
+                                  entry.status === "proposed"
+                                    ? "brand"
+                                    : "neutral"
+                                }
+                              >
+                                {entry.status === "proposed"
+                                  ? "PROPOSED NOTE"
+                                  : `${entry.scopeType.toUpperCase()} NOTE`}
+                              </Badge>
+                              <span className="text-xs text-fg-muted">
+                                {entry.scopeLabel}
+                              </span>
+                            </div>
+                            <span className="font-mono text-label-s uppercase tabular-nums text-fg-muted">
+                              USED {entry.hitCount}X
+                            </span>
+                          </div>
+
+                          {isEditing ? (
+                            <div className="flex flex-col gap-2 pt-1">
+                              <input
+                                type="text"
+                                value={editRuleTitle}
+                                onChange={(e) =>
+                                  setEditRuleTitle(e.target.value)
+                                }
+                                aria-label="Note title"
+                                className="h-9 rounded-[var(--radius-lg)] border border-divider bg-bg px-3 text-sm text-fg focus:border-[var(--divider-strong)] focus:outline-none"
+                              />
+                              <textarea
+                                rows={2}
+                                value={editRuleSummary}
+                                onChange={(e) =>
+                                  setEditRuleSummary(e.target.value)
+                                }
+                                aria-label="Note content"
+                                className="rounded-[var(--radius-lg)] border border-divider bg-bg p-2.5 text-xs leading-5 text-fg focus:border-[var(--divider-strong)] focus:outline-none"
+                              />
+                              <div className="flex items-center justify-end gap-1.5">
+                                <Button
+                                  variant="tertiary"
+                                  size="sm"
+                                  onClick={() => setEditingRuleId(null)}
+                                >
+                                  Cancel
+                                </Button>
+                                <Button
+                                  variant="primary"
+                                  size="sm"
+                                  disabled={
+                                    busy ||
+                                    !editRuleTitle.trim() ||
+                                    !editRuleSummary.trim()
+                                  }
+                                  onClick={() => {
+                                    void postLearningAction(
+                                      {
+                                        action: "update_entry",
+                                        entryId: entry.id,
+                                        title: editRuleTitle.trim(),
+                                        summary: editRuleSummary.trim(),
+                                      },
+                                      "Note updated and moved back to review."
+                                    );
+                                    setEditingRuleId(null);
+                                  }}
+                                >
+                                  Save
+                                </Button>
+                              </div>
+                            </div>
+                          ) : (
+                            <>
+                              <p className="text-sm font-medium text-fg">
+                                {entry.title}
+                              </p>
+                              <p className="text-xs leading-5 text-fg-subtle">
+                                {entry.summary}
+                              </p>
+                              <MemorySourceLine entry={entry} />
+
+                              <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                                <Button
+                                  variant="tertiary"
+                                  size="sm"
+                                  disabled={busy}
+                                  onClick={() => {
+                                    setEditingRuleId(entry.id);
+                                    setEditRuleTitle(entry.title);
+                                    setEditRuleSummary(entry.summary);
+                                  }}
+                                >
+                                  Edit
+                                </Button>
+                                <Button
+                                  variant="tertiary"
+                                  size="sm"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    void postLearningAction(
+                                      { action: "delete", entryId: entry.id },
+                                      "Learned note deleted."
+                                    )
+                                  }
+                                >
+                                  Delete
+                                </Button>
+                                {entry.status === "proposed" ? (
+                                  <Button
+                                    variant="primary"
+                                    size="sm"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      void postLearningAction(
+                                        {
+                                          action: "set_status",
+                                          entryId: entry.id,
+                                          status: "approved",
+                                        },
+                                        "Note approved for operator reference. It is not sent to guests."
+                                      )
+                                    }
+                                  >
+                                    Approve note
+                                  </Button>
+                                ) : (
+                                  <Button
+                                    variant="tertiary"
+                                    size="sm"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      void postLearningAction(
+                                        {
+                                          action: "set_status",
+                                          entryId: entry.id,
+                                          status: "proposed",
+                                        },
+                                        "Note moved back to review."
+                                      )
+                                    }
+                                  >
+                                    Back to review
+                                  </Button>
+                                )}
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            ) : null}
+
+            {/* Collapsible Sub-Tickets + AI Refine + Manual Add */}
+            {activeCase.planActivated ? (
+              <section className="flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <h2 className="font-display text-h3 font-normal text-fg">
                       Sub-tickets ({visibleTickets.length})
                     </h2>
-                    <span className="text-xs leading-4 text-fg-muted">
-                      Select a ticket to expand or reply.
-                    </span>
+                    {isFilteredByRole ? (
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono text-label-s uppercase text-fg-muted">
+                          {visibleTickets.length}/{activeCase.tickets.length} · {roleView}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleRoleChange("All Roles")}
+                          className="rounded-[var(--radius-pill)] bg-bg-secondary px-2 py-0.5 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-soft hover:text-fg cursor-pointer"
+                        >
+                          SHOW ALL
+                        </button>
+                      </div>
+                    ) : null}
                   </div>
-                  {visibleTickets.map((ticket) => (
-                    <CollapsibleSubTicket
-                      key={ticket.id}
-                      ticket={ticket}
-                      dispatchApproved={activeDispatchApproved}
-                      presets={
-                        presetsEnabled
-                          ? (S01_QUICK_REPLIES_BY_TEAM[ticket.team] ?? [])
-                          : []
-                      }
-                      onSetStatus={(status) =>
-                        mode === "live"
-                          ? void postLiveAction({
-                              action: "update_ticket",
-                              ticketId: ticket.id,
-                              status,
-                            })
-                          : updateTicketStatusInStore(
-                              selectedCaseId,
-                              ticket.id,
-                              status
-                            )
-                      }
-                      onSubmitReply={(internalReply) =>
-                        mode === "live"
-                          ? void postLiveAction({
-                              action: "department_reply",
-                              ticketId: ticket.id,
-                              internalReply,
-                            })
-                          : submitDepartmentReply(
-                              selectedCaseId,
-                              ticket.id,
-                              internalReply
-                            )
-                      }
-                    />
-                  ))}
-                </section>
-              ) : null}
-            </main>
+                  <Button
+                    variant="tertiary"
+                    size="sm"
+                    onClick={() => setAddingTicket((prev) => !prev)}
+                  >
+                    {addingTicket ? "Cancel" : "+ Add sub-ticket"}
+                  </Button>
+                </div>
 
-            {/* RIGHT COLUMN: GUEST STATUS OVERVIEW + LIVE CHAT & APPROVALS */}
-            <aside className="flex flex-col border-t xl:border-t-0 xl:border-l border-divider bg-bg-secondary/40">
-              {/* Compact Guest Status Strip */}
-              <div className="border-b border-divider bg-bg px-5 py-4">
+                {/* Iterative AI Prompt Bar to adjust or regenerate ticket draft */}
+                <div className="flex items-center gap-2 rounded-[var(--radius-2xl)] border border-[var(--divider-medium)] bg-bg p-1.5 pl-3 focus-within:border-[var(--divider-strong)]">
+                  <input
+                    type="text"
+                    value={refinePrompt}
+                    onChange={(e) => setRefinePrompt(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleRefineSubmit();
+                      }
+                    }}
+                    placeholder="Refine plan with prompt (e.g. move the heater ticket to Central Ops, add an owner call before the repair)..."
+                    className="flex-1 bg-transparent py-1.5 text-sm text-fg placeholder:text-fg-muted focus:outline-none"
+                  />
+                  <Button
+                    variant="tertiary"
+                    size="sm"
+                    disabled={!refinePrompt.trim() || refining}
+                    title="Runs a web search for the team only. Results are not checked and never go to the guest."
+                    onClick={() => void handleRefineSubmit(true)}
+                  >
+                    Web search (unverified)
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={!refinePrompt.trim() || refining}
+                    onClick={() => void handleRefineSubmit()}
+                  >
+                    {refining ? "Refining..." : "Refine plan"}
+                  </Button>
+                </div>
+
+                {/* Operator-only web search result: unverified, never merged */}
+                {webSearchResult ? (
+                  <Card
+                    surface="secondary"
+                    density="compact"
+                    className="flex flex-col gap-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2">
+                        <Badge variant="neutral">WEB SEARCH</Badge>
+                        <Badge variant="status" status="medium">
+                          UNVERIFIED
+                        </Badge>
+                      </div>
+                      <Button
+                        variant="tertiary"
+                        size="sm"
+                        onClick={() => setWebSearchResult(null)}
+                      >
+                        Close
+                      </Button>
+                    </div>
+                    <p className="text-xs leading-5 text-fg-muted">
+                      {webSearchResult.label ?? "Web search (unverified)"}. Web
+                      content is not checked against our data. It is not added
+                      to tickets and never sent to the guest.
+                    </p>
+                    {!webSearchResult.used ? (
+                      <p className="text-sm text-fg-subtle">
+                        No web search ran. It needs a configured search key and
+                        a longer instruction.
+                      </p>
+                    ) : (
+                      <>
+                        {webSearchResult.answer ? (
+                          <p className="text-sm leading-[21px] text-fg">
+                            {webSearchResult.answer}
+                          </p>
+                        ) : null}
+                        <ul className="flex flex-col gap-1.5">
+                          {webSearchResult.snippets.map((sn, idx) => (
+                            <li
+                              key={`${idx}-${sn.url}`}
+                              className="rounded-[var(--radius-lg)] bg-bg px-3 py-2 text-xs leading-5"
+                            >
+                              <a
+                                href={sn.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="font-medium text-fg underline"
+                              >
+                                {sn.title || sn.url}
+                              </a>
+                              <p className="mt-0.5 text-fg-subtle">
+                                {sn.content}
+                              </p>
+                            </li>
+                          ))}
+                        </ul>
+                      </>
+                    )}
+                  </Card>
+                ) : null}
+
+                {/* AI Refinement Proposal Preview (Review -> Apply or keep refining) */}
+                {proposal ? (
+                  <Card
+                    surface="secondary"
+                    density="compact"
+                    accentChanged
+                    className="flex flex-col gap-3"
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2">
+                        <Badge variant="brand">PROPOSED PLAN UPDATE</Badge>
+                        <span className="text-sm text-fg">
+                          {proposal.changeSummary}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          variant="tertiary"
+                          size="sm"
+                          onClick={() => setProposal(null)}
+                        >
+                          Discard
+                        </Button>
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          disabled={busy}
+                          onClick={() => {
+                            void postAction(
+                              {
+                                action: "replace_tickets",
+                                caseKey: activeCase.sessionId,
+                                tickets: proposal.proposedTickets,
+                              },
+                              "Proposed plan applied."
+                            );
+                            setProposal(null);
+                          }}
+                        >
+                          Apply proposal ({proposal.proposedTickets.length})
+                        </Button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col gap-1.5">
+                      {proposal.proposedTickets.map((pt) => (
+                        <div
+                          key={pt.id}
+                          className="flex items-center justify-between gap-2 rounded-[var(--radius-lg)] bg-bg px-3 py-2 text-xs"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <TrackLabel track={pt.track} />
+                            <span className="truncate font-medium text-fg">
+                              {pt.title}
+                            </span>
+                          </div>
+                          <span className="font-mono text-label-s uppercase text-fg-muted shrink-0">
+                            {pt.team} · {pt.owner}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </Card>
+                ) : null}
+
+                {/* Manual "+ Add sub-ticket" Inline Form */}
+                {addingTicket ? (
+                  <Card
+                    surface="secondary"
+                    density="compact"
+                    className="flex flex-col gap-2.5"
+                  >
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <select
+                        value={newTrack}
+                        onChange={(e) =>
+                          setNewTrack(e.target.value as TicketTrack)
+                        }
+                        className="h-9 rounded-[var(--radius-lg)] border border-divider bg-bg px-2.5 text-xs text-fg focus:border-[var(--divider-strong)] focus:outline-none"
+                      >
+                        <option value="bridge">BRIDGE</option>
+                        <option value="repair">REPAIR</option>
+                        <option value="comms">COMMS</option>
+                        <option value="internal">INTERNAL</option>
+                      </select>
+
+                      <select
+                        value={newTeam}
+                        onChange={(e) =>
+                          setNewTeam(e.target.value as ArbioTeam)
+                        }
+                        className="h-9 rounded-[var(--radius-lg)] border border-divider bg-bg px-2.5 text-xs text-fg focus:border-[var(--divider-strong)] focus:outline-none"
+                      >
+                        {ALL_TEAMS.map((tm) => (
+                          <option key={tm} value={tm}>
+                            {tm}
+                          </option>
+                        ))}
+                      </select>
+
+                      <input
+                        type="text"
+                        value={newDue}
+                        onChange={(e) => setNewDue(e.target.value)}
+                        placeholder="Due (e.g. BY 12:00)"
+                        className="h-9 rounded-[var(--radius-lg)] border border-divider bg-bg px-2.5 text-xs text-fg focus:border-[var(--divider-strong)] focus:outline-none"
+                      />
+                    </div>
+
+                    <input
+                      type="text"
+                      value={newTitle}
+                      onChange={(e) => setNewTitle(e.target.value)}
+                      placeholder="New sub-ticket title..."
+                      className="h-9 rounded-[var(--radius-lg)] border border-divider bg-bg px-3 text-sm text-fg focus:border-[var(--divider-strong)] focus:outline-none"
+                    />
+
+                    <textarea
+                      rows={2}
+                      value={newDetail}
+                      onChange={(e) => setNewDetail(e.target.value)}
+                      placeholder="Details for the assigned department..."
+                      className="rounded-[var(--radius-lg)] border border-divider bg-bg p-2.5 text-sm text-fg focus:border-[var(--divider-strong)] focus:outline-none"
+                    />
+
+                    <div className="flex items-center justify-end gap-1.5">
+                      <Button
+                        variant="tertiary"
+                        size="sm"
+                        onClick={() => setAddingTicket(false)}
+                      >
+                        Cancel
+                      </Button>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={!newTitle.trim() || busy}
+                        onClick={() => {
+                          void postAction({
+                            action: "add_ticket",
+                            caseKey: activeCase.sessionId,
+                            ticket: {
+                              title: newTitle.trim(),
+                              detail: newDetail.trim(),
+                              track: newTrack,
+                              team: newTeam,
+                              owner: DEFAULT_OWNER_BY_TEAM[newTeam],
+                              dueLabel: newDue.trim() || "TODAY",
+                            },
+                          });
+                          setNewTitle("");
+                          setNewDetail("");
+                          setAddingTicket(false);
+                        }}
+                      >
+                        Add ticket
+                      </Button>
+                    </div>
+                  </Card>
+                ) : null}
+
+                {visibleTickets.map((ticket) => (
+                  <CollapsibleSubTicket
+                    key={ticket.id}
+                    ticket={ticket}
+                    dispatchApproved={activeCase.dispatchApproved}
+                    presets={
+                      activeCase.unitName === S01_UNIT_NAME
+                        ? (S01_QUICK_REPLIES_BY_TEAM[ticket.team] ?? [])
+                        : []
+                    }
+                    onSetStatus={(status) =>
+                      void postAction({
+                        action: "update_ticket",
+                        caseKey: activeCase.sessionId,
+                        ticketId: ticket.id,
+                        status,
+                      })
+                    }
+                    onSubmitReply={(internalReply) =>
+                      void postAction(
+                        {
+                          action: "department_reply",
+                          caseKey: activeCase.sessionId,
+                          ticketId: ticket.id,
+                          internalReply,
+                        },
+                        "Update sent to Guest Communication for review."
+                      )
+                    }
+                    onEditTicket={(patch) =>
+                      void postAction(
+                        {
+                          action: "edit_ticket",
+                          caseKey: activeCase.sessionId,
+                          ticketId: ticket.id,
+                          patch,
+                        },
+                        "Sub-ticket updated. The change is saved as a proposed memory note for review."
+                      )
+                    }
+                    onDeleteTicket={() =>
+                      void postAction(
+                        {
+                          action: "delete_ticket",
+                          caseKey: activeCase.sessionId,
+                          ticketId: ticket.id,
+                        },
+                        "Sub-ticket deleted."
+                      )
+                    }
+                  />
+                ))}
+              </section>
+            ) : null}
+          </main>
+
+          {/* RIGHT COLUMN: COLLAPSIBLE CHAT HISTORY + LIVE GUEST CARD PREVIEW */}
+          {chatOpen ? (
+            <aside className="flex flex-col border-t xl:h-full xl:overflow-hidden xl:border-t-0 xl:border-l border-divider bg-bg-secondary/40">
+              <div className="shrink-0 border-b border-divider bg-bg px-5 py-3.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-display text-lead font-normal text-fg">
-                    Guest chat & status
+                    Chat history
                   </span>
-                  <Badge variant={activeProgress ? "brand" : "neutral"}>
-                    {activeProgress
-                      ? `STEP ${Math.min(activeProgress.currentStep + 1, 5)}/5`
-                      : "OPEN"}
-                  </Badge>
-                </div>
-                {activeProgress ? (
-                  <p className="mt-1 text-xs leading-4 text-fg-subtle">
-                    {GUEST_ROADMAP_STEPS[activeProgress.currentStep]}
-                  </p>
-                ) : null}
-                {activeProgress ? (
-                  <div className="mt-3 flex items-center gap-1.5">
-                    {GUEST_ROADMAP_STEPS.map((step, idx) => (
-                      <div
-                        key={step}
-                        title={step}
-                        className={[
-                          "h-1.5 flex-1 rounded-full",
-                          idx < activeProgress.currentStep
-                            ? "bg-inverse"
-                            : idx === activeProgress.currentStep
-                              ? "bg-brand border border-inverse"
-                              : "bg-bg-soft",
-                        ].join(" ")}
+                  <button
+                    type="button"
+                    onClick={handleToggleChatOpen}
+                    aria-expanded="true"
+                    aria-label="Collapse chat history"
+                    className="inline-flex min-h-9 items-center gap-1.5 rounded-[var(--radius-pill)] bg-bg-secondary px-3 font-mono text-label-s uppercase text-fg-subtle transition-colors hover:bg-bg-soft hover:text-fg cursor-pointer"
+                  >
+                    <span>HIDE</span>
+                    <svg
+                      width="10"
+                      height="10"
+                      viewBox="0 0 10 10"
+                      fill="none"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d="M3.5 2.25L6.5 5L3.5 7.75"
+                        stroke="currentColor"
+                        strokeWidth="1.4"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
                       />
-                    ))}
-                  </div>
-                ) : null}
+                    </svg>
+                  </button>
+                </div>
               </div>
 
-              {/* Pending Guest Drafts waiting for Guest Comm approval */}
-              {activePendingDrafts.length > 0 ? (
-                <div className="flex flex-col gap-2.5 border-b border-divider bg-bg-secondary p-4">
-                  {activePendingDrafts.map((draft) => (
+              {activeCase.pendingGuestUpdates.length > 0 ? (
+                <div className="flex shrink-0 max-h-[42%] flex-col gap-2.5 overflow-y-auto border-b border-divider bg-bg-secondary p-4">
+                  {activeCase.pendingGuestUpdates.map((draft) => (
                     <PendingGuestDraftItem
                       key={draft.id}
                       draft={draft}
+                      canApprove={canSendToGuest}
                       onApprove={(edited) =>
-                        mode === "live"
-                          ? void postLiveAction({
-                              action: "approve_draft",
-                              draftId: draft.id,
-                              editedText: edited,
-                            })
-                          : approveGuestUpdateDraft(
-                              selectedCaseId,
-                              draft.id,
-                              edited
-                            )
+                        void postAction(
+                          {
+                            action: "approve_draft",
+                            caseKey: activeCase.sessionId,
+                            draftId: draft.id,
+                            editedText: edited,
+                          },
+                          "Guest update approved and sent."
+                        )
                       }
                       onDismiss={() =>
-                        mode === "live"
-                          ? void postLiveAction({
-                              action: "dismiss_draft",
-                              draftId: draft.id,
-                            })
-                          : dismissGuestUpdateDraft(selectedCaseId, draft.id)
+                        void postAction(
+                          {
+                            action: "dismiss_draft",
+                            caseKey: activeCase.sessionId,
+                            draftId: draft.id,
+                          },
+                          "Draft dismissed."
+                        )
                       }
                     />
                   ))}
                 </div>
               ) : null}
 
-              {/* Scrollable Guest Chat History */}
-              <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto p-4 max-h-[520px]">
-                {activeMessages.map((m) => {
+              <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4">
+                {activeChatMessages.map((m) => {
                   const isGuest = m.role === "user";
                   return (
                     <div
@@ -1710,6 +3038,23 @@ export function CompanyInboxWorkspace({
                               : "bg-bg-secondary text-fg-subtle",
                         ].join(" ")}
                       >
+                        {m.imageDataUrl ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setLightboxImage(m.imageDataUrl ?? null)
+                            }
+                            aria-label="Open guest photo"
+                            className="mb-2 block w-full overflow-hidden rounded-[var(--radius-lg)] bg-bg-soft cursor-pointer"
+                          >
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img
+                              src={m.imageDataUrl}
+                              alt="Guest attachment"
+                              className="max-h-48 w-full object-cover"
+                            />
+                          </button>
+                        ) : null}
                         {m.text}
                       </div>
                       <span className="font-mono text-label-s uppercase tabular-nums text-fg-muted">
@@ -1722,40 +3067,128 @@ export function CompanyInboxWorkspace({
                     </div>
                   );
                 })}
+
+                {/* Live Guest Status Card mirror inside Chat history so operator feels the exact guest view */}
+                {activeGuestView ? (
+                  <div className="pt-1">
+                    <GuestProgressCard
+                      view={activeGuestView}
+                      previewOnly
+                      collapsed={operatorCardCollapsed}
+                      onToggleCollapsed={handleToggleOperatorCardCollapsed}
+                    />
+                  </div>
+                ) : null}
+
+                <div ref={chatBottomRef} className="h-1 shrink-0" />
               </div>
 
-              {/* Direct Operator Reply Box */}
-              <div className="border-t border-divider bg-bg p-3">
-                <div className="flex items-end gap-2 rounded-[var(--radius-2xl)] border border-[var(--divider-medium)] bg-bg p-1.5 pl-3 focus-within:border-[var(--divider-strong)]">
-                  <textarea
-                    ref={replyInputRef}
-                    rows={1}
-                    aria-label="Reply to guest"
-                    value={directChatInput}
-                    onChange={(e) => setDirectChatInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.shiftKey) {
-                        e.preventDefault();
-                        handleDirectSend();
-                      }
-                    }}
-                    placeholder="Reply directly to guest..."
-                    className="flex-1 resize-none bg-transparent py-1.5 text-sm text-fg placeholder:text-fg-muted focus:outline-none"
-                  />
-                  <Button
-                    variant="highlight"
-                    size="sm"
-                    disabled={!directChatInput.trim() || busy}
-                    onClick={handleDirectSend}
-                  >
-                    Send
-                  </Button>
-                </div>
+              <div className="shrink-0 border-t border-divider bg-bg p-3">
+                {canSendToGuest ? (
+                  <div className="flex items-end gap-2 rounded-[var(--radius-2xl)] border border-[var(--divider-medium)] bg-bg p-1.5 pl-3 focus-within:border-[var(--divider-strong)]">
+                    <textarea
+                      rows={1}
+                      value={directChatInput}
+                      onChange={(e) => setDirectChatInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.shiftKey) {
+                          e.preventDefault();
+                          void handleDirectSend();
+                        }
+                      }}
+                      placeholder="Reply directly to guest..."
+                      className="flex-1 resize-none bg-transparent py-1.5 text-sm text-fg placeholder:text-fg-muted focus:outline-none"
+                    />
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={!directChatInput.trim() || busy}
+                      onClick={() => void handleDirectSend()}
+                    >
+                      Send
+                    </Button>
+                  </div>
+                ) : (
+                  <p className="py-1.5 text-center font-mono text-label-s uppercase text-fg-muted">
+                    GC SENDS REPLIES
+                  </p>
+                )}
               </div>
             </aside>
+          ) : (
+            <aside className="flex border-t xl:h-full xl:flex-col xl:items-center xl:border-t-0 xl:border-l border-divider bg-bg">
+              <button
+                type="button"
+                onClick={handleToggleChatOpen}
+                aria-expanded="false"
+                aria-label="Expand chat history"
+                title="Expand chat history"
+                className="flex w-full items-center justify-between gap-2 px-5 py-3.5 text-left transition-colors hover:bg-bg-tint xl:h-full xl:w-full xl:flex-col xl:justify-start xl:px-0 xl:py-4 cursor-pointer"
+              >
+                <span className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-bg-secondary text-fg">
+                  <svg
+                    width="10"
+                    height="10"
+                    viewBox="0 0 10 10"
+                    fill="none"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M6.5 2.25L3.5 5L6.5 7.75"
+                      stroke="currentColor"
+                      strokeWidth="1.4"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                </span>
+
+                {activeCase.pendingGuestUpdates.length > 0 ? (
+                  <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-brand px-1.5 font-mono text-label-s text-[var(--text-on-brand)]">
+                    {activeCase.pendingGuestUpdates.length}
+                  </span>
+                ) : null}
+
+                <span className="font-mono text-label-s uppercase text-fg-muted xl:[writing-mode:vertical-rl] xl:rotate-180">
+                  CHAT HISTORY ({activeCase.messages.length})
+                </span>
+              </button>
+            </aside>
+          )}
+        </div>
+      ) : null}
+
+      {lightboxImage ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Expanded guest attachment"
+          className="fixed inset-0 z-50 flex flex-col bg-[var(--color-overlay)] p-6"
+          onClick={() => setLightboxImage(null)}
+        >
+          <div className="flex justify-end">
+            <button
+              ref={lightboxCloseRef}
+              type="button"
+              onClick={() => setLightboxImage(null)}
+              className="min-h-10 rounded-[var(--radius-pill)] bg-bg px-4 font-mono text-label-s uppercase text-fg cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
+            >
+              CLOSE
+            </button>
           </div>
-        )}
-      </div>
+          <div
+            className="flex min-h-0 flex-1 items-center justify-center py-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={lightboxImage}
+              alt="Expanded guest attachment"
+              className="max-h-full max-w-full rounded-[var(--radius-card)] bg-bg object-contain"
+            />
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

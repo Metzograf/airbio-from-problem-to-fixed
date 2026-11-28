@@ -18,10 +18,17 @@ export type ProblemPatternId =
   | "building_utility_outage"
   | "connectivity_outage"
   | "health_or_relocation"
+  /** Something in the flat is broken (HOW_WE_WORK 7), not heating or wifi. */
+  | "appliance_or_fixture_issue"
   /** Safe default: triage by Guest Communication, no specific repair plan. */
   | "general_triage";
 
-export type TicketTrack = "bridge" | "repair";
+/**
+ * `bridge` and `repair` are the two guest-relevant tracks. `comms` (guest
+ * updates) and `internal` (owner, compensation, approvals) never reach the
+ * guest card.
+ */
+export type TicketTrack = "bridge" | "repair" | "comms" | "internal";
 export type TicketStatus =
   | "queued"
   | "in_progress"
@@ -56,6 +63,29 @@ export interface ParallelTicket {
    * reach the guest card and it does not count towards "all bridge work done".
    */
   internalOnly?: boolean;
+  /**
+   * Explicit guest visibility. `false` keeps the ticket off every guest view.
+   * When missing, `isGuestVisibleTicket` decides (internalOnly, track, team).
+   */
+  guestVisible?: boolean;
+  /** Minutes after dispatch for an internal due time. Only set from data-backed times. */
+  dueOffsetMin?: number;
+  /** ISO timestamp computed from `dueOffsetMin` (operator countdown only). */
+  dueAt?: string;
+  /** Confirmed, data-backed time for the guest (for example "Today 16:00"). Never an estimate. */
+  windowLabel?: string;
+  /** Short guest-facing noun phrase. Must contain only facts from data/. */
+  guestText?: string;
+  /** Concrete action the guest can take right now, from data/ only. */
+  guestAction?: string;
+  /** True when this ticket is a contingency (for example a replacement flat check). */
+  isPlanB?: boolean;
+  /**
+   * Guest-facing Plan B line. Only set once the option is actually held
+   * (HOW_WE_WORK 10.4) and approved by Guest Communication; the playbooks
+   * never set it.
+   */
+  planBText?: string;
 }
 
 export interface GuestProgressState {
@@ -425,8 +455,18 @@ export function detectPatternForCase(
     }
     return "heating_unit_failure";
   }
+  if (APPLIANCE_RE.test(text)) {
+    return "appliance_or_fixture_issue";
+  }
   return "general_triage";
 }
+
+/**
+ * Something in the flat is broken (HOW_WE_WORK 7). Word boundaries so that
+ * "flight" or "delight" do not match "light".
+ */
+const APPLIANCE_RE =
+  /\b(waschmaschine|washing machine|washer|spülmaschine|geschirrspüler|dishwasher|trockner|dryer|lampe|lamp|licht|light|lights|herd|ofen|oven|stove|kühlschrank|fridge|refrigerator|fernseher|tv|steckdose|socket|sicherung|fuse|kaffeemaschine|coffee machine)\b/i;
 
 // ---------------------------------------------------------------------------
 // Blueprints
@@ -470,6 +510,8 @@ export function createPatternBlueprint(
       return connectivityBlueprint(ctx);
     case "health_or_relocation":
       return relocationBlueprint(ctx);
+    case "appliance_or_fixture_issue":
+      return applianceBlueprint(ctx);
     default:
       return triageBlueprint(ctx);
   }
@@ -527,6 +569,8 @@ function heatingBlueprint(ctx: BlueprintContext): PatternBlueprint {
     {
       id: "tkt-bridge-backup",
       track: "bridge",
+      // Contingency check only; nothing is held yet, so no planBText.
+      isPlanB: true,
       team: "Central Ops",
       owner: CENTRAL.centralOps,
       title: "Check replacement availability in HOW_WE_WORK 10.3 order",
@@ -556,7 +600,7 @@ function heatingBlueprint(ctx: BlueprintContext): PatternBlueprint {
     },
     {
       id: "tkt-repair-owner",
-      track: "repair",
+      track: "internal",
       team: "Property Management",
       owner: staff.pmOnCall,
       title: "Call the owner before the repair (Lindenhof Grundbesitz GmbH, Frau Weiß)",
@@ -568,10 +612,13 @@ function heatingBlueprint(ctx: BlueprintContext): PatternBlueprint {
         "Open conflict to surface, not hide: if the owner cannot be reached today, HOW_WE_WORK has no rule for weekend consent. Property Management must decide and document it: book today with the weekend surcharge without written consent, or wait for the normal-rate slot with a family in a cold flat. Never share owner delays with the guest.",
       guestMilestoneEffect: "Internal follow-up only (hidden from guest)",
       internalOnly: true,
+      guestVisible: false,
     },
     {
       id: "tkt-bridge-updates",
-      track: "bridge",
+      track: "comms",
+      // Guest-update routine: operator-only, the guest sees the updates themselves.
+      guestVisible: false,
       team: "Guest Communication",
       owner: CENTRAL.guestCommunication,
       title: "One voice to the guest, confirmed times only",
@@ -585,7 +632,7 @@ function heatingBlueprint(ctx: BlueprintContext): PatternBlueprint {
     },
     {
       id: "tkt-bridge-compensation",
-      track: "bridge",
+      track: "internal",
       team: "Guest Communication",
       owner: CENTRAL.guestCommunication,
       title: "Compensation decision once the fix or move is set",
@@ -595,6 +642,7 @@ function heatingBlueprint(ctx: BlueprintContext): PatternBlueprint {
       rule: COMPENSATION_RULE,
       guestMilestoneEffect: "Internal review (hidden until confirmed)",
       internalOnly: true,
+      guestVisible: false,
     },
   ];
 
@@ -752,7 +800,9 @@ function buildingBlueprint(ctx: BlueprintContext): PatternBlueprint {
     },
     {
       id: "tkt-bldg-updates",
-      track: "bridge",
+      track: "comms",
+      // Guest-update routine: operator-only, the guest sees the updates themselves.
+      guestVisible: false,
       team: "Guest Communication",
       owner: CENTRAL.guestCommunication,
       title: "First message within 5 minutes, updates at least every 30 minutes",
@@ -766,7 +816,7 @@ function buildingBlueprint(ctx: BlueprintContext): PatternBlueprint {
     },
     {
       id: "tkt-bldg-compensation",
-      track: "bridge",
+      track: "internal",
       team: "Guest Communication",
       owner: CENTRAL.guestCommunication,
       title: "Compensation decision once the restore time is known",
@@ -776,6 +826,7 @@ function buildingBlueprint(ctx: BlueprintContext): PatternBlueprint {
       rule: COMPENSATION_RULE,
       guestMilestoneEffect: "Internal review (hidden until confirmed)",
       internalOnly: true,
+      guestVisible: false,
     },
   ];
 
@@ -899,7 +950,7 @@ function connectivityBlueprint(ctx: BlueprintContext): PatternBlueprint {
     },
     {
       id: "tkt-wifi-compensation",
-      track: "bridge",
+      track: "internal",
       team: "Guest Communication",
       owner: CENTRAL.guestCommunication,
       title: "Offer compensation within the limits",
@@ -909,6 +960,7 @@ function connectivityBlueprint(ctx: BlueprintContext): PatternBlueprint {
       rule: `HOW_WE_WORK 8.5 · ${COMPENSATION_RULE}`,
       guestMilestoneEffect: "Internal review (hidden until confirmed)",
       internalOnly: true,
+      guestVisible: false,
     },
   ];
 
@@ -1017,6 +1069,8 @@ function relocationBlueprint(ctx: BlueprintContext): PatternBlueprint {
     {
       id: "tkt-gen-bridge",
       track: "bridge",
+      // Contingency check only; nothing is held yet, so no planBText.
+      isPlanB: true,
       team: "Central Ops",
       owner: CENTRAL.centralOps,
       title: "Check replacement availability in HOW_WE_WORK 10.3 order",
@@ -1042,7 +1096,9 @@ function relocationBlueprint(ctx: BlueprintContext): PatternBlueprint {
     },
     {
       id: "tkt-gen-updates",
-      track: "bridge",
+      track: "comms",
+      // Guest-update routine: operator-only, the guest sees the updates themselves.
+      guestVisible: false,
       team: "Guest Communication",
       owner: CENTRAL.guestCommunication,
       title: "One voice to the guest, never wait without a time",
@@ -1056,7 +1112,7 @@ function relocationBlueprint(ctx: BlueprintContext): PatternBlueprint {
     },
     {
       id: "tkt-gen-ge",
-      track: "bridge",
+      track: "internal",
       team: "Guest Experience",
       owner: CENTRAL.guestExperience,
       title: "Compensation review above Guest Communication limits",
@@ -1068,6 +1124,7 @@ function relocationBlueprint(ctx: BlueprintContext): PatternBlueprint {
         "Guest Experience works Mon to Fri; on the weekend Guest Communication decides within its limits.",
       guestMilestoneEffect: "Internal review (hidden until confirmed)",
       internalOnly: true,
+      guestVisible: false,
     },
   ];
 
@@ -1111,6 +1168,118 @@ function relocationBlueprint(ctx: BlueprintContext): PatternBlueprint {
     },
     // No timeline replay: the S03 / S11 events in SITUATIONS.md are guest and
     // owner messages, not operational outcomes the plan could react to safely.
+    operationalEvents: [],
+  };
+}
+
+/**
+ * Something in the flat is broken that is not heating or wifi (HOW_WE_WORK 7).
+ * City-based staff from people.json, no times: a time is only shared once the
+ * technician has confirmed it (HOW_WE_WORK 7, What often goes wrong:
+ * technicians should not promise guests dates or money).
+ */
+function applianceBlueprint(ctx: BlueprintContext): PatternBlueprint {
+  const { guestFirstName, unitName, staff } = ctx;
+  const patternLabel = "Apartment Repair Plan";
+
+  const initialTickets: ParallelTicket[] = [
+    {
+      id: "tkt-app-remote",
+      track: "bridge",
+      team: "Guest Communication",
+      owner: CENTRAL.guestCommunication,
+      title: "Try a remote fix with the guest first",
+      detail:
+        "Guest Communication first tries to fix it remotely with the guest and writes down what it tried (7.1). Use only the unit's own knowledge entries and amenity notes; do not guess a workaround.",
+      status: "in_progress",
+      dueLabel: "AT ONCE",
+      rule: "HOW_WE_WORK 7.1",
+      internalNote: CENTRAL.guestCommunicationNote,
+      guestMilestoneEffect: "Quick checks done with you",
+    },
+    {
+      id: "tkt-app-repair",
+      track: "repair",
+      team: "Property Management",
+      owner: staff.pmOnCall,
+      title: `Create the repair job for ${unitName}`,
+      detail:
+        "Repair job with the closest standard type, a short description, photos, a priority and a due date (7.2). Property Management decides whether to fix, postpone or replace within budget (7.3). Announce every visit; nobody enters if the guest says no (7.4). On weekends there are few technicians, so non urgent repairs wait until Monday.",
+      status: "in_progress",
+      dueLabel: "WITHIN 2 H",
+      rule: "HOW_WE_WORK 7.2, 7.3, 7.4",
+      internalNote: `${staff.pmOnCallNote} ${staff.technicianNote} Over budget or a change to the flat: owner consent first (7.5).`,
+      guestMilestoneEffect: "Repair visit being arranged",
+    },
+    {
+      id: "tkt-app-updates",
+      track: "comms",
+      // Guest-update routine: operator-only, the guest sees the updates themselves.
+      guestVisible: false,
+      team: "Guest Communication",
+      owner: CENTRAL.guestCommunication,
+      title: "One voice to the guest, confirmed times only",
+      detail:
+        "Share a visit time only once the technician has confirmed it. The case closes only when the fix is confirmed and the guest has been told.",
+      status: "in_progress",
+      dueLabel: "ONGOING",
+      rule: "HOW_WE_WORK 7.4, 7.6 · Rules that hold for most cases (When a case is done)",
+      internalNote: CENTRAL.guestCommunicationNote,
+      guestMilestoneEffect: "Live updates on your status card",
+    },
+    {
+      id: "tkt-app-compensation",
+      track: "internal",
+      team: "Guest Communication",
+      owner: CENTRAL.guestCommunication,
+      title: "Compensation decision once the fix is set",
+      detail: COMPENSATION_DETAIL,
+      status: "queued",
+      dueLabel: "AFTER FIX PATH",
+      rule: COMPENSATION_RULE,
+      guestMilestoneEffect: "Internal review (hidden until confirmed)",
+      internalOnly: true,
+      guestVisible: false,
+    },
+  ];
+
+  return {
+    patternId: "appliance_or_fixture_issue",
+    patternLabel,
+    scope: "unit",
+    severity: ctx.known?.severity ?? "high",
+    humanIntroMessage: `Hi ${guestFirstName}, this is Lena from the Arbio team. Thank you for the details. I have passed the repair to our local team, and I will come back to you with a confirmed time for any visit. Nobody will enter the apartment without your go-ahead.`,
+    initialTickets,
+    initialProgress: {
+      patternId: "appliance_or_fixture_issue",
+      patternLabel,
+      currentStep: 0,
+      nowCardEyebrow: "What we are doing right now",
+      nowCardBody:
+        "Our local team has your details and is arranging the repair. We will share a time only once it is confirmed.",
+      guestStatusLine: "Your repair request is with our local team.",
+      guestActiveSteps: [
+        {
+          id: "gs-app-remote",
+          label: "Quick checks with you",
+          state: "active",
+          timeWindow: "CHECKING NOW",
+        },
+        {
+          id: "gs-app-repair",
+          label: "Repair visit being arranged",
+          state: "active",
+          timeWindow: "CONFIRMING TIME",
+        },
+        {
+          id: "gs-app-confirm",
+          label: "Resolved and confirmed with you",
+          state: "upcoming",
+        },
+      ],
+      awaitingGuestConfirmation: false,
+      updateCount: 1,
+    },
     operationalEvents: [],
   };
 }
@@ -1457,12 +1626,24 @@ export function applyOperationalEvent(
   return { tickets: nextTickets, progress: nextProgress };
 }
 
-function isInternalTicket(ticket: ParallelTicket): boolean {
+/**
+ * Internal tickets (owner, compensation, approvals, guest-update routine)
+ * never change the guest card and never appear in a guest view.
+ */
+export function isInternalTicket(ticket: ParallelTicket): boolean {
   return (
     ticket.internalOnly === true ||
+    ticket.guestVisible === false ||
+    ticket.track === "internal" ||
+    ticket.track === "comms" ||
     ticket.id === "tkt-repair-owner" ||
     ticket.team === "Guest Experience"
   );
+}
+
+/** True when a ticket may be summarised on a guest view (never its internal fields). */
+export function isGuestVisibleTicket(ticket: ParallelTicket): boolean {
+  return !isInternalTicket(ticket);
 }
 
 /**
