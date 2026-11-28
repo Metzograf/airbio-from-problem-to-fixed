@@ -1,0 +1,29 @@
+@import "./tokens.generated.css";
+
+:root {
+  /* Bind next/font variables into the generated typography tokens */
+  --font-display: var(--font-inter-tight), "Inter Tight", "Neue Haas Grotesk Display Pro", system-ui, sans-serif;
+  --font-sans: var(--font-inter), "Inter", system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), "JetBrains Mono", "ABC Monument Grotesk Mono", ui-monospace, monospace;
+
+  /* Derived semantic tokens from DESIGN.md primitives (zero raw hex) */
+  --divider-medium: color-mix(in srgb, var(--color-dark-100) 20%, transparent);
+  --divider-emphasis: color-mix(in srgb, var(--color-dark-100) 30%, transparent);
+  --text-disabled: color-mix(in srgb, var(--color-dark-100) 35%, var(--color-light-100));
+  --color-overlay: color-mix(in srgb, var(--color-dark-100) 70%, transparent);
+  --status-medium-bg: var(--bg-secondary);
+  --status-medium-fg: var(--text-default);
+  --status-low-bg: var(--bg-secondary);
+  --status-low-fg: var(--text-muted);
+  --status-new-bg: var(--bg-highlight);
+  --status-new-fg: var(--text-on-brand);
+}
+
+html,
+body {
+  background-color: var(--bg-default);
+  color: var(--text-default);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}

@@ -1,0 +1,92 @@
+/*
+ * GENERATED FILE — DO NOT EDIT DIRECTLY.
+ * Source: DESIGN.md (section 8. Code)
+ * Regenerate with: npm run tokens
+ */
+
+@import "tailwindcss";
+
+:root {
+  /* Primitive */
+  --color-brand: #ddf299;
+  --color-dark-100: #121212; --color-dark-80: #161616; --color-dark-60: #212121; --color-dark-40: #2c2c2c;
+  --color-light-100: #ffffff; --color-light-80: #f3f3f3; --color-light-60: #e2e2e2; --color-light-20: #939393;
+  --color-dark-alpha-10: rgba(18,18,18,.10); --color-dark-alpha-4: rgba(18,18,18,.04);
+
+  /* Semantik Light */
+  --bg-default: var(--color-light-100);
+  --bg-secondary: var(--color-light-80);
+  --bg-raised: var(--color-light-80);
+  --bg-soft: var(--color-light-60);
+  --bg-tint: var(--color-dark-alpha-4);
+  --bg-inverse: var(--color-dark-100);
+  --bg-highlight: var(--color-brand);
+  --text-default: var(--color-dark-100);
+  --text-subtle: color-mix(in srgb, var(--color-dark-100) 60%, var(--color-light-100));
+  --text-muted: var(--color-light-20);
+  --text-inverse: var(--color-light-100);
+  --text-on-brand: var(--color-dark-100);
+  --divider-subtle: var(--color-dark-alpha-10);
+  --divider-strong: color-mix(in srgb, var(--color-dark-100) 40%, transparent);
+
+  /* Status [abgeleitet] */
+  --status-urgent-bg: #fde8e6; --status-urgent-fg: #b42318;
+  --status-high-bg: #fff1db;   --status-high-fg: #b54708;
+  --status-done-bg: #e8f5e0;   --status-done-fg: #2e7d32;
+
+  /* Typo */
+  --font-display: "Inter Tight", "Neue Haas Grotesk Display Pro", system-ui, sans-serif;
+  --font-sans: "Inter", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "ABC Monument Grotesk Mono", ui-monospace, monospace;
+
+  /* Form */
+  --radius-md: 6px; --radius-lg: 8px; --radius-portal: 10px; --radius-xl: 12px;
+  --radius-2xl: 16px; --radius-card: 20px; --radius-3xl: 24px; --radius-pill: 9999px;
+  --ease: cubic-bezier(.4,0,.2,1); --duration: 150ms;
+}
+
+[data-theme="dark"] {
+  --bg-default: var(--color-dark-100);
+  --bg-secondary: var(--color-dark-60);
+  --bg-raised: var(--color-dark-80);
+  --bg-soft: var(--color-dark-40);
+  --bg-tint: color-mix(in srgb, var(--color-light-100) 5%, transparent);
+  --bg-inverse: var(--color-light-100);
+  --text-default: var(--color-light-100);
+  --text-subtle: var(--color-light-20);
+  --text-muted: var(--color-light-60);
+  --text-inverse: var(--color-dark-100);
+  --divider-subtle: color-mix(in srgb, var(--color-light-100) 15%, transparent);
+  --divider-strong: color-mix(in srgb, var(--color-light-100) 40%, transparent);
+}
+
+/* Tailwind v4: in app/globals.css nach den Variablen oben */
+@theme inline {
+  --color-bg: var(--bg-default);
+  --color-bg-secondary: var(--bg-secondary);
+  --color-bg-raised: var(--bg-raised);
+  --color-bg-soft: var(--bg-soft);
+  --color-bg-tint: var(--bg-tint);
+  --color-inverse: var(--bg-inverse);
+  --color-brand: var(--bg-highlight);
+  --color-fg: var(--text-default);
+  --color-fg-subtle: var(--text-subtle);
+  --color-fg-muted: var(--text-muted);
+  --color-fg-inverse: var(--text-inverse);
+  --color-divider: var(--divider-subtle);
+  --font-display: var(--font-display);
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
+  --radius-lg: var(--radius-lg);
+  --radius-xl: var(--radius-xl);
+  --radius-card: var(--radius-card);
+  --text-display-xl: 2.75rem; --text-display-xl--line-height: 1;
+  --text-display-l: 2.5rem;   --text-display-l--line-height: .94;
+  --text-h1: 2rem;            --text-h1--line-height: 1.3;
+  --text-h2: 1.5rem;          --text-h2--line-height: 1.2;
+  --text-h3: 1.25rem;         --text-h3--line-height: 1.1;
+  --text-lead: 1.125rem;      --text-lead--line-height: 1.4;
+  --text-label-l: .875rem;    --text-label-l--line-height: 1.43;
+  --text-label-m: .75rem;     --text-label-m--line-height: 1;
+  --text-label-s: .6875rem;   --text-label-s--line-height: 1;
+}
