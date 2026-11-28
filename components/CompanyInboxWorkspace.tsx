@@ -6,7 +6,6 @@ import {
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
 } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -21,7 +20,10 @@ import {
   approveAllTicketsDispatch,
   approveGuestUpdateDraft,
   dismissGuestUpdateDraft,
+  appendTeamGuestMessage,
   getCaseStoreState,
+  markInterpretationPending,
+  markInterpretationUnavailable,
   recordCaseInterpretation,
   submitDepartmentReply,
   updateTicketStatusInStore,
@@ -334,64 +336,60 @@ function PendingGuestDraftItem({
 /* Case interpretation (/api/interpret)                                */
 /* ------------------------------------------------------------------ */
 
+/** What the interpretation panel shows while no interpretation is stored. */
 type InterpretFetchState =
   | { state: "loading" }
   | { state: "unavailable"; reason: string | null }
   | { state: "error"; reason: string | null };
 
 /**
- * Request state per case as a small subscribable store (same pattern as
- * lib/case-store.ts). It lives at module level, so it survives client-side
- * navigation between /guest and /company, and every mounted instance reads it
- * through useSyncExternalStore. A request that settles after its component
- * unmounted still updates whichever instance is mounted now, so "loading"
- * cannot get stuck. It also stops the auto-request firing twice per case.
- * A full page reload clears it (and lib/case-store), so the next visit to a
- * case triggers a new /api/interpret call.
+ * Request status lives in lib/case-store (`interpretationStatus`), shared by
+ * /guest and /company: `markInterpretationPending` dedupes, so a request the
+ * guest view started shows as loading here and is not sent twice. Case-store
+ * has no field for why a request failed, so this display-only map keeps that
+ * detail. It is written before `markInterpretationUnavailable` emits, so the
+ * re-render reads it. Requests started by the guest view have no detail and
+ * show the generic unavailable text.
+ * Everything is in memory: a full page reload starts at "idle" again, so the
+ * next visit to a case triggers a new /api/interpret call.
  */
-const interpretFetchCache = new Map<string, InterpretFetchState>();
-const interpretFetchListeners = new Set<() => void>();
+const interpretFailureDetail = new Map<
+  string,
+  { state: "unavailable" | "error"; reason: string | null }
+>();
 
-function setInterpretFetchState(
+/** Abort a hanging model call so the case does not stay "pending". */
+const INTERPRET_TIMEOUT_MS = 45_000;
+
+function failInterpretation(
   caseId: string,
-  next: InterpretFetchState | null
+  state: "unavailable" | "error",
+  reason: string | null
 ): void {
-  if (next) interpretFetchCache.set(caseId, next);
-  else interpretFetchCache.delete(caseId);
-  for (const listener of interpretFetchListeners) listener();
-}
-
-function subscribeInterpretFetch(listener: () => void): () => void {
-  interpretFetchListeners.add(listener);
-  return () => {
-    interpretFetchListeners.delete(listener);
-  };
-}
-
-function useInterpretFetchState(
-  caseId: string
-): InterpretFetchState | undefined {
-  return useSyncExternalStore(
-    subscribeInterpretFetch,
-    () => interpretFetchCache.get(caseId),
-    () => undefined
-  );
+  interpretFailureDetail.set(caseId, { state, reason });
+  markInterpretationUnavailable(caseId);
 }
 
 /**
- * Calls /api/interpret for one case. Module-level on purpose: it writes to
- * lib/case-store and the store above, never to component state.
+ * Calls /api/interpret for one case. Module-level on purpose: it writes only
+ * to lib/case-store (and the detail map), never to component state, so a
+ * request that settles after its component unmounted still updates the view
+ * that is mounted now. Every started request ends in
+ * `recordCaseInterpretation` or `markInterpretationUnavailable`.
  */
 async function requestInterpretation(
   caseId: string,
   history: ConversationMessage[]
 ): Promise<void> {
-  if (interpretFetchCache.get(caseId)?.state === "loading") return;
-  setInterpretFetchState(caseId, { state: "loading" });
+  if (!markInterpretationPending(caseId)) return;
+  interpretFailureDetail.delete(caseId);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), INTERPRET_TIMEOUT_MS);
   try {
     const res = await fetch("/api/interpret", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
       body: JSON.stringify({
         caseId,
         messages: history.map((m) => ({
@@ -412,23 +410,26 @@ async function requestInterpretation(
     const result = readInterpretPayload(payload, caseId);
     if (result.kind === "ok") {
       recordCaseInterpretation(caseId, result.interpretation, result.source);
-      setInterpretFetchState(caseId, null);
     } else if (
       res.ok ||
       (payload as { available?: unknown } | null)?.available === false
     ) {
-      setInterpretFetchState(caseId, {
-        state: "unavailable",
-        reason: result.reason,
-      });
+      failInterpretation(caseId, "unavailable", result.reason);
     } else {
-      setInterpretFetchState(caseId, {
-        state: "error",
-        reason: result.reason ?? `Request failed with status ${res.status}.`,
-      });
+      failInterpretation(
+        caseId,
+        "error",
+        result.reason ?? `Request failed with status ${res.status}.`
+      );
     }
   } catch {
-    setInterpretFetchState(caseId, { state: "error", reason: null });
+    failInterpretation(
+      caseId,
+      "error",
+      controller.signal.aborted ? "The request timed out." : null
+    );
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
@@ -880,6 +881,10 @@ export function CompanyInboxWorkspace({
   const [liveCase, setLiveCase] = useState<LiveCaseState | null>(null);
   const [busy, setBusy] = useState(false);
   const [directChatInput, setDirectChatInput] = useState("");
+  const [liveNotice, setLiveNotice] = useState<{
+    label: string;
+    text: string;
+  } | null>(null);
   const [predefinedLocalMsgs, setPredefinedLocalMsgs] = useState<
     Array<{ id: string; role: "user" | "assistant" | "team"; text: string; timestamp: string }>
   >(() =>
@@ -908,7 +913,24 @@ export function CompanyInboxWorkspace({
   // Case interpretation request state (predefined mode only; the live case
   // from /demo has no case id in data/ to interpret against).
   const replyInputRef = useRef<HTMLTextAreaElement | null>(null);
-  const interpretFetchState = useInterpretFetchState(selectedCaseId);
+  const interpretationStatus = storedPre.interpretationStatus ?? "idle";
+  const interpretFetchState: InterpretFetchState | undefined =
+    interpretationStatus === "pending"
+      ? { state: "loading" }
+      : interpretationStatus === "unavailable"
+        ? (interpretFailureDetail.get(selectedCaseId) ?? {
+            state: "unavailable",
+            reason: null,
+          })
+        : undefined;
+
+  // A new request (possibly started by /guest) makes an older failure detail
+  // stale, so it is dropped once the case is pending again.
+  useEffect(() => {
+    if (interpretationStatus === "pending") {
+      interpretFailureDetail.delete(selectedCaseId);
+    }
+  }, [interpretationStatus, selectedCaseId]);
 
   // Interpret the selected case once per session if nothing is stored yet.
   // The guest view stores an interpretation after handover; this covers cases
@@ -916,9 +938,17 @@ export function CompanyInboxWorkspace({
   useEffect(() => {
     if (mode !== "predefined") return;
     if (storedPre.interpretation) return;
-    if (interpretFetchCache.has(selectedCaseId)) return;
+    // Only from "idle": pending is running (maybe started by /guest), and
+    // unavailable waits for an explicit "Try again".
+    if (interpretationStatus !== "idle") return;
     void requestInterpretation(selectedCaseId, initialPredefinedMessages);
-  }, [mode, selectedCaseId, storedPre.interpretation, initialPredefinedMessages]);
+  }, [
+    mode,
+    selectedCaseId,
+    storedPre.interpretation,
+    interpretationStatus,
+    initialPredefinedMessages,
+  ]);
 
   function handleUseInterpretationDraft(text: string) {
     setDirectChatInput(text);
@@ -1107,14 +1137,78 @@ export function CompanyInboxWorkspace({
     if (mode === "live") {
       void postLiveAction({ action: "send_team_message", text: trimmed });
     } else {
-      const now = new Intl.DateTimeFormat("en-GB", {
+      // Stored in lib/case-store, so the /guest view renders it as a team
+      // message. The company chat shows it from the same store entry
+      // (approvedGuestMessages), so it is not added locally as well.
+      appendTeamGuestMessage(selectedCaseId, trimmed, nextSimulatedTime());
+    }
+  }
+
+  /**
+   * Time for a team reply in predefined mode, on the simulated day: one
+   * minute after the latest message of 28.11. known here, so the guest chat
+   * keeps its order. Wall-clock time only when the case has no message that
+   * day.
+   */
+  function nextSimulatedTime(): string {
+    const times = [
+      ...initialPredefinedMessages
+        .filter((m) => m.date.startsWith("2026-11-28"))
+        .map((m) => m.date.slice(11, 16)),
+      ...storedPre.approvedGuestMessages.map((m) => m.time),
+    ].filter((t) => /^\d{2}:\d{2}$/.test(t));
+    if (times.length === 0) {
+      return new Intl.DateTimeFormat("en-GB", {
         hour: "2-digit",
         minute: "2-digit",
       }).format(new Date());
-      setPredefinedLocalMsgs((prev) => [
-        ...prev,
-        { id: `op-${Date.now()}`, role: "team", text: trimmed, timestamp: now },
-      ]);
+    }
+    const latest = times.sort().at(-1) as string;
+    const total = Math.min(
+      Number(latest.slice(0, 2)) * 60 + Number(latest.slice(3, 5)) + 1,
+      23 * 60 + 59
+    );
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${pad(Math.floor(total / 60))}:${pad(total % 60)}`;
+  }
+
+  /**
+   * Guarded live reset: sends the version this view last saw. If /demo or
+   * another tab changed the case since, the server answers 409; nothing is
+   * reset, a calm notice explains it, and the latest version is loaded.
+   */
+  async function handleLiveReset() {
+    if (!liveCase) return;
+    setBusy(true);
+    setLiveNotice(null);
+    try {
+      const res = await fetch("/api/live-cases", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "reset",
+          ifUpdatedAt: liveCase.updatedAt,
+        }),
+      });
+      if (res.status === 409) {
+        setLiveNotice({
+          label: "CASE CHANGED",
+          text: "The case changed since you loaded it. The latest version is shown now. Reset again if you still want to clear it.",
+        });
+        await fetchLive();
+        return;
+      }
+      if (res.ok) {
+        const data = (await res.json()) as { liveCase: LiveCaseState | null };
+        setLiveCase(data.liveCase);
+      }
+    } catch {
+      setLiveNotice({
+        label: "RESET FAILED",
+        text: "The reset did not go through. Please try again.",
+      });
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -1291,12 +1385,35 @@ export function CompanyInboxWorkspace({
               variant="tertiary"
               size="sm"
               disabled={busy}
-              onClick={() => void postLiveAction({ action: "reset" })}
+              onClick={() => void handleLiveReset()}
             >
               Reset live
             </Button>
           ) : null}
         </div>
+
+        {mode === "live" && liveNotice ? (
+          <div
+            role="status"
+            className="flex items-start justify-between gap-3 border-b border-divider bg-bg-secondary px-6 py-2.5"
+          >
+            <div className="flex min-w-0 flex-col gap-1">
+              <span className="font-mono text-label-s uppercase text-fg-muted">
+                {liveNotice.label}
+              </span>
+              <p className="text-sm leading-[20px] text-fg-subtle">
+                {liveNotice.text}
+              </p>
+            </div>
+            <Button
+              variant="tertiary"
+              size="sm"
+              onClick={() => setLiveNotice(null)}
+            >
+              Dismiss
+            </Button>
+          </div>
+        ) : null}
 
         {bucket === "archived" ? (
           <main className="flex flex-1 items-center justify-center p-8">

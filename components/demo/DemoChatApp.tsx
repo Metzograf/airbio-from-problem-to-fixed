@@ -115,6 +115,9 @@ export function DemoChatApp({
   const [quickDrawerOpen, setQuickDrawerOpen] = useState(showQuickPrompts);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const seenTeamMsgIdsRef = useRef<Set<string>>(new Set());
+  // Last live-case version seen by the poll. Sent as `ifUpdatedAt` on reset,
+  // so a reset does not wipe changes the team made in /company meanwhile.
+  const liveUpdatedAtRef = useRef<string | null>(null);
 
   // Poll /api/live-cases every 2s so replies approved in /company arrive live in /demo.
   // The effect only depends on whether a conversation exists, so the interval
@@ -130,6 +133,7 @@ export function DemoChatApp({
         if (!res.ok || !active) return;
         const data = (await res.json()) as {
           liveCase?: {
+            updatedAt?: string;
             approvedTeamMessages?: Array<{
               id: string;
               text: string;
@@ -137,6 +141,7 @@ export function DemoChatApp({
             }>;
           } | null;
         };
+        liveUpdatedAtRef.current = data.liveCase?.updatedAt ?? null;
         const approved = data.liveCase?.approvedTeamMessages ?? [];
         const fresh = approved.filter(
           (m) => !seenTeamMsgIdsRef.current.has(m.id)
@@ -570,18 +575,46 @@ export function DemoChatApp({
     setWizardPendingOptionId(null);
   };
 
-  const handleResetChat = () => {
+  const handleResetChat = async () => {
+    // Guarded reset: with a known version the server answers 409 if the team
+    // changed the case since the last poll. Then nothing is cleared here and
+    // a calm notice explains why; the next tap uses the fresh version.
+    const ifUpdatedAt = liveUpdatedAtRef.current;
+    try {
+      const res = await fetch("/api/live-cases", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          ifUpdatedAt ? { action: "reset", ifUpdatedAt } : { action: "reset" }
+        ),
+      });
+      if (res.status === 409) {
+        try {
+          const data = (await res.json()) as {
+            liveCase?: { updatedAt?: string } | null;
+          };
+          liveUpdatedAtRef.current = data.liveCase?.updatedAt ?? null;
+        } catch {
+          liveUpdatedAtRef.current = null;
+        }
+        setBanner({
+          tone: "info",
+          label: "CASE CHANGED",
+          message:
+            "This case changed a moment ago. Tap New chat again to clear it.",
+        });
+        return;
+      }
+    } catch {
+      // Network error: clear locally as before.
+    }
+    liveUpdatedAtRef.current = null;
     if (recorderRef.current) {
       void recorderRef.current.cancel().catch(() => {});
       recorderRef.current = null;
     }
     setMessages([]);
     seenTeamMsgIdsRef.current.clear();
-    void fetch("/api/live-cases", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "reset" }),
-    }).catch(() => {});
     setInputText("");
     setPendingImage(null);
     setActiveWizard(null);
@@ -624,7 +657,7 @@ export function DemoChatApp({
           {messages.length > 0 ? (
             <button
               type="button"
-              onClick={handleResetChat}
+              onClick={() => void handleResetChat()}
               className="min-h-11 min-w-11 shrink-0 rounded-[var(--radius-pill)] bg-bg-secondary px-3.5 font-mono text-label-s uppercase text-fg-subtle transition-colors duration-[var(--duration)] hover:bg-bg-soft hover:text-fg"
             >
               NEW CHAT

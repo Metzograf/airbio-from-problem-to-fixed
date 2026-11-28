@@ -13,6 +13,8 @@ import {
   clearCaseStore,
   confirmGuestResolution,
   dispatchOperationalEvent,
+  markInterpretationPending,
+  markInterpretationUnavailable,
   recordCaseInterpretation,
   recordHandoverEvent,
   useCaseStore,
@@ -126,12 +128,21 @@ function formatStayDates(arrival: string, departure: string): string {
   return `${fmt(arrival)} – ${fmt(departure)}`;
 }
 
+/** Sender for team messages from /company. No internal team names for guests. */
+const TEAM_SENDER = "Arbio team";
+
+/** Abort a hanging background interpretation so the case does not stay pending. */
+const INTERPRET_TIMEOUT_MS = 45_000;
+
 function mapSenderAndVariant(msg: ConversationMessage): {
   variant: "guest" | "ai" | "team";
   sender: string;
 } {
   if (msg.sentBy === null) {
     return { variant: "guest", sender: "You" };
+  }
+  if (msg.sentBy === TEAM_SENDER) {
+    return { variant: "team", sender: TEAM_SENDER };
   }
   if (
     msg.isAutomation ||
@@ -196,22 +207,8 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
           },
         },
         { kind: "roadmap_card", id: "restored-roadmap" },
-        ...storedCase.approvedGuestMessages.map((m) => ({
-          kind: "message" as const,
-          id: m.id,
-          message: {
-            id: m.id,
-            conversationId: bundle.reservation.resourceId,
-            body: m.text,
-            isIncoming: false,
-            isSeen: true,
-            status: "sent",
-            communicationType: bundle.reservation.channelName,
-            isAutomation: false,
-            date: `2026-11-28T${m.time}:00+01:00`,
-            sentBy: "Lena Hartmann",
-          },
-        })),
+        // Team messages from /company (approvedGuestMessages) are added by
+        // the effect below, the single path that also prevents duplicates.
       ];
     }
     return base;
@@ -235,6 +232,45 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
   const [roadmapExpanded, setRoadmapExpanded] = useState(false);
 
   const listEndRef = useRef<HTMLDivElement | null>(null);
+
+  // Team messages sent or approved in /company (predefined mode) live in
+  // lib/case-store. Append each one to the chat once, keyed by its store id,
+  // on mount and whenever the store changes.
+  useEffect(() => {
+    const approved = storedCase.approvedGuestMessages;
+    if (approved.length === 0) return;
+    setFeed((prev) => {
+      const ids = new Set(prev.map((item) => item.id));
+      const missing = approved.filter((m) => !ids.has(m.id));
+      if (missing.length === 0) return prev;
+      return [
+        ...prev,
+        ...missing.map((m) => ({
+          kind: "message" as const,
+          id: m.id,
+          message: {
+            id: m.id,
+            conversationId: bundle.reservation.resourceId,
+            body: m.text,
+            isIncoming: false,
+            isSeen: true,
+            status: "sent",
+            communicationType: bundle.reservation.channelName,
+            isAutomation: false,
+            date: /^\d{2}:\d{2}$/.test(m.time)
+              ? `2026-11-28T${m.time}:00+01:00`
+              : bundle.startClockIso,
+            sentBy: TEAM_SENDER,
+          },
+        })),
+      ];
+    });
+  }, [
+    storedCase.approvedGuestMessages,
+    bundle.reservation.resourceId,
+    bundle.reservation.channelName,
+    bundle.startClockIso,
+  ]);
 
   useEffect(() => {
     listEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -296,46 +332,57 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
 
     setIsPending(false);
 
-    // Run /api/interpret in background with full history for Company View
-    fetch("/api/interpret", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        caseId: bundle.caseId,
-        messages: [...fullHistory, lenaMsg],
-      }),
-    })
-      .then((r) => (r.ok ? (r.json() as Promise<unknown>) : null))
-      .then((raw) => {
-        // Record only a real interpretation for this case. An unavailable
-        // response (`available: false`, e.g. no model key for this case)
-        // leaves the store empty; the company view shows a neutral
-        // unavailable state for it. The S01 fixture is never stored for
-        // another case.
-        if (!raw || typeof raw !== "object") return;
-        const result = raw as Record<string, unknown>;
-        if (
-          result.available === false ||
-          result.source === "unavailable" ||
-          !result.interpretation ||
-          typeof result.interpretation !== "object"
-        ) {
-          return;
-        }
-        if (typeof result.caseId === "string" && result.caseId !== bundle.caseId) {
-          return;
-        }
-        const source = result.source === "gemini" ? "gemini" : "fixture";
-        if (source === "fixture" && bundle.caseId !== "S01") return;
-        recordCaseInterpretation(
-          bundle.caseId,
-          result.interpretation as CaseInterpretation,
-          source
-        );
-      })
-      .catch((err) => {
-        console.warn("[guest-view] Background /api/interpret failed:", err);
+    // Run /api/interpret in the background for the company view. Status is
+    // shared through lib/case-store: if /company already started or finished
+    // a request for this case, markInterpretationPending returns false and no
+    // second call is made. Every started request ends in
+    // recordCaseInterpretation or markInterpretationUnavailable (including
+    // unavailable responses, errors and the timeout abort).
+    void runBackgroundInterpretation([...fullHistory, lenaMsg]);
+  }
+
+  async function runBackgroundInterpretation(history: ConversationMessage[]) {
+    const caseId = bundle.caseId;
+    if (!markInterpretationPending(caseId)) return;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), INTERPRET_TIMEOUT_MS);
+    try {
+      const res = await fetch("/api/interpret", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({ caseId, messages: history }),
       });
+      const raw: unknown = res.ok ? await res.json() : null;
+      // Record only a real interpretation for this case. An unavailable
+      // response (`available: false`, e.g. no model key for this case) marks
+      // the case unavailable; the company view shows its neutral state. The
+      // S01 fixture is never stored for another case.
+      const result =
+        raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+      const usable =
+        result !== null &&
+        result.available !== false &&
+        result.source !== "unavailable" &&
+        Boolean(result.interpretation) &&
+        typeof result.interpretation === "object" &&
+        (typeof result.caseId !== "string" || result.caseId === caseId);
+      const source = result?.source === "gemini" ? "gemini" : "fixture";
+      if (!usable || (source === "fixture" && caseId !== "S01")) {
+        markInterpretationUnavailable(caseId);
+        return;
+      }
+      recordCaseInterpretation(
+        caseId,
+        result.interpretation as CaseInterpretation,
+        source
+      );
+    } catch (err) {
+      console.warn("[guest-view] Background /api/interpret failed:", err);
+      markInterpretationUnavailable(caseId);
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   async function sendGuestMessage(
