@@ -27,6 +27,17 @@ export function toSafeSingleLine(text: string, maxChars: number): string {
   return flat.length > maxChars ? `${flat.slice(0, maxChars - 1)}\u2026` : flat;
 }
 
+/**
+ * ISO 8601 date or date-time, e.g. "2026-11-28" or "2026-11-28T09:04:00+01:00".
+ * Anything else in a client-supplied `date` field is dropped from the prompt.
+ */
+const ISO_DATE_TIME =
+  /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+
+export function isIsoDateTime(value: unknown): value is string {
+  return typeof value === "string" && ISO_DATE_TIME.test(value.trim());
+}
+
 export interface TranscriptInput {
   date: string;
   isIncoming: boolean;
@@ -51,8 +62,8 @@ export function formatTranscript(
         : m.sentBy
           ? toSafeSingleLine(m.sentBy, MAX_SENDER_CHARS)
           : defaultSender;
-      const date = toSafeSingleLine(m.date, 40);
-      return `[${date}] ${who}: ${toSafeSingleLine(m.body, MAX_PROMPT_MESSAGE_CHARS)}`;
+      const date = isIsoDateTime(m.date) ? `[${m.date.trim()}] ` : "";
+      return `${date}${who}: ${toSafeSingleLine(m.body, MAX_PROMPT_MESSAGE_CHARS)}`;
     })
     .join("\n");
 }

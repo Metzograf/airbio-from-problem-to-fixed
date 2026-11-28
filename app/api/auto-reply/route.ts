@@ -15,8 +15,10 @@ import {
 import {
   FIX_FAILED_KEYWORDS,
   classifyGuardReason,
+  containsAccessCode,
   containsAnyKeyword,
   containsKeyword,
+  extractAccessCodes,
   type GuardReason,
 } from "@/lib/keyword-match";
 import {
@@ -203,29 +205,12 @@ function buildUserPrompt(
   ].join("\n");
 }
 
-/**
- * Access codes that appear next to the word "code" (or PIN, key box) in the
- * linked knowledge or the chat, e.g. a building door code or a key box code.
- */
+/** Access codes in the linked knowledge or the chat (see extractAccessCodes). */
 function collectAccessCodes(bundle: GuestCaseBundle, history: HistoryMessage[]): string[] {
-  const texts = [
+  return extractAccessCodes([
     ...bundle.knowledge.map((k) => k.latestRevision.bodyMarkdown),
     ...history.map((m) => m.body),
-  ];
-  const codes = new Set<string>();
-  const keyword = /\b(?:code|pin|key ?box|keybox|schlüsselbox)\b/i;
-  for (const text of texts) {
-    for (const line of text.split("\n")) {
-      const hit = keyword.exec(line);
-      if (!hit) continue;
-      for (const m of line.slice(hit.index).matchAll(/\d{3,}#?/g)) {
-        // "Code November 2026: 4471#": a bare year is not a code.
-        if (/^20\d\d$/.test(m[0])) continue;
-        codes.add(m[0].replace(/#$/, ""));
-      }
-    }
-  }
-  return [...codes];
+  ]);
 }
 
 /**
@@ -239,9 +224,7 @@ function guardModelReply(
   history: HistoryMessage[]
 ): AutoReplyObject {
   if (!reply.reply) return reply;
-  const codeHit = collectAccessCodes(bundle, history).find((code) =>
-    new RegExp(`(?<!\\d)${code}(?!\\d)`).test(reply.reply)
-  );
+  const codeHit = containsAccessCode(reply.reply, collectAccessCodes(bundle, history));
   const termHit = loadInternalTermsForGuestReplies().find((term) =>
     containsKeyword(reply.reply, term)
   );

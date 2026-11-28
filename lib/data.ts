@@ -599,28 +599,82 @@ export function loadPeopleOnDutySaturday(city: string = "Berlin"): PersonOnDuty[
 }
 
 /**
- * Names and phone numbers of owners and technicians. A guest-facing reply
- * that contains one of them is not sent (auto-reply leak guard).
+ * Surnames that are also everyday German words ("weiß" = "I know" / white,
+ * "Reiter" = tab / rider, "Sommer" = summer). They are only blocked as
+ * "Frau X" / "Herr X" or as the full name, never as a bare token.
+ */
+const SURNAMES_THAT_ARE_WORDS = new Set(["weiß", "weiss", "reiter", "sommer"]);
+/** Generic words in company names that must not be blocked on their own. */
+const GENERIC_COMPANY_WORDS = new Set(["haustechnik", "installateur", "berlin", "wien", "gmbh", "und", "co"]);
+
+/**
+ * Names and phone numbers a guest-facing reply must not contain (auto-reply
+ * leak guard). From people.json: owners, technicians and Property Management
+ * staff (full names, phones, bare surnames that are not everyday words).
+ * From knowledge entries and operational notes: building management names
+ * ("HV Brandl", "Hausverwaltung Pichler", "Hr Sommer"), "Frau/Herr X"
+ * mentions, and phone numbers (e.g. a building emergency line).
  */
 export function loadInternalTermsForGuestReplies(): string[] {
   const people = readJsonFile<PersonRecord[]>("people.json");
+  const teamNameById = new Map(
+    people.filter((p) => p.type === "Team").map((t) => [t._id, t.name])
+  );
   const terms = new Set<string>();
+  const addSurname = (surname: string | undefined) => {
+    if (!surname || surname.length < 4) return;
+    const lower = surname.toLowerCase();
+    if (SURNAMES_THAT_ARE_WORDS.has(lower) || GENERIC_COMPANY_WORDS.has(lower)) return;
+    terms.add(surname);
+  };
+
   for (const p of people) {
-    if (p.type !== "Owner" && p.type !== "Technician") continue;
+    const team = p.parent ? teamNameById.get(p.parent) : undefined;
+    const isPropertyManager =
+      p.type === "Employee" && (team === "property_management_de" || team === "property_management_at");
+    if (p.type !== "Owner" && p.type !== "Technician" && !isPropertyManager) continue;
+
     terms.add(p.name);
     for (const c of p.contacts ?? []) {
       if (c.type === "phone" && c.value) terms.add(c.value);
     }
-    if (p.type === "Owner" && !/\b(GmbH|AG|KG|Ltd)\b/.test(p.name)) {
+
+    const isCompany = /\b(GmbH|AG|KG|Ltd|& Co)\b/.test(p.name);
+    if (p.type === "Technician") {
+      for (const word of p.name.split(/\s+/)) addSurname(word);
+    } else if (!isCompany) {
       const surname = p.name.trim().split(/\s+/).pop();
       if (surname) {
         terms.add(`Herr ${surname}`);
         terms.add(`Frau ${surname}`);
+        addSurname(surname);
       }
     }
     const contact = /Contact person ((?:Frau|Herr) [\p{L}-]+)/u.exec(p.description ?? "");
     if (contact) terms.add(contact[1]);
   }
+
+  // Names and numbers mentioned in internal-facing texts.
+  const texts: string[] = readJsonFile<KnowledgeEntry[]>("knowledge.json").map(
+    (k) => k.latestRevision.bodyMarkdown
+  );
+  for (const record of [
+    ...readJsonFile<PropertyLayerRecord[]>("properties.json"),
+    ...readJsonFile<UnitRecord[]>("units.json"),
+  ]) {
+    if (record.operationalInfo?.notes) texts.push(record.operationalInfo.notes);
+  }
+  for (const text of texts) {
+    for (const m of text.matchAll(/\b(?:HV|Hausverwaltung|Hr|Herr|Fr|Frau)\.?\s+\p{Lu}[\p{L}-]+/gu)) {
+      terms.add(m[0]);
+      const surname = m[0].split(/\s+/).pop();
+      if (/^(HV|Hausverwaltung)/.test(m[0])) addSurname(surname);
+    }
+    for (const m of text.matchAll(/(?:\+\d{1,3}[ -]?)?\(?\d{2,5}\)?(?:[ -]\d{2,}){1,4}/g)) {
+      if (m[0].replace(/\D/g, "").length >= 8) terms.add(m[0].trim());
+    }
+  }
+
   return [...terms];
 }
 
