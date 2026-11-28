@@ -1,0 +1,83 @@
+[
+  {
+    "match": ["worked for some time", "f.28 again", "worked briefly", "cold again", "didn't help", "did not help", "came back", "still cold", "not enough"],
+    "response": {
+      "reply": "Thank you for trying. I have passed this on to my colleagues, they will get back to you shortly.",
+      "handover": true,
+      "handoverReason": "fix_failed",
+      "sources": ["kne-0c2424dac83b"]
+    }
+  },
+  {
+    "match": ["f.28", "f28", "no heating", "boiler", "hot water"],
+    "response": {
+      "reply": "Good morning Anna, I am sorry to hear that. The boiler can be reset: press the round reset button with the flame symbol for about 3 seconds and wait 2 minutes. Please let me know if it starts again.",
+      "handover": false,
+      "handoverReason": null,
+      "sources": ["kne-0c2424dac83b"]
+    }
+  },
+  {
+    "match": ["travel cot", "baby cot", "cot", "crib"],
+    "response": {
+      "reply": "Hi Anna, the travel cot is in the cupboard in the hallway. Please let me know if you need anything else.",
+      "handover": false,
+      "handoverReason": null,
+      "sources": ["reservation.operationalData.guestNotes", "unit.profile"]
+    }
+  },
+  {
+    "match": ["wifi", "wi-fi", "password", "internet"],
+    "response": {
+      "reply": "Hi Anna, the wifi network is Lindenhof-31 and the password is Dachboden-3376. The router is on the gallery floor next to the stairs.",
+      "handover": false,
+      "handoverReason": null,
+      "sources": ["unit.profile.wifiDetails"]
+    }
+  },
+  {
+    "match": ["check-out", "checkout", "check out"],
+    "response": {
+      "reply": "Hi Anna, check-out is until 11:00. There are no keys to return as your door code stops working automatically at check-out, and you can leave your trash in the courtyard bins.",
+      "handover": false,
+      "handoverReason": null,
+      "sources": ["property.houseRules.checkOutTime"]
+    }
+  },
+  {
+    "match": ["parking", "car", "park"],
+    "response": {
+      "reply": "Hi Anna, there is no parking on site at Lindenhof. Street parking is available in paid zone Parkzone 50 from Monday to Saturday, 09:00 to 20:00.",
+      "handover": false,
+      "handoverReason": null,
+      "sources": ["property.accessInfo.parking"]
+    }
+  },
+  {
+    "match": ["trash", "garbage", "bins", "rubbish"],
+    "response": {
+      "reply": "Hi Anna, the trash bins are in the courtyard on the right side. Yellow is for packaging, blue for paper, brown for food waste, and black for residual waste.",
+      "handover": false,
+      "handoverReason": null,
+      "sources": ["kne-c8bca49063ac"]
+    }
+  },
+  {
+    "match": ["luggage", "bags", "suitcase", "storage"],
+    "response": {
+      "reply": "Hi Anna, there is no luggage storage in the building. The nearest options are the lockers at Hauptbahnhof or Bags and More on Kastanienallee, open 09:00 to 20:00.",
+      "handover": false,
+      "handoverReason": null,
+      "sources": ["kne-c8bca49063ac"]
+    }
+  },
+  {
+    "match": ["refund", "money back", "compensation", "hotel"],
+    "response": {
+      "reply": "Thank you for your message, Anna. I have passed this on to my colleagues, they will get back to you shortly.",
+      "handover": true,
+      "handoverReason": "compensation",
+      "sources": []
+    }
+  }
+]

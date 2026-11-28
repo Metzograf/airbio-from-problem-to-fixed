@@ -1,0 +1,258 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import type {
+  WizardCompletedItem,
+  WizardStepPayload,
+} from "@/lib/demo-wizards";
+import {
+  CompletedWizardSummary,
+  InlineWizardCard,
+} from "@/components/demo/InlineWizardCard";
+
+export interface DemoChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  imageDataUrl?: string;
+  sources?: string[];
+  handover?: boolean;
+  timestamp: string;
+  wizardCompletedSummary?: WizardCompletedItem[] | null;
+}
+
+interface MessageThreadProps {
+  messages: DemoChatMessage[];
+  propertyLabel: string;
+  activeWizard: WizardStepPayload | null;
+  wizardPendingOptionId: string | null;
+  canWizardGoBack: boolean;
+  isLoading: boolean;
+  onSelectWizardOption: (optionId: string) => void;
+  onWizardBack: () => void;
+  onWizardSkip: () => void;
+}
+
+const HIDDEN_META_SOURCES = new Set([
+  "HOW_WE_WORK",
+  "What the automatic replies answer",
+]);
+
+export function MessageThread({
+  messages,
+  propertyLabel,
+  activeWizard,
+  wizardPendingOptionId,
+  canWizardGoBack,
+  isLoading,
+  onSelectWizardOption,
+  onWizardBack,
+  onWizardSkip,
+}: MessageThreadProps) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const [isNearBottom, setIsNearBottom] = useState(true);
+  const [lightboxImage, setLightboxImage] = useState<string | null>(null);
+
+  const scrollToBottom = (behavior: ScrollBehavior = "smooth") => {
+    bottomRef.current?.scrollIntoView({ behavior, block: "end" });
+  };
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setIsNearBottom(distanceFromBottom <= 80);
+  };
+
+  useEffect(() => {
+    if (isNearBottom) {
+      scrollToBottom("smooth");
+    }
+  }, [messages.length, activeWizard?.stepId, isLoading, isNearBottom]);
+
+  return (
+    <div className="relative flex min-h-0 flex-1 flex-col">
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        role="log"
+        aria-live="polite"
+        aria-label="Conversation messages"
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-6"
+      >
+        <div className="mx-auto flex min-h-full w-full max-w-xl flex-col gap-4">
+          {/* Calm Editorial Welcome State when thread is empty */}
+          {messages.length === 0 && !isLoading ? (
+            <div className="my-auto flex flex-col items-start py-10">
+              <span className="inline-flex items-center gap-2 rounded-[var(--radius-pill)] bg-bg-secondary px-3 py-1 font-mono text-label-s uppercase text-fg-subtle">
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 rounded-full bg-brand border border-inverse"
+                />
+                {propertyLabel}
+              </span>
+              <h1 className="mt-5 font-display text-h1 font-normal tracking-tight text-fg">
+                How can we help?
+              </h1>
+              <p className="mt-2.5 max-w-[30ch] text-[15px] leading-[1.5] text-fg-subtle">
+                Write a message, share a photo, or speak in English or German.
+              </p>
+            </div>
+          ) : null}
+
+          {messages.map((msg) => {
+            const isUser = msg.role === "user";
+            const visibleSources = (msg.sources ?? []).filter(
+              (s) => !HIDDEN_META_SOURCES.has(s)
+            );
+
+            return (
+              <div
+                key={msg.id}
+                className={[
+                  "flex min-w-0 flex-col gap-1.5",
+                  isUser ? "items-end" : "items-start",
+                ].join(" ")}
+              >
+                <div
+                  className={[
+                    "min-w-0 max-w-[85%] break-words rounded-[var(--radius-card)] px-4 py-3 text-[15px] leading-[1.5]",
+                    isUser
+                      ? "rounded-br-[var(--radius-md)] bg-inverse text-fg-inverse"
+                      : "rounded-bl-[var(--radius-md)] bg-bg-secondary text-fg",
+                  ].join(" ")}
+                >
+                  {msg.imageDataUrl ? (
+                    <button
+                      type="button"
+                      onClick={() => setLightboxImage(msg.imageDataUrl ?? null)}
+                      aria-label="Open attached photo"
+                      className="mb-2.5 block w-full overflow-hidden rounded-[var(--radius-xl)] bg-bg-soft text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
+                    >
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={msg.imageDataUrl}
+                        alt="Guest attachment"
+                        className="max-h-64 w-full object-cover"
+                      />
+                    </button>
+                  ) : null}
+
+                  {msg.text ? (
+                    <p className="whitespace-pre-wrap break-words">{msg.text}</p>
+                  ) : null}
+
+                  {!isUser &&
+                  msg.wizardCompletedSummary &&
+                  msg.wizardCompletedSummary.length > 0 ? (
+                    <CompletedWizardSummary items={msg.wizardCompletedSummary} />
+                  ) : null}
+
+                  {!isUser && (msg.handover || visibleSources.length > 0) ? (
+                    <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-divider pt-2.5">
+                      {msg.handover ? (
+                        <span className="inline-flex items-center gap-1.5 rounded-[var(--radius-pill)] bg-brand px-2.5 py-1 font-mono text-label-s uppercase text-[var(--text-on-brand)]">
+                          TEAM NOTIFIED
+                        </span>
+                      ) : null}
+                      {visibleSources.slice(0, 2).map((src) => (
+                        <span
+                          key={src}
+                          className="inline-block max-w-full truncate rounded-[var(--radius-pill)] bg-bg px-2.5 py-1 font-mono text-label-s uppercase text-fg-muted"
+                        >
+                          {src}
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+
+                <span className="px-1 font-mono text-label-s uppercase tabular-nums text-fg-muted">
+                  {isUser ? msg.timestamp : `ARBIO · ${msg.timestamp}`}
+                </span>
+              </div>
+            );
+          })}
+
+          {activeWizard ? (
+            <div className="w-full">
+              <InlineWizardCard
+                wizard={activeWizard}
+                disabled={isLoading}
+                canGoBack={canWizardGoBack}
+                selectedOptionId={wizardPendingOptionId}
+                onSelectOption={onSelectWizardOption}
+                onBack={onWizardBack}
+                onSkip={onWizardSkip}
+              />
+            </div>
+          ) : null}
+
+          {isLoading ? (
+            <div className="flex flex-col items-start gap-1">
+              <div
+                role="status"
+                aria-live="polite"
+                aria-label="Arbio is replying"
+                className="inline-flex items-center gap-1.5 rounded-[var(--radius-card)] rounded-bl-[var(--radius-md)] bg-bg-secondary px-4 py-3.5"
+              >
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-fg-muted" />
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-fg-muted [animation-delay:150ms]" />
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-fg-muted [animation-delay:300ms]" />
+              </div>
+            </div>
+          ) : null}
+
+          <div ref={bottomRef} className="h-1 shrink-0" />
+        </div>
+      </div>
+
+      {!isNearBottom ? (
+        <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center px-4">
+          <button
+            type="button"
+            onClick={() => {
+              setIsNearBottom(true);
+              scrollToBottom("smooth");
+            }}
+            className="pointer-events-auto min-h-11 rounded-[var(--radius-pill)] bg-inverse px-4 font-mono text-label-s uppercase text-fg-inverse transition-opacity hover:opacity-90"
+          >
+            LATEST
+          </button>
+        </div>
+      ) : null}
+
+      {lightboxImage ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Expanded attachment"
+          className="fixed inset-0 z-50 flex flex-col bg-[var(--color-overlay)] p-4"
+          onClick={() => setLightboxImage(null)}
+        >
+          <div className="flex justify-end pt-[env(safe-area-inset-top)]">
+            <button
+              type="button"
+              onClick={() => setLightboxImage(null)}
+              className="min-h-11 min-w-11 rounded-[var(--radius-pill)] bg-bg px-4 font-mono text-label-s uppercase text-fg"
+            >
+              CLOSE
+            </button>
+          </div>
+          <div
+            className="flex min-h-0 flex-1 items-center justify-center py-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={lightboxImage}
+              alt="Expanded guest attachment"
+              className="max-h-full max-w-full rounded-[var(--radius-card)] bg-bg object-contain"
+            />
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}

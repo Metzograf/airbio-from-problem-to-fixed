@@ -75,3 +75,35 @@ export const InterpretResponseSchema = z.object({
 });
 
 export type InterpretResponse = z.infer<typeof InterpretResponseSchema>;
+
+export const HandoverReasonSchema = z.enum([
+  "no_knowledge",
+  "fix_failed",
+  "safety",
+  "guest_asks_for_human",
+  "compensation",
+]);
+
+export type HandoverReason = z.infer<typeof HandoverReasonSchema>;
+
+export const AutoReplyObjectSchema = z.object({
+  reply: z
+    .string()
+    .describe(
+      "Plain English reply to the guest (2-4 sentences, warm, first name, no markdown, no emojis). Empty string if assistant stays silent after prior handover."
+    ),
+  handover: z
+    .boolean()
+    .describe("True when handing over to the Arbio team or staying silent after prior handover."),
+  handoverReason: HandoverReasonSchema.nullable().describe(
+    "Reason for handover, or null if handover is false or assistant is staying silent."
+  ),
+  sources: z
+    .array(z.string())
+    .describe(
+      "IDs of the knowledge entries (e.g. kne-0c2424dac83b) or unit fields (e.g. unit.profile.wifiDetails) used."
+    ),
+});
+
+export type AutoReplyObject = z.infer<typeof AutoReplyObjectSchema>;
+

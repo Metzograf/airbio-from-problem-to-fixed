@@ -3,7 +3,7 @@ import path from "node:path";
 import { NextResponse } from "next/server";
 import { generateObject } from "ai";
 import { google } from "@ai-sdk/google";
-import { loadS01Context } from "@/lib/data";
+import { loadCaseContextForInterpret } from "@/lib/data";
 import {
   CaseInterpretationSchema,
   type CaseInterpretation,
@@ -40,10 +40,20 @@ function buildSystemPrompt(): string {
   ].join("\n");
 }
 
-function buildUserPrompt(): string {
-  const ctx = loadS01Context();
+interface HistoryInputMessage {
+  date: string;
+  isIncoming: boolean;
+  sentBy: string | null;
+  body: string;
+}
 
-  const transcript = ctx.conversation.messages
+function buildUserPrompt(caseId: string, overrideHistory?: HistoryInputMessage[]): string {
+  const ctx = loadCaseContextForInterpret(caseId);
+  const historyList = overrideHistory && overrideHistory.length > 0
+    ? overrideHistory
+    : ctx.conversation.messages;
+
+  const transcript = historyList
     .map((m) => {
       const who = m.isIncoming
         ? `GUEST (${ctx.reservation.guest.fullName})`
@@ -138,7 +148,23 @@ function buildUserPrompt(): string {
   ].join("\n");
 }
 
-export async function POST() {
+export async function POST(request: Request) {
+  let caseId = "S01";
+  let overrideHistory: HistoryInputMessage[] | undefined;
+
+  if (request) {
+    try {
+      const body = (await request.json()) as {
+        caseId?: string;
+        messages?: HistoryInputMessage[];
+      };
+      if (body?.caseId) caseId = body.caseId;
+      if (Array.isArray(body?.messages)) overrideHistory = body.messages;
+    } catch {
+      // Empty body is valid (defaults to S01)
+    }
+  }
+
   const modelId = process.env.GEMINI_MODEL || "gemini-2.5-flash";
   const useFixture = process.env.USE_FIXTURE === "1";
 
@@ -167,7 +193,7 @@ export async function POST() {
       model: google(modelId),
       schema: CaseInterpretationSchema,
       system: buildSystemPrompt(),
-      prompt: buildUserPrompt(),
+      prompt: buildUserPrompt(caseId, overrideHistory),
       temperature: 0.2,
     });
 

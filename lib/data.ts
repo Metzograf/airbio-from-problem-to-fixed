@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 export const FIXED_NOW_ISO = "2026-11-28T10:00:00+01:00";
+export const SIMULATION_START_ISO = "2026-11-28T08:00:00+01:00";
 export const S01_RESERVATION_ID = "rsv-3eeb36b503f1";
 export const S01_UNIT_ID = "unt-a80ad179fd0b";
 
@@ -257,6 +258,56 @@ export interface PersonOnDuty {
   dutyWindow: "now" | "later_today" | "on_call" | "emergency_surcharge";
 }
 
+export interface SituationEvent {
+  at: string;
+  kind: string;
+  by: string;
+  text: string;
+  refs?: {
+    reservationResourceId?: string;
+    unitResourceId?: string;
+  };
+}
+
+export interface SituationRecord {
+  id: string;
+  title: string;
+  whatIsGoingOn: string;
+  refs: {
+    unitResourceIds?: string[];
+    reservationResourceIds?: string[];
+  };
+  whatCanStillHappen: SituationEvent[];
+}
+
+export interface CaseSummary {
+  id: string;
+  title: string;
+  unitName: string;
+  guestName: string;
+  channelName: string;
+}
+
+export interface UpcomingGuestMessage {
+  id: string;
+  at: string;
+  text: string;
+  source: "conversation" | "situation";
+}
+
+export interface GuestCaseBundle {
+  caseId: string;
+  title: string;
+  whatIsGoingOn: string;
+  startClockIso: string;
+  reservation: Reservation;
+  unit: ResolvedUnit;
+  initialMessages: ConversationMessage[];
+  upcomingGuestMessages: UpcomingGuestMessage[];
+  allGuestMessagesFromEmpty: UpcomingGuestMessage[];
+  knowledge: KnowledgeEntry[];
+}
+
 export interface S01CaseContext {
   now: string;
   reservation: Reservation;
@@ -374,10 +425,6 @@ export function loadUnitRepairs(unitId: string = S01_UNIT_ID): {
   return { openRepairs, recentRepairs };
 }
 
-/**
- * Returns people and external partners available on Saturday 28 Nov 2026
- * for the target city (defaults to Berlin for S01).
- */
 export function loadPeopleOnDutySaturday(city: string = "Berlin"): PersonOnDuty[] {
   const people = readJsonFile<PersonRecord[]>("people.json");
   const teamById = new Map<string, string>();
@@ -405,7 +452,6 @@ export function loadPeopleOnDutySaturday(city: string = "Berlin"): PersonOnDuty[
 
     const lower = avail.toLowerCase();
 
-    // Exclude people explicitly weekday-only or off on weekends
     const isWeekdayOnly =
       lower === "weekdays" ||
       lower === "mon to fri" ||
@@ -480,12 +526,162 @@ export function loadHowWeWorkSections(): {
   };
 }
 
-export function loadS01Context(): S01CaseContext {
-  const reservation = loadReservation(S01_RESERVATION_ID);
-  const unit = loadUnitWithInheritance(S01_UNIT_ID);
-  const conversation = loadConversation(S01_RESERVATION_ID);
+// --- Multi-Case Situation Loaders ---
+
+export function listCasesWithConversations(): CaseSummary[] {
+  const situations = readJsonFile<SituationRecord[]>("situations.json");
+  const conversations = readJsonFile<Conversation[]>("conversations.json");
+  const reservations = readJsonFile<Reservation[]>("reservations.json");
+
+  const convByRsv = new Map(conversations.map((c) => [c.reservationResourceId, c]));
+  const rsvById = new Map(reservations.map((r) => [r.resourceId, r]));
+
+  const summaries: CaseSummary[] = [];
+
+  for (const s of situations) {
+    const rsvIds = s.refs?.reservationResourceIds ?? [];
+    const matchedRsvId = rsvIds.find((id) => convByRsv.has(id));
+    if (!matchedRsvId) continue;
+
+    const rsv = rsvById.get(matchedRsvId);
+    if (!rsv) continue;
+
+    summaries.push({
+      id: s.id,
+      title: s.title,
+      unitName: rsv.listingName,
+      guestName: rsv.guest.fullName,
+      channelName: rsv.channelName,
+    });
+  }
+
+  return summaries;
+}
+
+function resolveSituation(caseId: string): {
+  situation: SituationRecord;
+  reservationId: string;
+  unitId: string;
+} {
+  const situations = readJsonFile<SituationRecord[]>("situations.json");
+  const conversations = readJsonFile<Conversation[]>("conversations.json");
+  const convByRsv = new Map(conversations.map((c) => [c.reservationResourceId, c]));
+
+  const normalized = caseId.trim().toUpperCase();
+  const situation =
+    situations.find((s) => s.id.toUpperCase() === normalized) ?? situations[0];
+
+  const rsvIds = situation.refs?.reservationResourceIds ?? [];
+  const reservationId =
+    rsvIds.find((id) => convByRsv.has(id)) ?? S01_RESERVATION_ID;
+  const reservation = loadReservation(reservationId);
+  const unitId =
+    situation.refs?.unitResourceIds?.[0] ?? reservation.unitResourceId;
+
+  return { situation, reservationId, unitId };
+}
+
+export function loadGuestCaseBundle(
+  caseId: string = "S01",
+  startClockIso: string = SIMULATION_START_ISO
+): GuestCaseBundle {
+  const { situation, reservationId, unitId } = resolveSituation(caseId);
+  const reservation = loadReservation(reservationId);
+  const unit = loadUnitWithInheritance(unitId);
+  const conversation = loadConversation(reservationId);
   const knowledge = loadLinkedKnowledge(unit);
-  const { openRepairs, recentRepairs } = loadUnitRepairs(S01_UNIT_ID);
+
+  const startMs = new Date(startClockIso).getTime();
+
+  const sortedMessages = [...conversation.messages].sort(
+    (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()
+  );
+
+  const initialMessages = sortedMessages.filter(
+    (m) => new Date(m.date).getTime() < startMs
+  );
+
+  // Remaining incoming guest messages from conversations.json (>= startClock)
+  const remainingFromConv: UpcomingGuestMessage[] = sortedMessages
+    .filter(
+      (m) =>
+        m.isIncoming &&
+        m.sentBy === null &&
+        new Date(m.date).getTime() >= startMs
+    )
+    .map((m) => ({
+      id: `conv-${m.id}`,
+      at: m.date,
+      text: m.body,
+      source: "conversation" as const,
+    }));
+
+  // Timed future guest messages from situations.json
+  const remainingFromSituation: UpcomingGuestMessage[] = (
+    situation.whatCanStillHappen ?? []
+  )
+    .filter((ev) => {
+      if (ev.kind !== "guest_message") return false;
+      if (
+        ev.refs?.reservationResourceId &&
+        ev.refs.reservationResourceId !== reservationId
+      ) {
+        return false;
+      }
+      return new Date(ev.at).getTime() >= startMs;
+    })
+    .map((ev, idx) => ({
+      id: `sit-${situation.id}-${idx}`,
+      at: ev.at,
+      text: ev.text,
+      source: "situation" as const,
+    }));
+
+  const upcomingGuestMessages = [...remainingFromConv, ...remainingFromSituation].sort(
+    (a, b) => new Date(a.at).getTime() - new Date(b.at).getTime()
+  );
+
+  // All Saturday+ incoming guest messages (for "Empty chat" start mode)
+  const satStartMs = new Date("2026-11-28T00:00:00+01:00").getTime();
+  const satFromConv: UpcomingGuestMessage[] = sortedMessages
+    .filter(
+      (m) =>
+        m.isIncoming &&
+        m.sentBy === null &&
+        new Date(m.date).getTime() >= satStartMs
+    )
+    .map((m) => ({
+      id: `empty-conv-${m.id}`,
+      at: m.date,
+      text: m.body,
+      source: "conversation" as const,
+    }));
+
+  const allGuestMessagesFromEmpty = [...satFromConv, ...remainingFromSituation].sort(
+    (a, b) => new Date(a.at).getTime() - new Date(b.at).getTime()
+  );
+
+  return {
+    caseId: situation.id,
+    title: situation.title,
+    whatIsGoingOn: situation.whatIsGoingOn,
+    startClockIso,
+    reservation,
+    unit,
+    initialMessages,
+    upcomingGuestMessages,
+    allGuestMessagesFromEmpty,
+    knowledge,
+  };
+}
+
+export function loadCaseContextForInterpret(caseId: string = "S01"): S01CaseContext {
+  const { reservationId, unitId } = resolveSituation(caseId);
+  const reservation = loadReservation(reservationId);
+  const unit = loadUnitWithInheritance(unitId);
+  const conversation = loadConversation(reservationId);
+  const knowledge = loadLinkedKnowledge(unit);
+  const { openRepairs, recentRepairs } = loadUnitRepairs(unitId);
   const peopleOnDuty = loadPeopleOnDutySaturday(unit.inherited.cityName);
   const howWeWorkSections = loadHowWeWorkSections();
 
@@ -500,4 +696,8 @@ export function loadS01Context(): S01CaseContext {
     peopleOnDuty,
     howWeWorkSections,
   };
+}
+
+export function loadS01Context(): S01CaseContext {
+  return loadCaseContextForInterpret("S01");
 }

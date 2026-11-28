@@ -7,17 +7,16 @@ export interface MessageProps {
   body: string;
   sender: string;
   time: string;
-  channel?: string;
   className?: string;
 }
 
 const bubbleStyles: Record<MessageVariant, string> = {
   guest:
-    "bg-[var(--bg-secondary)] text-[var(--text-default)] rounded-xl rounded-bl-[var(--radius-md)]",
-  team:
     "bg-[var(--bg-inverse)] text-[var(--text-inverse)] rounded-xl rounded-br-[var(--radius-md)]",
   ai:
-    "bg-[var(--bg-default)] text-[var(--text-default)] border border-[var(--divider-subtle)] rounded-xl rounded-br-[var(--radius-md)]",
+    "bg-[var(--bg-default)] text-[var(--text-default)] border border-[var(--divider-subtle)] rounded-xl rounded-bl-[var(--radius-md)]",
+  team:
+    "bg-[var(--bg-secondary)] text-[var(--text-default)] rounded-xl rounded-bl-[var(--radius-md)]",
   draft:
     "bg-[var(--bg-highlight)] text-[var(--text-on-brand)] border border-dashed border-[var(--divider-strong)] rounded-xl rounded-br-[var(--radius-md)]",
 };
@@ -27,32 +26,41 @@ export function Message({
   body,
   sender,
   time,
-  channel,
   className = "",
 }: MessageProps) {
-  const isLeft = variant === "guest";
-  const metaParts = [sender, time, channel].filter(Boolean).join(" · ");
+  const isRight = variant === "guest" || variant === "draft";
 
   return (
     <div
       className={[
         "flex flex-col gap-1",
-        isLeft ? "items-start" : "items-end",
+        isRight ? "items-end" : "items-start",
         className,
       ]
         .filter(Boolean)
         .join(" ")}
     >
-      <div className={`max-w-[82%] px-4 py-3 text-sm leading-[21px] whitespace-pre-line ${bubbleStyles[variant]}`}>
-        {variant === "ai" ? (
-          <div className="mb-1.5">
-            <Badge variant="neutral">AUTO</Badge>
-          </div>
-        ) : null}
+      {variant === "ai" ? (
+        <div className="flex items-center gap-1.5 px-0.5">
+          <span className="font-mono text-label-s uppercase text-[var(--text-subtle)]">
+            {sender}
+          </span>
+          <Badge variant="neutral">AUTO</Badge>
+        </div>
+      ) : variant === "team" ? (
+        <span className="font-mono text-label-s uppercase text-[var(--text-subtle)] px-0.5">
+          {sender}
+        </span>
+      ) : null}
+
+      <div
+        className={`max-w-[82%] px-4 py-3 text-sm leading-[21px] whitespace-pre-line ${bubbleStyles[variant]}`}
+      >
         {body}
       </div>
-      <span className="font-mono text-label-s uppercase text-[var(--text-muted)] tabular-nums">
-        {metaParts}
+
+      <span className="font-mono text-label-s uppercase text-[var(--text-muted)] tabular-nums px-0.5">
+        {time}
       </span>
     </div>
   );

@@ -1,7 +1,11 @@
-import { loadS01Context } from "@/lib/data";
-import { CaseRoadmapWorkspace } from "@/components/CaseRoadmapWorkspace";
+import { redirect } from "next/navigation";
 
-export default function HomePage() {
-  const context = loadS01Context();
-  return <CaseRoadmapWorkspace context={context} />;
+interface HomePageProps {
+  searchParams: Promise<{ case?: string }>;
+}
+
+export default async function HomePage({ searchParams }: HomePageProps) {
+  const params = await searchParams;
+  const caseId = params.case?.trim() || "S01";
+  redirect(`/guest?case=${encodeURIComponent(caseId)}`);
 }
