@@ -10,7 +10,6 @@ import {
 } from "@/lib/guest-status-view";
 import {
   bookingStatusFingerprint,
-  buildBookingStatusText,
   parseBookingConfirmationReply,
 } from "@/lib/booking-status";
 
@@ -166,11 +165,10 @@ export function BookingChatWorkspace({
         id: `booking-status-${Date.now()}-${view.step}`,
         sender: "arbio",
         senderLabel: "Arbio",
-        text: buildBookingStatusText(view),
+        text: "",
         timestamp: nowBerlinHHMM(),
         imageUrl: frozenUrl,
         imageAlt: `Stay status update: ${view.badge.text} — ${view.headline}`,
-        imageCaption: `STEP ${view.step}/5`,
         isStatusSnapshot: true,
       };
 
@@ -478,26 +476,31 @@ export function BookingChatWorkspace({
 
               <div
                 className={[
-                  "flex max-w-[84%] flex-col gap-2.5 rounded-[18px] px-4 py-3 text-[15px] leading-[1.45] text-[var(--booking-text)]",
+                  "flex flex-col gap-2.5 rounded-[18px] text-[15px] leading-[1.45] text-[var(--booking-text)]",
+                  msg.isStatusSnapshot
+                    ? "w-full max-w-[88%] p-2.5"
+                    : "max-w-[84%] px-4 py-3",
                   isGuest
                     ? "bg-[var(--booking-bubble-out)]"
                     : "bg-[var(--booking-bubble-in)]",
                 ].join(" ")}
               >
-                <p className="whitespace-pre-line">{msg.text}</p>
+                {msg.text ? (
+                  <p className="whitespace-pre-line">{msg.text}</p>
+                ) : null}
 
                 {msg.imageUrl ? (
                   <div className="flex flex-col gap-1.5">
                     <button
                       type="button"
                       onClick={() => setLightboxUrl(msg.imageUrl ?? null)}
-                      className="overflow-hidden rounded-[12px] border border-divider bg-bg text-left cursor-pointer"
+                      className="block w-full overflow-hidden rounded-[12px] bg-bg text-left cursor-pointer"
                     >
                       {/* eslint-disable-next-line @next/next/no-img-element */}
                       <img
                         src={msg.imageUrl}
                         alt={msg.imageAlt ?? "Chat image"}
-                        className="block h-auto w-full max-w-[340px]"
+                        className="block h-auto w-full"
                       />
                     </button>
                     {msg.imageCaption ? (
