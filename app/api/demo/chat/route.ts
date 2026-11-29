@@ -38,7 +38,9 @@ import { checkRateLimit, rateLimitResponse } from "@/lib/rate-limit";
 import {
   bindLiveSessionChannel,
   getLiveCase,
+  hydrateLiveStore,
   liveSessionUnitId,
+  persistLiveCase,
   recordLiveSafetyCheck,
   prepareBaseTicketsForCase,
   recordDemoChatTurn,
@@ -1145,6 +1147,9 @@ export async function POST(request: Request) {
 
     const { sessionId, intakeChannel, message, imageDataUrl, wizardAnswer } = parsed.data;
     const channel = intakeChannel ?? "arbio_guest";
+    if (sessionId) {
+      await hydrateLiveStore({ sessionId });
+    }
     if (sessionId && intakeChannel) {
       bindLiveSessionChannel(sessionId, intakeChannel);
     }
@@ -1181,7 +1186,7 @@ export async function POST(request: Request) {
     const unitName = boundUnitName(sampleUnit);
     const turnIndex = messages.filter((m) => m.role === "user").length;
 
-    const respondWithTurnTelemetry = <
+    const respondWithTurnTelemetry = async <
       T extends {
         reply: string;
         language: "en" | "de";
@@ -1196,6 +1201,9 @@ export async function POST(request: Request) {
       payload: T,
       routeKind: string
     ) => {
+      if (sessionId) {
+        await persistLiveCase(sessionId);
+      }
       if (isClickHouseConfigured()) {
         const latencyMs = Math.max(0, Date.now() - startedAt);
         after(async () => {
