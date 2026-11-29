@@ -611,6 +611,11 @@ export function guestPatternLabel(patternId: ProblemPatternId | undefined): stri
  */
 const SAFETY_NOISE_RE =
   /\b(smoke|fire)[\s-]+(detectors?|alarms?|extinguishers?|safety|blankets?|exits?|brigade)\b|\brauchmelder\w*|\bno (immediate )?danger\b|\bnobody is in danger\b|\bkeine (akute )?gefahr\b|\bniemand ist in gefahr\b/giu;
+/** Leak words that alone are a repair, not a danger report. */
+const PLAIN_LEAK_RE = /(?<![\p{L}\p{N}])(leak\p{L}*|dripp?\p{L}*|undicht|leck|tropf\p{L}*)(?![\p{L}\p{N}])/giu;
+/** Water that is a danger: ceiling, flood, burst pipe, near electricity. */
+const SEVERE_WATER_RE =
+  /(?<![\p{L}\p{N}])(ceiling|decke|flood\p{L}*|überschwemm\p{L}*|inond\p{L}*|burst|rohrbruch|everywhere|überall|socket|steckdose|electric\p{L}*|strom\p{L}*|fuse|sicherung|sparks?|funken|gas|gaz)(?![\p{L}\p{N}])/iu;
 /** The guest says someone is in danger (wizard answer "Yes, immediate danger"). */
 const DANGER_PHRASE_RE = /\b(immediate danger|in danger|akute gefahr|in gefahr)\b/iu;
 /** HOW_WE_WORK 6 (cannot get in): urgent, but not the section 11 emergency plan. */
@@ -643,8 +648,13 @@ export type SafetySignal = "danger" | "access" | "other";
  */
 export function detectSafetySignal(text: string): SafetySignal | null {
   if (!text || !text.trim()) return null;
-  const cleaned = normalizeForMatch(text).replace(SAFETY_NOISE_RE, " ");
+  let cleaned = normalizeForMatch(text).replace(SAFETY_NOISE_RE, " ");
   if (DANGER_PHRASE_RE.test(cleaned)) return "danger";
+  // A leak or drip with no sign of danger (an AC unit or a dishwasher
+  // dripping onto the floor) is a repair (HOW_WE_WORK 7), not the section 11
+  // emergency plan. HOW_WE_WORK 11 names "water from the ceiling"; a flood,
+  // a burst pipe or water near electricity stays a danger report.
+  if (!SEVERE_WATER_RE.test(cleaned)) cleaned = cleaned.replace(PLAIN_LEAK_RE, " ");
   if (classifyGuardReason(cleaned) !== "safety") return null;
   let rest = cleaned;
   for (const kw of [...ACCESS_SAFETY_KEYWORDS, ...POLICE_KEYWORDS]) {
@@ -695,13 +705,22 @@ export function detectPatternForCase(
   if (has("mould", "mold", "schimmel", "bed bug", "bedbug", "bites", "bettwanzen", "asthma")) {
     return "health_or_relocation";
   }
-  if (has("internet", "wifi", "wi-fi", "wlan", "router", "fritz")) {
+  // A request for the wifi password or a code is not an outage: it is
+  // answered by the team over a verified channel (HOW_WE_WORK 6.1), and a
+  // repair job or compensation would be wrong.
+  const credentialOnly =
+    /\b(password|passwort|kennwort|mot de passe|contraseña|code|pin)\b/.test(text) &&
+    !WIFI_PROBLEM_RE.test(text);
+  if (has("internet", "wifi", "wi-fi", "wlan", "router", "fritz") && !credentialOnly) {
     return "connectivity_outage";
   }
   if (
     has(
       "f.28", "f.29", "boiler", "gastherme", "therme", "heating", "heizung", "radiator",
-      "heizkörper", "hot water", "warmwasser", "cold shower", "kalte dusche"
+      "heizkörper", "hot water", "warmwasser", "cold shower", "kalte dusche",
+      // French, Spanish, Italian (guests write in their own language).
+      "chauffage", "radiateur", "eau chaude", "calefacción", "calefaccion", "agua caliente",
+      "riscaldamento", "termosifon", "acqua calda"
     )
   ) {
     // With the unit's heating type from its data, the type decides the way.
@@ -726,8 +745,11 @@ export function detectPatternForCase(
  * Something in the flat is broken (HOW_WE_WORK 7). Word boundaries so that
  * "flight" or "delight" do not match "light".
  */
+const WIFI_PROBLEM_RE =
+  /\b(down|not working|doesn't work|does not work|no internet|no connection|drops?|dropping|keeps|slow|offline|disconnect\w*|weak|unstable|geht nicht|funktioniert nicht|kein\w*|langsam|bricht|abbricht|instabil|ne marche pas|ne fonctionne pas|no funciona|non funziona)\b/i;
+
 const APPLIANCE_RE =
-  /\b(waschmaschine|washing machine|washer|spülmaschine|geschirrspüler|dishwasher|trockner|dryer|lampe|lamp|licht|light|lights|herd|ofen|oven|stove|kühlschrank|fridge|refrigerator|fernseher|tv|steckdose|socket|sicherung|fuse|kaffeemaschine|coffee machine)\b/i;
+  /\b(ac|a\/c|air ?con\w*|aircon|klimaanlage|klima|leak\w*|dripping|tropft|undicht|waschmaschine|washing machine|washer|spülmaschine|geschirrspüler|dishwasher|trockner|dryer|lampe|lamp|licht|light|lights|herd|ofen|oven|stove|kühlschrank|fridge|refrigerator|fernseher|tv|steckdose|socket|sicherung|fuse|kaffeemaschine|coffee machine)\b/i;
 
 // ---------------------------------------------------------------------------
 // Blueprints
