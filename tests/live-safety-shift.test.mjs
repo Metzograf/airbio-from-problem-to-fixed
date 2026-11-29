@@ -500,3 +500,63 @@ test("Plan card: approving a draft keeps the plan summary and status line", asyn
     assert.ok(!after.progress.guestStatusLine.startsWith("Hi "));
   });
 });
+
+// ---------------------------------------------------------------------------
+// 7. Done tickets never go backwards through an event
+// ---------------------------------------------------------------------------
+
+test("Events: a ticket marked done stays done; only a real reopen says so", async () => {
+  const { store, replanner, playbooks } = await loadModules();
+  await withClock(SAT("12:00"), () => {
+    store.resetLiveCases();
+    const c = turn(store, "s-done", "Boiler F.28 came back after the reset");
+    store.approveLiveDispatch("s-done");
+    store.updateLiveTicketStatus("s-done", "tkt-repair-tech", "done");
+    store.updateLiveTicketStatus("s-done", "tkt-repair-owner", "done");
+    const ev1140 = replanner.findDataBackedEvent(c, "ev-s01-1140");
+    const after = store.applyLiveOperationalEvent("s-done", ev1140);
+    assert.equal(after.tickets.find((t) => t.id === "tkt-repair-tech").status, "done");
+    assert.equal(after.tickets.find((t) => t.id === "tkt-repair-owner").status, "done");
+    assert.equal(after.tickets.find((t) => t.id === "tkt-repair-tech").dueLabel, "TODAY 16:00 · OFFERED");
+    const ev1210 = replanner.findDataBackedEvent(c, "ev-s01-1210");
+    const after1210 = store.applyLiveOperationalEvent("s-done", ev1210);
+    assert.equal(after1210.tickets.find((t) => t.id === "tkt-repair-owner").status, "done");
+    // 16:45: the technician's finding (part broken) reopens the repair explicitly.
+    const ev1645 = replanner.findDataBackedEvent(c, "ev-s01-1645");
+    const after1645 = store.applyLiveOperationalEvent("s-done", ev1645);
+    const tech = after1645.tickets.find((t) => t.id === "tkt-repair-tech");
+    assert.equal(tech.status, "blocked");
+    assert.match(tech.adaptedReason, /^Reopened: /);
+  });
+
+  // The pure reducer, S04 and S09 too.
+  const s09 = playbooks.createPatternBlueprint("S09", "", "", "Henrik", "Kanalblick Work and Stay");
+  const doneTickets = s09.initialTickets.map((t) => ({ ...t, status: "done" }));
+  const progress = { ...s09.initialProgress, reportedTime: "08:52", lastUpdatedAt: "08:52" };
+  const r = playbooks.applyOperationalEvent(s09.operationalEvents[0], doneTickets, progress);
+  assert.ok(r.tickets.every((t) => t.status === "done"));
+});
+
+test("Live-cases route: operator GET without a session sends no full case", async () => {
+  process.env.ARBIO_OPERATOR_TOKEN = "test-operator-secret";
+  const { store, loadTs } = await loadModules();
+  let route;
+  try {
+    route = await loadTs("app/api/live-cases/route.ts");
+  } catch (err) {
+    console.warn("route import skipped:", err.message);
+    delete process.env.ARBIO_OPERATOR_TOKEN;
+    return;
+  }
+  store.resetLiveCases();
+  turn(store, "s-get-a", "Boiler F.28 came back after the reset");
+  const headers = { "x-arbio-operator-token": "test-operator-secret" };
+  const all = await (await route.GET(new Request("http://localhost/api/live-cases?scope=operator", { headers }))).json();
+  assert.equal(all.liveCase, null);
+  assert.equal(all.cases.length, 1);
+  const one = await (
+    await route.GET(new Request("http://localhost/api/live-cases?scope=operator&sessionId=s-get-a", { headers }))
+  ).json();
+  assert.equal(one.liveCase.sessionId, "s-get-a");
+  delete process.env.ARBIO_OPERATOR_TOKEN;
+});

@@ -452,6 +452,17 @@ export function appendTeamGuestMessage(
   emit();
 }
 
+/**
+ * Guest-facing card title. Playbook names stay for the team, but the triage
+ * plan's name ("Guest Request Triage") is internal, so the guest sees a
+ * neutral title instead.
+ */
+function guestFacingProgress(progress: GuestProgressState): GuestProgressState {
+  return progress.patternId === "general_triage"
+    ? { ...progress, patternLabel: "Your request" }
+    : progress;
+}
+
 export function activateParallelPlan(
   caseId: string,
   tickets: ParallelTicket[],
@@ -466,7 +477,7 @@ export function activateParallelPlan(
     tickets: autoApproveDispatch
       ? tickets
       : tickets.map((t) => ({ ...t, status: "queued" as const })),
-    progress,
+    progress: guestFacingProgress(progress),
     appliedEventIds: [],
     guestConfirmed: false,
     pendingGuestUpdates: [],
@@ -725,6 +736,10 @@ export function dispatchOperationalEvent(
     return { tickets: existing.tickets, progress: existing.progress };
   }
   if (missingRequiredEventIds(existing, event).length > 0) return null;
+  // Events assume the teams are working: before Guest Communication approves
+  // the draft tickets ("Approve & dispatch all"), nothing is replayed, so the
+  // company view never shows "dispatched" over draft tickets.
+  if (!existing.dispatchApproved) return null;
 
   const applied = applyOperationalEvent(event, existing.tickets, existing.progress);
   // Sent when the event is replayed: its scripted time, or the clock if that
@@ -746,7 +761,6 @@ export function dispatchOperationalEvent(
     : undefined;
   store.set(caseId, {
     ...existing,
-    dispatchApproved: true,
     tickets: next.tickets,
     progress: next.progress,
     appliedEventIds: [...existing.appliedEventIds, event.id],

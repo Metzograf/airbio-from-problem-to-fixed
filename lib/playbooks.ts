@@ -116,7 +116,7 @@ export interface ParallelTicket {
 
 export interface GuestProgressState {
   patternId: ProblemPatternId;
-  /** Plain, reassuring guest-facing pattern name (no internal jargon) */
+  /** Plain, reassuring guest-facing pattern name (`guestPatternLabel`, no internal plan name) */
   patternLabel: string;
   /** 0 = Reported, 1 = Cause found, 2 = Help on the way, 3 = Fixed, 4 = Confirmed by you */
   currentStep: number;
@@ -581,6 +581,25 @@ export const PLAYBOOK_DIRECTORY = {
   knownSituations: KNOWN_SITUATIONS,
 } as const;
 
+/**
+ * Guest-facing names for each plan (progress card, guest payload). The
+ * operator plan names ("Guest Request Triage", "Heating Repair Plan") are
+ * internal and never reach a guest view.
+ */
+const GUEST_PATTERN_LABELS: Record<ProblemPatternId, string> = {
+  heating_unit_failure: "Your heating",
+  building_utility_outage: "Heating and hot water",
+  connectivity_outage: "Your internet",
+  health_or_relocation: "Your stay",
+  appliance_or_fixture_issue: "Your repair",
+  safety_emergency: "Your safety",
+  general_triage: "Your request",
+};
+
+export function guestPatternLabel(patternId: ProblemPatternId | undefined): string {
+  return (patternId && GUEST_PATTERN_LABELS[patternId]) || "Your request";
+}
+
 // ---------------------------------------------------------------------------
 // Pattern detection
 // ---------------------------------------------------------------------------
@@ -904,7 +923,7 @@ function heatingBlueprint(ctx: BlueprintContext): PatternBlueprint {
 
   const initialProgress: PatternBlueprint["initialProgress"] = {
     patternId: "heating_unit_failure",
-    patternLabel,
+    patternLabel: guestPatternLabel("heating_unit_failure"),
     currentStep: causeKnown ? 1 : 0,
     causeFoundTime: isS01 ? "TODAY 09:04" : undefined,
     nowCardEyebrow: "What you can do right now",
@@ -1102,7 +1121,7 @@ function buildingBlueprint(ctx: BlueprintContext): PatternBlueprint {
 
   const initialProgress: PatternBlueprint["initialProgress"] = {
     patternId: "building_utility_outage",
-    patternLabel,
+    patternLabel: guestPatternLabel("building_utility_outage"),
     // At 09:14 Lena only said the team is checking; the cause is in an unread
     // email. The 11:00 on-site check moves the card to "Cause found".
     currentStep: 0,
@@ -1239,7 +1258,7 @@ function connectivityBlueprint(ctx: BlueprintContext): PatternBlueprint {
 
   const initialProgress: PatternBlueprint["initialProgress"] = {
     patternId: "connectivity_outage",
-    patternLabel,
+    patternLabel: guestPatternLabel("connectivity_outage"),
     currentStep: 0,
     nowCardEyebrow: "What we are doing right now",
     nowCardBody:
@@ -1413,7 +1432,7 @@ function relocationBlueprint(ctx: BlueprintContext): PatternBlueprint {
     initialTickets,
     initialProgress: {
       patternId: "health_or_relocation",
-      patternLabel,
+      patternLabel: guestPatternLabel("health_or_relocation"),
       currentStep: 0,
       nowCardEyebrow: "What we are doing right now",
       nowCardBody:
@@ -1528,7 +1547,7 @@ function applianceBlueprint(ctx: BlueprintContext): PatternBlueprint {
     initialTickets,
     initialProgress: {
       patternId: "appliance_or_fixture_issue",
-      patternLabel,
+      patternLabel: guestPatternLabel("appliance_or_fixture_issue"),
       currentStep: 0,
       nowCardEyebrow: "What we are doing right now",
       nowCardBody:
@@ -1689,7 +1708,7 @@ function safetyBlueprint(ctx: BlueprintContext): PatternBlueprint {
     initialTickets,
     initialProgress: {
       patternId: "safety_emergency",
-      patternLabel,
+      patternLabel: guestPatternLabel("safety_emergency"),
       currentStep: 0,
       nowCardEyebrow: "What you can do right now",
       nowCardBody:
@@ -1768,7 +1787,7 @@ function triageBlueprint(ctx: BlueprintContext): PatternBlueprint {
     initialTickets,
     initialProgress: {
       patternId: "general_triage",
-      patternLabel,
+      patternLabel: guestPatternLabel("general_triage"),
       currentStep: 0,
       nowCardEyebrow: "What we are doing right now",
       nowCardBody:
@@ -1820,20 +1839,31 @@ export function applyOperationalEvent(
     lastUpdatedAt: event.timeShort,
   };
   const ticket = (id: string) => nextTickets.find((t) => t.id === id);
+  // A ticket the team marked done never goes backwards through an event: the
+  // due label and the note may still change. An event that really reopens
+  // work does it explicitly (`reopenTicket`) and says so in the note.
+  const setStatus = (t: ParallelTicket, status: TicketStatus) => {
+    if (t.status !== "done") t.status = status;
+  };
+  const reopenTicket = (t: ParallelTicket, status: TicketStatus, reason: string) => {
+    const wasDone = t.status === "done";
+    t.status = status;
+    t.adaptedReason = wasDone ? `Reopened: ${reason}` : reason;
+  };
   const step = (id: string) => nextProgress.guestActiveSteps.find((s) => s.id === id);
 
   switch (event.id) {
     case "ev-s01-1140": {
       const tech = ticket("tkt-repair-tech");
       if (tech) {
-        tech.status = "in_progress";
+        setStatus(tech, "in_progress");
         tech.dueLabel = "TODAY 16:00 · OFFERED";
         tech.adaptedReason =
           "Offer: today 16:00 with weekend surcharge (180 EUR call out plus hours) or Mon 08:00 at normal rate. Owner call first if over 300 EUR.";
       }
       const owner = ticket("tkt-repair-owner");
       if (owner) {
-        owner.status = "in_progress";
+        setStatus(owner, "in_progress");
         owner.adaptedReason = "Decision on the 16:00 visit needed now";
       }
       nextProgress.currentStep = Math.max(nextProgress.currentStep, 2);
@@ -1854,7 +1884,7 @@ export function applyOperationalEvent(
       // Internal-only: owner out of office. The guest card does not change.
       const owner = ticket("tkt-repair-owner");
       if (owner) {
-        owner.status = "waiting_external";
+        setStatus(owner, "waiting_external");
         owner.adaptedReason =
           "Owner auto-reply: out of office until Mon 30 Nov. No written consent today; Property Management decides and documents.";
       }
@@ -1869,14 +1899,17 @@ export function applyOperationalEvent(
     case "ev-s01-1645": {
       const tech = ticket("tkt-repair-tech");
       if (tech) {
-        tech.status = "blocked";
+        // The technician's finding reopens the repair even if it was marked done.
+        reopenTicket(
+          tech,
+          "blocked",
+          "Ignition electrode broken, part arrives Monday, no safe temporary fix."
+        );
         tech.dueLabel = "MON · PART";
-        tech.adaptedReason =
-          "Ignition electrode broken, part arrives Monday, no safe temporary fix.";
       }
       const backup = ticket("tkt-bridge-backup");
       if (backup) {
-        backup.status = "in_progress";
+        setStatus(backup, "in_progress");
         backup.dueLabel = "AT ONCE";
         backup.adaptedReason =
           "Main bridge now. No free Berlin unit tonight per reservations: find a realistic option; Guest Communication holds it before saying anything (10.4) and offers one option (10.5). Felix Brandt off at 17:00, then Guest Communication continues.";
@@ -1923,7 +1956,7 @@ export function applyOperationalEvent(
     case "ev-s01-1710": {
       const comp = ticket("tkt-bridge-compensation");
       if (comp) {
-        comp.status = "in_progress";
+        setStatus(comp, "in_progress");
         comp.adaptedReason =
           "Guest asks to move or get money back (17:10). Guest Communication within limits; above them Guest Experience on Monday.";
       }
@@ -1959,13 +1992,16 @@ export function applyOperationalEvent(
     case "ev-bldg-1610": {
       const hv = ticket("tkt-bldg-hv");
       if (hv) {
-        hv.status = "in_progress";
-        hv.adaptedReason =
-          "Guest reports new notice: heating only on Monday. Call the emergency line again (11.4, 11.5).";
+        // A new notice reopens the building management call (11.4, 11.5).
+        reopenTicket(
+          hv,
+          "in_progress",
+          "Guest reports new notice: heating only on Monday. Call the emergency line again (11.4, 11.5)."
+        );
       }
       const comp = ticket("tkt-bldg-compensation");
       if (comp) {
-        comp.status = "in_progress";
+        setStatus(comp, "in_progress");
         comp.adaptedReason =
           "Decide once the restore time is clear. Guest leaves tomorrow.";
       }
@@ -1987,7 +2023,7 @@ export function applyOperationalEvent(
       // Internal-only: weekend recording at the building management.
       const hv = ticket("tkt-bldg-hv");
       if (hv) {
-        hv.status = "waiting_external";
+        setStatus(hv, "waiting_external");
         hv.adaptedReason =
           "Weekend recording, call back Monday; heating company number given for emergencies. No plan within 60 minutes: Property Management lead decides (11.5).";
       }
@@ -1997,7 +2033,7 @@ export function applyOperationalEvent(
     case "ev-wifi-1050": {
       const repair = ticket("tkt-wifi-repair");
       if (repair) {
-        repair.status = "waiting_external";
+        setStatus(repair, "waiting_external");
         repair.dueLabel = "PROVIDER 13:00";
         repair.adaptedReason =
           "Provider status page: fiber outage in 12047 Berlin Neukölln, expected fix 13:00.";

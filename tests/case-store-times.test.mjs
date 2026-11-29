@@ -141,3 +141,29 @@ test("Predefined store: required events gate the 16:45 note; team replies follow
   const state = cs.getCaseStoreState("T-GATE");
   assert.equal(state.simulatedMessages.filter((m) => m.body === "We are on it.").length, 1);
 });
+
+test("Predefined store: no event before dispatch; the triage card has a guest title", () => {
+  const bp = s01Blueprint();
+  cs.startSimulation("T-NODISPATCH", "scripted", "2026-11-28T09:00:00+01:00");
+  cs.activateParallelPlan(
+    "T-NODISPATCH",
+    bp.initialTickets,
+    { ...bp.initialProgress, reportedTime: "07:48", lastUpdatedAt: "09:00" },
+    false
+  );
+  const ev = bp.operationalEvents.find((e) => e.id === "ev-s01-1140");
+  assert.equal(cs.dispatchOperationalEvent("T-NODISPATCH", ev), null);
+  const state = cs.getCaseStoreState("T-NODISPATCH");
+  assert.equal(state.dispatchApproved, false);
+  assert.deepEqual(state.appliedEventIds, []);
+
+  const triage = pb.createPatternBlueprint("S12", "An old promise", "", "Owen", "Hofgarten Classic 3");
+  assert.equal(triage.patternId, "general_triage");
+  cs.startSimulation("T-TRIAGE", "scripted", "2026-11-28T08:20:00+01:00");
+  cs.activateParallelPlan(
+    "T-TRIAGE",
+    triage.initialTickets,
+    { ...triage.initialProgress, reportedTime: "08:12", lastUpdatedAt: "08:20" }
+  );
+  assert.equal(cs.getCaseStoreState("T-TRIAGE").progress.patternLabel, "Your request");
+});

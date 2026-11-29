@@ -217,7 +217,10 @@ export async function GET(request: Request) {
     }
     // Owners follow the roster between writes too (15:00, 17:00, 23:00).
     refreshLiveShiftOwners();
-    return NextResponse.json(operatorPayload(getLiveCase(sessionId)));
+    // Only the selected case is sent in full (with photos). Without a
+    // selection the inbox list is enough: no "latest case" fallback, which
+    // sent up to 24 MB of photo data on every poll.
+    return NextResponse.json(operatorPayload(sessionId ? getLiveCase(sessionId) : null));
   }
 
   // Guest polling: strictly the caller's own session, guest-safe whitelist only.

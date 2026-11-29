@@ -176,6 +176,53 @@ function categorizeCases(list: LiveCaseState[]) {
   return { newCases, inProgress, aiHandled, resolved };
 }
 
+/**
+ * Reset marker. RESET CASE on /company/<id> navigates to /company, which
+ * mounts a new inbox instance; the marker carries "do not open another case"
+ * and the reset notice across that remount. Short-lived, per tab.
+ */
+const RESET_MARKER_KEY = "arbio:company:reset-notice";
+const RESET_MARKER_MAX_AGE_MS = 60_000;
+
+function writeResetMarker(caseLabel: string): void {
+  try {
+    window.sessionStorage.setItem(
+      RESET_MARKER_KEY,
+      JSON.stringify({ caseLabel, at: Date.now() })
+    );
+  } catch {
+    // storage unavailable: the in-memory guard still covers this instance
+  }
+}
+
+function readResetMarker(): { caseLabel: string } | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(RESET_MARKER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { caseLabel?: unknown; at?: unknown };
+    if (
+      typeof parsed.caseLabel !== "string" ||
+      typeof parsed.at !== "number" ||
+      Date.now() - parsed.at > RESET_MARKER_MAX_AGE_MS
+    ) {
+      window.sessionStorage.removeItem(RESET_MARKER_KEY);
+      return null;
+    }
+    return { caseLabel: parsed.caseLabel };
+  } catch {
+    return null;
+  }
+}
+
+function clearResetMarker(): void {
+  try {
+    window.sessionStorage.removeItem(RESET_MARKER_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 /** Emergency plan after a safety report (HOW_WE_WORK 11). */
 function isEmergencyCase(c: LiveCaseState): boolean {
   return c.patternId === "safety_emergency" || Boolean(c.safetyEscalatedAt);
@@ -1014,6 +1061,8 @@ export function CompanyInboxWorkspace({
 
   const handleSelectCase = (sessionId: string) => {
     autoSelectAllowedRef.current = false;
+    setListNotice(null);
+    clearResetMarker();
     selectedSessionIdRef.current = sessionId;
     setSelectedSessionId(sessionId);
     router.replace(`/company/${encodeURIComponent(sessionId)}`, {
@@ -1034,7 +1083,22 @@ export function CompanyInboxWorkspace({
   // After that (and always with a deep link) the selection only changes when
   // the operator picks a case: a vanished case is never replaced silently by
   // a case of another guest.
-  const autoSelectAllowedRef = useRef<boolean>(!initialSessionId);
+  // A reset marker from the previous instance (RESET CASE, then remount on
+  // /company) also turns auto-select off.
+  const autoSelectAllowedRef = useRef<boolean | null>(null);
+  if (autoSelectAllowedRef.current === null) {
+    autoSelectAllowedRef.current = !initialSessionId && !readResetMarker();
+  }
+  // Calm notice in the case list area after a reset; stays until dismissed
+  // or until the operator opens a case.
+  const [listNotice, setListNotice] = useState<string | null>(null);
+  useEffect(() => {
+    const marker = readResetMarker();
+    if (!marker) return;
+    autoSelectAllowedRef.current = false;
+    setListNotice(`${marker.caseLabel} reset. Pick the next case from the list.`);
+    clearResetMarker();
+  }, []);
   const [caseNotice, setCaseNotice] = useState<{
     label: string;
     text: string;
@@ -1211,7 +1275,12 @@ export function CompanyInboxWorkspace({
         });
         setSelectedLiveCase(data.liveCase);
       }
-      if (!selected && autoSelectAllowedRef.current && list.length > 0) {
+      if (
+        !selected &&
+        autoSelectAllowedRef.current === true &&
+        list.length > 0 &&
+        !readResetMarker()
+      ) {
         autoSelectAllowedRef.current = false;
         const top = topPriorityCase(list);
         if (top) {
@@ -1584,16 +1653,16 @@ export function CompanyInboxWorkspace({
       setSelectedSessionId(null);
       setSelectedLiveCase(null);
       setEventsForCase(null);
+      // /company is another route: the inbox mounts again there and reads
+      // this marker, so it neither opens another case nor loses the notice.
+      writeResetMarker(resetLabel);
+      setListNotice(`${resetLabel} reset. Pick the next case from the list.`);
       router.replace("/company", { scroll: false });
       if (data.cases) {
         setAllCases(data.cases);
       } else {
         await fetchCases();
       }
-      setFeedback({
-        tone: "info",
-        message: `${resetLabel} reset. Pick the next case from the list.`,
-      });
     } catch {
       setCaseNotice({
         label: "RESET FAILED",
@@ -1963,6 +2032,22 @@ export function CompanyInboxWorkspace({
       {/* MAIN AREA: 2-COLUMN OPERATOR ROOM + RIGHT LIVE GUEST CHAT */}
       {!activeCase && !memoryDrawerOpen ? (
         <main className="flex flex-1 flex-col items-center justify-center gap-4 p-8">
+          {listNotice ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex w-full max-w-lg items-center justify-between gap-2 rounded-[var(--radius-xl)] border border-divider bg-bg-secondary px-3.5 py-2 text-xs text-fg"
+            >
+              <span>{listNotice}</span>
+              <button
+                type="button"
+                onClick={() => setListNotice(null)}
+                className="font-mono text-label-s uppercase opacity-80 hover:opacity-100 cursor-pointer"
+              >
+                DISMISS
+              </button>
+            </div>
+          ) : null}
           {feedback ? (
             <div
               role="status"

@@ -178,7 +178,7 @@ function resolveDomainLabels(
 ): DomainLabels {
   const lower = patternLabel.toLowerCase();
   // Safety first: a gas smell in a wifi session must not keep the wifi labels.
-  if (patternId === "safety_emergency" || (!patternId && lower.includes("emergency plan"))) {
+  if (patternId === "safety_emergency" || (!patternId && (lower.includes("emergency plan") || lower.includes("your safety")))) {
     return {
       safety: true,
       step3Label: "Help on the way",

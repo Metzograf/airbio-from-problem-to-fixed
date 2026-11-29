@@ -7,6 +7,7 @@ import {
   applyOperationalEvent,
   createPatternBlueprint,
   detectSafetySignal,
+  guestPatternLabel,
   isGuestVisibleTicket,
   isInternalTicket,
   ownerForTeamAt,
@@ -621,7 +622,8 @@ export function toGuestSafeLiveCase(liveCase: LiveCaseState | null): GuestSafeLi
     lastGuestUpdateAt: liveCase.lastGuestUpdateAt,
     updateIntervalMin: liveCase.updateIntervalMin,
     patternId: liveCase.patternId,
-    patternLabel: liveCase.patternLabel,
+    // The guest sees a plain name, never the operator plan name.
+    patternLabel: guestPatternLabel(liveCase.patternId),
     tickets,
     outcomeHeadline: safeText(liveCase.outcomeHeadline),
     customSubline: safeText(liveCase.customSubline),
@@ -629,7 +631,7 @@ export function toGuestSafeLiveCase(liveCase: LiveCaseState | null): GuestSafeLi
     handover: liveCase.handover,
     dispatchApproved: liveCase.dispatchApproved,
     resolved: liveCase.resolved,
-    progress: liveCase.progress ? { ...liveCase.progress, guestActiveSteps: liveCase.progress.guestActiveSteps.map((s) => ({ ...s })) } : null,
+    progress: liveCase.progress ? { ...liveCase.progress, patternLabel: guestPatternLabel(liveCase.progress.patternId), guestActiveSteps: liveCase.progress.guestActiveSteps.map((s) => ({ ...s })) } : null,
     approvedTeamMessages: liveCase.approvedTeamMessages.map((m) => ({
       id: m.id,
       text: m.text,

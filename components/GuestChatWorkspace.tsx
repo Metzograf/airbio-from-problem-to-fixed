@@ -548,6 +548,9 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
 
   /** Short reason why an event cannot be replayed yet, or null. */
   function eventBlockReason(ev: OperationalEvent): string | null {
+    if (!storedCase.dispatchApproved) {
+      return "Needs \"Approve & dispatch all\" in the company view first.";
+    }
     const missing = missingRequiredEventIds(storedCase, ev);
     if (missing.length > 0) {
       if (ev.requiresNote) return ev.requiresNote;
@@ -968,7 +971,11 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
                   {remainingOpEvents.length}
                 </span>
               </div>
-              {remainingOpEvents.length === 0 ? (
+              {blueprint.operationalEvents.length === 0 ? (
+                <p className="text-xs leading-4 text-[var(--text-subtle)]">
+                  No scripted events for this case.
+                </p>
+              ) : remainingOpEvents.length === 0 ? (
                 <p className="text-xs leading-4 text-[var(--text-subtle)]">
                   All operational events replayed. Confirm resolved on the guest
                   card to finish the journey.
