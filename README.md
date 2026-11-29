@@ -1,175 +1,302 @@
 # Arbio Case Roadmap
 
-Hackathon demo for the Arbio track at **Big Berlin Hack 2026** ("From Guest Problem to Fixed").
+Arbio Case Roadmap is a hackathon prototype for the Arbio track ("From Guest Problem to Fixed") at Big Berlin Hack 2026.
 
-Arbio Case Roadmap takes a guest conversation from first message to fixed: an automatic reply answers what the data can answer, hands over to the team when it cannot, and turns the handover into a case with parallel tickets ("Bridge before Repair") and a 5-step **Guest Roadmap** that updates when new events arrive. Every plan, reply and rule citation is grounded in `data/`, `HOW_WE_WORK.md`, `SITUATIONS.md` and `ARBIO_README.md`. S01 (heating stops on a cold Saturday) is the fully scripted case; S04 and S09 have their own plans, all other situations get a safe triage plan.
+## 1. Context for All Readers
 
-## Views
+### What Arbio Does
 
-Two modes: **predefined** (one of the 14 situations from `data/`, no API key needed) and **live sessions** (a real guest chat that the team follows in `/company`).
+Arbio operates furnished apartments in Berlin and Vienna for travelers and business guests.
+When a guest reports an issue, an operator reads the conversation and checks apartment data.
+The operator then opens tasks for local teams, tracks each repair, and updates the guest.
+This manual process takes time and can miss critical details stored in other systems.
 
-| Route | What it does |
+### What This Application Solves
+
+Arbio Case Roadmap guides a guest problem from the first message to confirmed closure.
+The application covers all three layers of the challenge:
+
+1. **Automated guest support:** An automatic reply answers questions that the data supports and starts guided self-help. When the data cannot answer, or when safety is at risk, the chat hands over to the team.
+2. **Operator assistance:** The system analyzes the conversation, checks hidden signals across other systems, and builds a rule-cited plan. It drafts guest-safe replies that wait for human approval.
+3. **Multi-team coordination:** The system splits work into parallel tickets and assigns owners from real shift rosters. It updates tickets when new events arrive and enforces strict closure rules.
+
+Every plan, reply, and rule citation uses only the synthetic Arbio dataset in `data/`, `HOW_WE_WORK.md`, `SITUATIONS.md`, and `ARBIO_README.md`.
+The application never modifies files in `data/`.
+
+### Key Terms
+
+- **Apartment (Unit):** One furnished rental apartment in Berlin or Vienna.
+- **Case:** One tracked guest problem with its conversation, tickets, and status.
+- **Ticket:** One task assigned to a specific Arbio team.
+- **Bridge before Repair:** A two-track approach. One team solves the guest's immediate need (the bridge) while another team fixes the root cause (the repair).
+- **Handover:** The moment the automated chat stops answering and sends the case to a human operator.
+- **Snapshot:** The fixed reference time of the dataset: Saturday, 28 November 2026 at 10:00 (Europe/Berlin).
+- **Guest Roadmap:** A five-step progress view that shows the guest what happens next without exposing internal team details.
+
+## 2. Five-Minute Jury Walkthrough
+
+You can evaluate the full workflow locally without an API key.
+When no Gemini key is set, the application uses verified offline interpretations and rule-based fallbacks.
+
+### Path A: Predefined Case Replay (No API Key Needed)
+
+Use this path to inspect the scripted Saturday heating failure (`S01`).
+
+1. Start the application and open `http://localhost:3000/`.
+   The browser redirects to `/guest?case=S01`.
+2. Send a guest message or trigger the scripted handover in the guest view.
+3. Open `/company?case=S01` in a second tab.
+4. Review the parallel tickets ("Bridge before Repair"), assigned owners, due times, and rule citations.
+5. Dispatch the plan to the teams.
+6. Replay the operational timeline events to see tickets and drafts update.
+7. Approve a guest draft and check how the five-step Guest Roadmap updates in the guest tab.
+
+### Path B: Live Guest-to-Team Flow
+
+Use this path to test any of the 10 apartments with freeform guest messages.
+
+1. Open `/stays` to view all 10 apartments and their booking status on the snapshot day.
+2. Select any apartment to open its guest stay view at `/stays/<unitId>`.
+3. Click **Support** to start a live chat bound to that apartment.
+4. Send a problem description by text or by voice input.
+5. Open `/company` to see the live case appear in the team inbox.
+6. Observe the immediate rule-based plan (`PLAN · RULES`) and the subsequent Gemini plan (`PLAN · <model>`), when a Gemini key is configured.
+
+### Path C: Safety and Secret-Leakage Checks
+
+Use this path to verify operational guardrails.
+
+1. In a live guest chat, ask for the apartment door code or Wi-Fi password.
+   The chat refuses to share codes because the chat is unverified, and hands the request to the team.
+2. Send an emergency message such as a gas smell or fire report.
+   The system shows the 112 emergency line immediately, marks the case urgent, and creates a `HOW_WE_WORK 11` emergency plan.
+
+## 3. System Flow
+
+```
+Guest message (text or voice)
+  │
+  ▼
+3-stage safety check (keywords -> fast safety model -> fixed thresholds)
+  │
+  ├─ Danger or urgent ──► Immediate 112 notice + HOW_WE_WORK 11 emergency plan
+  │
+  ├─ Answerable from data ──► Grounded auto-reply (no codes, no internal notes)
+  │
+  └─ Handover needed ──► Case created in /company
+                            │
+                            ├─ Immediate rule plan (no model wait)
+                            ├─ Grounded Gemini plan (server-verified citations)
+                            ├─ Cross-system checks (locks, bookings, ops emails)
+                            └─ Dispatch -> Team updates -> Human-approved guest draft -> Guest Roadmap
+```
+
+## 4. Application Routes
+
+The application supports two modes: **predefined cases** (the 14 situations from `data/`) and **live sessions** (real-time guest chats).
+
+| Route | Purpose |
 |---|---|
-| `/guest?case=S01` | Predefined guest chat simulator for any of the 14 situations. Auto-reply (`/api/auto-reply`), handover, operational event replay, Guest Roadmap. |
-| `/company?case=S01` (or `?pre=1`) | Predefined team inbox for that case: tickets per team, owners and due times, the Gemini case interpretation with sources, and a guest draft that is only sent after an agent approves it. |
-| `/stays` | Apartment list: the 10 apartments from `data/` with photo, the current or next booking and its status (staying now, arrives today, leaves today, upcoming). |
-| `/stays/<unitId>` | Stay view as the guest who has the apartment booked on the snapshot day: booking, apartment, how to get in, wifi network, equipment, check-out and emergency info. No access code or wifi password. **Support** starts a live chat bound to this apartment. |
-| `/guest` | Opens the apartment list. `/guest?unit=<unitId>` starts a new live session bound to that apartment and redirects to `/guest/<sessionId>`. |
-| `/guest/<sessionId>` | Mobile guest chat for one live session: voice input (Gradium STT, live stream with one-shot fallback), photo upload, guided self-help steps and the guest status card. The chat is unverified, so it never shares access codes or wifi passwords and hands those requests to the team. |
-| `/company` | Live inbox for all sessions (polling `/api/live-cases`), behind operator access. |
-| `/company/<sessionId>` | The same live inbox, opened on one session. |
-| `/demo` | Old link. Redirects to a new live session (`/demo?case=Sxx` presets the scripted guest message panel). |
+| `/` | Redirects to `/guest?case=S01`. |
+| `/guest?case=S01` | Guest chat simulator for any of the 14 situations (`S01` to `S14`). Includes auto-reply, handover, event replay, and the Guest Roadmap. |
+| `/company?case=S01` | Team inbox for one predefined case (also accepts `?pre=1`). Shows team tickets, owners, due times, rule-cited interpretation, and guest drafts. |
+| `/stays` | List of the 10 apartments from `data/` with photos and booking status (staying now, arrives today, leaves today, upcoming). |
+| `/stays/<unitId>` | Guest stay view for one apartment on the snapshot day. Shows booking, access steps, Wi-Fi network, equipment, check-out, and emergency info without codes or passwords. |
+| `/guest` | Opens the apartment list. `/guest?unit=<unitId>` starts a live session for that apartment and redirects to `/guest/<sessionId>`. |
+| `/guest/<sessionId>` | Mobile guest chat for one live session. Supports voice input, photo upload, guided self-help, and the guest status card. |
+| `/company` | Live team inbox for all active sessions behind operator access. |
+| `/company/<sessionId>` | Live team inbox opened directly on one session. |
+| `/demo` | Legacy route. Redirects to a new live session (`/demo?case=Sxx` presets scripted guest messages). |
 
-`/` redirects to `/guest?case=S01`.
+`S01` (heating stops on a cold Saturday) has a full scripted timeline.
+`S04` and `S09` have dedicated plans and timelines.
+All other situations receive a safe triage plan.
 
-## Setup
+## 5. How Grounding and Safety Work
 
-1. **Install dependencies**
+This section explains how the application meets real Arbio operational standards.
+
+### Verified Rule Citations
+
+`/api/interpret` sends only the relevant `HOW_WE_WORK.md` sections for a case.
+The server checks every model citation against those sections and the case's knowledge entry titles.
+If a citation fails verification, the server keeps the action but labels it `Unverified source:`.
+
+### Three-Stage Safety Check
+
+Every guest message passes through `lib/safety-assessor.ts` in three stages:
+
+1. **Deterministic keyword tiers (`lib/keyword-match.ts`):** Checks English, German, French, Spanish, and Italian terms. Clear danger (gas smell, fire, unconscious person, break-in, ceiling leak, locked-in child) triggers 112 and `HOW_WE_WORK 11` without calling a model. Lockouts trigger `HOW_WE_WORK 6`. Harmless phrases (such as "fire extinguisher" or "Can I smoke") stay normal.
+2. **Fast risk model:** `GEMINI_SAFETY_MODEL` (default `gemini-3.5-flash-lite`, about 0.5 s) checks ambiguous words ("smoke", "police", "verletzt", "brennt") and messages without safety keywords. It scores risk probability from the message, recent chat lines, and apartment technical data. This model never writes to the guest.
+3. **Fixed thresholds (`decideSafety`):** Ambiguous word at 0.5 or higher triggers danger; 0.2 or higher triggers urgent handover. No safety word at 0.8 or higher triggers danger; 0.5 or higher triggers urgent handover. If the model is unavailable, an ambiguous word fails closed as danger ("police" alone counts as urgent).
+
+`lib/safety-verdicts.ts` stores each verdict so the live store, replanner, and playbooks stay consistent.
+The team inbox displays the latest verdict, probability, and decision source.
+The 45-message benchmark (`node scripts/eval-safety.mjs --base <server>`) passed 19/19 dangers, 5/5 urgent help cases, and 21/21 harmless messages.
+
+### Guest Data Isolation and Draft Safety
+
+- Requests for compensation or a human agent hand over deterministically.
+- Guest-facing prompts exclude internal notes, owner details, access codes, learned notes, and web search results.
+- Conversation text enters prompts as delimited untrusted data.
+- The server scans every model reply for access codes, internal names, and phone numbers before sending.
+- Every access code, Wi-Fi password, and mailbox code in a suggested guest draft becomes `[code removed]` before the operator sees it.
+- `lib/guest-safe-draft.ts` builds guest drafts from fixed sentences and never copies internal team notes. It includes a time only when the team reply states one clear, non-negated future time.
+- Every guest update in `/company` stays a draft until an operator approves it. Approval requires prior plan dispatch; otherwise the server returns HTTP `409`.
+
+### How Live Plans Scale to Any Apartment
+
+Live planning does not hardcode responses per case.
+It works for any apartment and any guest request in two steps:
+
+1. **Immediate rule plan:** On handover, `lib/playbooks.ts` selects a playbook from the guest message and unit data. For example, an own boiler maps to `HOW_WE_WORK 7`, and central or district heating maps to `HOW_WE_WORK 11`. Other requests build tickets directly from the matching `HOW_WE_WORK` section steps via `lib/section-plan.ts`. Ticket owners follow the city roster and Saturday Berlin-time shifts in `data/people.json`.
+2. **Grounded Gemini plan (`lib/live-plan.ts`):** Right after the reply, Gemini plans the case from unit, building, reservation, and chat data. It also reads `HOW_WE_WORK.md`, knowledge entries, repairs, the cleaning plan, the roster, and cross-system signals. The server verifies every citation. The model plan replaces the rule plan only if no operator has dispatched or edited the case and it is not an emergency plan.
+
+The inbox labels the active source as `PLAN · RULES` or `PLAN · <model>`, and offers **Plan with Gemini** to re-run.
+`tests/live-plan-generality.test.mjs` verifies 7 apartments across 7 common requests.
+`node scripts/eval-live-plans.mjs --base <server>` tested all 10 apartments across those 7 requests: 70 of 70 model plans cited the correct section with all sources verified.
+
+### Cross-System Signals and Attention Checks
+
+`lib/data-signals.ts` scans other files in `data/` for the active apartment and lists findings under **NEEDS ATTENTION** with record IDs:
+
+- Smart locks with battery below 20% before the next arrival.
+- Two overlapping active stays in the same apartment (`HOW_WE_WORK 10.1`).
+- Unread emails in `data/emails.json` about the building, matched by street, building side, and door number.
+
+`lib/case-attention.ts` also flags overdue tickets and guest wait times above SLA (urgent 5 minutes, high 2 hours).
+It also flags emergency cases without a guest update for 30 minutes (`HOW_WE_WORK 11.4`).
+None of these internal signals go to guests.
+
+### Strict Case Closure Rule
+
+`lib/case-closure.ts` enforces one closure rule across predefined and live cases (`HOW_WE_WORK` Rules, "When a case is done"; `7.6`):
+
+- Repair is confirmed only when every guest-visible repair ticket is complete (or bridge tickets when no repair track exists). A guest message alone cannot close repair work.
+- The guest is informed only when the guest confirmed the fix or an approved update stated it is fixed.
+- Internal tickets (such as owner notices or compensation) never block closure and appear as follow-ups.
+
+The **CASE CLOSURE** card in `/company` shows every remaining blocker.
+
+### Operator-Only Learned Memory and Web Search
+
+- **Learned memory (`lib/learning-memory.ts`):** Stores short unit, building, or equipment notes and ticket-plan adjustments in `.runtime/learning-memory.json`. Initial entries come only from `data/cleaning_and_repairs.json`. All new edits start as **proposed** and take effect only after operator approval. Learned notes never reach guests and never count as `HOW_WE_WORK` citations.
+- **Web search (`lib/tavily-search.ts`):** Runs only in the `/company` refine panel when an operator checks **Web search (unverified)** and `TAVILY_API_KEY` is set. Before querying, the server strips guest names, staff names, emails, phone numbers, reservation IDs, and door codes. Results display next to the proposal and never enter tickets, prompts, or guest messages.
+- **Plan refinement (`/api/live-cases/refine`):** Returns a proposal only. It assigns only on-shift Saturday owners (Guest Experience works Monday to Friday, never Saturday). It leaves guest-facing fields untouched and rejects model proposals that invent new times, amounts, or promises.
+
+## 6. Setup and Local Run
+
+### Prerequisites
+
+- Node.js 20 or later
+- npm
+
+### Installation Steps
+
+1. Install dependencies:
 
    ```bash
    npm install
    ```
 
-2. **Configure environment**
+2. Create a local environment file:
 
    ```bash
    cp .env.example .env.local
    ```
 
-   - `GOOGLE_GENERATIVE_AI_API_KEY`: Google AI Studio API key for Gemini.
-   - `GEMINI_SAFETY_MODEL` (optional): model for the safety check of each guest message, default `gemini-3.5-flash-lite`.
-   - `GEMINI_MODEL`: model id. When unset, `lib/gemini-model.ts` uses `gemini-3.8-flash`; a set value always wins (retired 1.5 and 2.0 ids fall back to the default).
-   - `USE_FIXTURE`: `1` skips Gemini. `/api/interpret` returns the offline interpretation of the case (see Offline interpretations); `/api/auto-reply`, `/api/demo/chat` and `/api/live-cases/refine` use their fixture and rule-based fallbacks.
-   - `GRADIUM_API_KEY`, `GRADIUM_REGION`, `GRADIUM_STT_URL`: speech-to-text for the live guest chat.
-   - `ARBIO_OPERATOR_TOKEN`: operator secret for `/company` and the operator APIs. Required in production (see Operator access).
-   - `TAVILY_API_KEY` (optional): operator-side web search in the refine panel (see Web search).
-   - `ARBIO_LEARNING_STORE_PATH`, `ARBIO_LEARNING_IN_MEMORY` (optional): where learned memory is kept (see Learned memory).
+3. Add your API keys to `.env.local`, or leave them empty to run with offline fallbacks.
 
-   Without a Gemini key the app still runs: the same fallbacks apply.
-
-3. **Run locally**
+4. Start the development server:
 
    ```bash
    npm run dev
    ```
 
-   This runs `scripts/build-tokens.mjs --watch` alongside `next dev`, so edits to `DESIGN.md` regenerate `app/tokens.generated.css`.
+   This command runs `scripts/build-tokens.mjs --watch` together with `next dev`.
+   Edits to `DESIGN.md` automatically regenerate `app/tokens.generated.css`.
 
-4. **Checks**
+### Environment Variables
 
-   ```bash
-   npm run typecheck
-   ```
+| Variable | Required | Description |
+|---|---|---|
+| `GOOGLE_GENERATIVE_AI_API_KEY` | Optional | Google AI Studio key for Gemini. Without it, the app uses offline fixtures and rule fallbacks. |
+| `GEMINI_MODEL` | Optional | Primary Gemini model ID. Defaults to `gemini-3.8-flash` (`lib/gemini-model.ts`). Retired 1.5 and 2.0 IDs fall back to the default. |
+| `GEMINI_SAFETY_MODEL` | Optional | Fast model for guest message safety checks. Defaults to `gemini-3.5-flash-lite`. |
+| `USE_FIXTURE` | Optional | Set to `1` to skip Gemini and use offline interpretations and rule fallbacks. |
+| `GRADIUM_API_KEY` | Optional | Gradium speech-to-text key for live voice input in `/guest/<sessionId>`. |
+| `GRADIUM_REGION` | Optional | Optional regional endpoint (`eu` or `us`). |
+| `GRADIUM_STT_URL` | Optional | Full Gradium endpoint URL. Overrides `GRADIUM_REGION`. |
+| `ARBIO_OPERATOR_TOKEN` | Production | Operator secret for `/company` and operator APIs. |
+| `TAVILY_API_KEY` | Optional | Enables opt-in operator web search in the refine panel. |
+| `ARBIO_LEARNING_STORE_PATH` | Optional | Custom file path for learned memory JSON storage. |
+| `ARBIO_LEARNING_IN_MEMORY` | Optional | Set to `1` to keep learned memory in process memory only. |
 
-   ```bash
-   npm test
-   ```
+### Verification Commands
 
-   ```bash
-   npm run build
-   ```
+Run these commands to verify types, tests, and the production build:
 
-## Operator access
+```bash
+npm run typecheck
+npm test
+npm run build
+```
 
-The live `/company` views and the operator APIs (`/api/live-cases` writes, `/api/learning`, `/api/live-cases/refine`) need operator authorization (`lib/operator-auth.ts`).
+The test suite (`tests/*.test.mjs`) verifies:
 
-- **`ARBIO_OPERATOR_TOKEN` set:** the operator enters the token once in `/company`. `POST /api/operator-session` checks it (constant-time) and sets an HttpOnly session cookie with a signed token that expires after 12 to 24 hours. Scripts may send the raw token as `Authorization: Bearer <token>`.
-- **Production without a token:** fail closed. Nothing is authorized and `/api/operator-session` answers 503.
-- **Development without a token:** `/company` is open for local demos, and the server logs a warning.
+- Design contract compliance (no raw hex colors, no drop shadows, no emojis, no exclamation marks in UI chrome).
+- Integrity of `data/` (unchanged files) and alignment of `lib/playbooks.ts` with `data/`.
+- Absence of access secrets in guest copy and offline interpretations.
+- Safety keyword recall, false-positive control, and live safety shifts.
+- Guest-safe draft construction, code-question splitting, and booking status logic.
+- Case closure rules, attention checks, cross-system signals, live plan generality, learned memory, and operator authentication.
 
-A static header such as `x-arbio-operator: 1` never grants access.
+## 7. Operator Access and Security
 
-## Learned memory (operator side only)
+Live `/company` views and operator APIs (`/api/live-cases` writes, `/api/learning`, `/api/live-cases/refine`) require operator authorization (`lib/operator-auth.ts`):
 
-`lib/learning-memory.ts` keeps short team notes for future cases, scoped to a unit, building or piece of equipment, plus learned changes to the default ticket plan. They are managed in the LEARNED MEMORY panel of `/company` through `/api/learning`.
+- **With `ARBIO_OPERATOR_TOKEN` set:** The operator enters the token once in `/company`. `POST /api/operator-session` verifies it in constant time and sets a signed `HttpOnly` cookie valid for 12 to 24 hours. Scripts can send `Authorization: Bearer <token>`.
+- **Production without a token:** Access fails closed. `/api/operator-session` returns HTTP `503`.
+- **Development without a token:** `/company` stays open for local demos and the server logs a warning.
 
-- Starting entries come only from the repair history in `data/cleaning_and_repairs.json` and cite their source exactly (`cleaning_and_repairs #<jobId>`, plus related jobs and knowledge entry titles).
-- Ticket edits, added or removed tickets, department updates and manual notes are stored as **proposed**. They only take effect after an operator approves them; editing an approved entry sets it back to proposed.
-- Learned notes are never sent to guests and never put into guest prompts. They are context for team-facing views (interpretation, refine). A stored wording suggestion is shown to the team only.
-- Tickets added by a learned plan are internal and never guest-visible.
-- Learned notes cite `Learned operator note · case <id>`, which is a label and never counts as a HOW_WE_WORK citation.
-- Units are matched by exact id or name only.
+Static headers such as `x-arbio-operator: 1` never grant access.
 
-Storage is a JSON file at `.runtime/learning-memory.json` (gitignored) plus an in-process cache. That works for a local demo on one machine. On serverless hosting the file system is read-only or per instance, so learned notes are not shared between instances and can disappear on a cold start. `ARBIO_LEARNING_IN_MEMORY=1` keeps the store in memory only; `ARBIO_LEARNING_STORE_PATH` moves the file.
+## 8. Offline Interpretations and Model Latency
 
-## Web search (operator side only)
+- **Offline interpretations:** When Gemini is disabled, fails, or times out (30 s), `/api/interpret` returns verified offline interpretations (`fixtures/s01-interpretation.json` for `S01`; `fixtures/interpretations/` for `S02` to `S14`). These files were generated via `node scripts/record-interpretations.mjs --base <dev server>`, verified against `data/`, and corrected by hand.
+- **Latency tuning:** Flash models run with thinking disabled (`lib/gemini-model.ts`). With thinking enabled, `gemini-3.8-flash` took about 35 s per interpretation and exceeded the timeout. With thinking off, interpretation takes 5 to 18 s and auto-reply takes 3 to 8 s. Timeouts are 30 s (interpretation), 15 s (auto-reply), 18 s (live chat), and 25 s (refine). Each endpoint falls back safely on timeout.
 
-`lib/tavily-search.ts` is used only from the refine panel in `/company`, and only when the operator ticks **Web search (unverified)** for that request (`webSearch: true`) and `TAVILY_API_KEY` is set. The result is shown next to the proposal with that label. It is never merged into tickets, never put into a prompt and never forwarded to a guest. Queries are stripped of personal data first: guest and staff names from `data/`, emails, phone numbers, reservation ids, door codes and other code-like tokens.
+## 9. Known Limitations
 
-## How grounding is enforced
+- **In-memory state:** Predefined case state lives in a client store, and live sessions live in a server-side map. Multi-instance serverless hosting does not share this state, and a full page reload resets the client store.
+- **Voice streaming on serverless:** `/api/demo/transcribe/stream` holds upstream voice streams in process memory. If a chunk hits another instance, the client falls back to one-shot `/api/demo/transcribe`.
+- **Local learned memory:** `.runtime/learning-memory.json` is a local file, not a shared database.
+- **Scripted timelines:** Only `S01`, `S04`, and `S09` include clickable event timelines. Dependent events wait for prerequisite messages or actions. Because `data/` has no "technician arrived" event, the conditional 16:45 event gates on the 11:40 offer.
+- **Past clock times:** Event drafts use scenario times. Any time already past on the case clock is removed from guest drafts and shown as `CONFIRMING TIME`.
+- **Session binding:** Starting a chat from `/stays/<unitId>` binds the session server-side to that apartment and its current or next booking. Legacy links without a binding default to Lindenhof Loft 31.
+- **Step-by-step guides:** Interactive self-help guides (boiler reset, doors, Wi-Fi, stay requests) are authored for Loft 31 only. Other apartments get the safety triage guide and answers grounded in their own unit data and knowledge entries.
+- **Illustrations:** Apartment images in `public/units/` are generated illustrations based on listing descriptions, not real photos from `data/`.
+- **Split code questions:** In live chat, the system splits a message that combines a code request with another topic by sentence. It answers the other topic and refuses the code request. In predefined mode, the auto-reply hands the whole message over.
+- **Shared operator token:** Operator access uses one shared token rather than individual user accounts.
 
-- **Citations:** `/api/interpret` sends only the HOW_WE_WORK sections relevant to the case and checks every rule citation server-side against those sections and the case's knowledge entry titles. Invalid citations are kept but marked `Unverified source:` so no needed action is hidden.
-- **Safety check of every guest message** (`lib/safety-assessor.ts`), three steps:
-  1. Deterministic keyword tiers (`lib/keyword-match.ts` `classifySafetyTier`, English, German, French, Spanish, Italian). Unambiguous danger (gas smell, "on fire", unconscious, break-in, water from the ceiling, a child locked in, ...) is final: 112 first and the HOW_WE_WORK 11 emergency plan, without asking the model. Locked out is the HOW_WE_WORK 6 handover. Unclear words ("smoke", "police", "verletzt", "brennt") and harmless phrases ("fire extinguisher", "Can I smoke", "Licht brennt") are separated.
-  2. For unclear words, and for messages without any safety word, a small fast model (`GEMINI_SAFETY_MODEL`, default `gemini-3.5-flash-lite`, about 0.5 s) returns a risk probability with a category and a one-line summary, from the message, the last chat lines and the apartment's technical data. It never writes to the guest.
-  3. Fixed thresholds decide (`decideSafety`): unclear word >= 0.5 danger, >= 0.2 urgent handover, else normal; no safety word >= 0.8 danger, >= 0.5 urgent. Without the model an unclear word counts as danger (fail closed; "police" alone as urgent).
-  The verdict is registered per message (`lib/safety-verdicts.ts`), so the live store, replanner and playbooks follow it. The team inbox shows the latest check (verdict, probability, who decided). `node scripts/eval-safety.mjs --base <server>` runs 45 messages through the chat; last run: 19/19 dangers, 5/5 people needing help, 21/21 harmless messages left alone.
-- **Guest safety (other guards):** compensation and a request for a human hand over deterministically. Guest-facing prompts contain no internal notes, owner details, codes, learned notes or web search results, conversation text is passed as delimited untrusted data, and every model reply is checked for access codes, internal names and phone numbers before it is sent.
-- **Guest drafts:** `lib/guest-safe-draft.ts` never copies team text to the guest. It uses fixed sentences, takes a time only when the reply has exactly one unambiguous, non-negated time, and removes times that are already past. Every guest-facing update in `/company` is a draft until a team member approves it, and a draft can only be approved after the plan was dispatched to the teams (the server answers 409 otherwise); direct team messages are always possible.
-- **Safety reports:** gas, smoke, fire, sparks, water from the ceiling and similar reports (English, German, French, Spanish, Italian) get the 112 line first, mark the live case urgent and switch it to an emergency plan built from HOW_WE_WORK 11 (first message within 5 minutes, on-call property management, updates every 30 minutes). The guest card shows the 112 line at once; the emergency tickets wait for dispatch.
-- **Shifts:** ticket owners follow the Saturday roster in `data/people.json` by Berlin time (Guest Communication Lena 07–15, Tomás 15–23, Marek night phone; Central Ops Felix 09–17, otherwise carried by Guest Communication).
-- **Refine:** `/api/live-cases/refine` returns a proposal only. Owners come from the Saturday roster (Guest Experience works Mon to Fri only, so it is never assigned on Saturday), guest-facing ticket fields are never changed, new tickets are internal, and a model proposal that adds a time, amount or promise not already in the case is replaced by the rule-based result.
-- **Cross-checks:** `lib/data-signals.ts` reads other systems in `data/` for the unit of a case: a smart lock below 20% battery before the next arrival, two overlapping live stays in the unit (HOW_WE_WORK 10.1), and unread emails in the ops mailbox about the building (matched by street, building side and door number). The team view lists them under NEEDS ATTENTION with their record id, and `/api/interpret` gets them together with the neighbouring stays and the cleaning plan of the unit. Nothing from here goes to a guest.
-- **No codes in drafts:** every access code, wifi password and mailbox door code is replaced by `[code removed]` in a suggested guest draft before the team sees it.
-- **Tests:** `tests/` cover the design contract (no hex colors, no shadows, no emojis or exclamation marks in UI chrome), that `data/` is unchanged, that no access secret appears in guest copy, keyword recall and false positives, the draft builder, learned memory and operator auth, that facts mirrored in `lib/playbooks.ts` match `data/`, the closure rule, the attention checks, the data cross-checks, the code-question split, and that every situation has an offline interpretation without secrets.
+## 10. Design Pipeline and Technologies
 
-## How a live plan is made
+### Design Pipeline
 
-Nothing is planned per case or per message. A live session works for any apartment and any request:
+- `DESIGN.md` is the single source of truth for colors, typography, spacing, radii, and component contracts.
+- `scripts/build-tokens.mjs` extracts CSS blocks from section `8. Code` in `DESIGN.md` into `app/tokens.generated.css`. Never edit `app/tokens.generated.css` directly.
+- Components in `components/ui/` use semantic tokens only, light mode only, and zero drop shadows.
 
-1. **Rule plan at once (no model).** When the chat hands over, the case gets a plan from the rules: the playbooks (heating, building outage, wifi, broken item, safety, relocation) choose by the guest's words and the unit's own data (`lib/playbooks.ts` `heatingTypeFromTechnical`: own boiler -> HOW_WE_WORK 7, central or district heating -> 11, other heating -> 7). Any other request gets its tickets straight from the steps of the HOW_WE_WORK section that fits (`lib/section-plan.ts`): each numbered step becomes a ticket, owned by the team it names, cited as `HOW_WE_WORK <section>.<step>`. Owners follow the roster of the unit's city and the time of day.
-2. **Model plan right after (`lib/live-plan.ts`).** After the reply is sent, Gemini plans the case with the same grounding as `/api/interpret` (`lib/interpret-core.ts`): unit, building, reservation, the chat, every HOW_WE_WORK section, knowledge entries, repairs, cleaning plan, roster and the data cross-checks. Every step must cite its rule; the server checks each citation. The model plan replaces the rule plan only while nobody has touched it (not dispatched, not edited, not the emergency plan). If the model fails or is too slow, the rule plan stays. The team inbox shows `PLAN · RULES` or `PLAN · <model>`, and **Plan with Gemini** asks again.
-3. **Acceptance.** `tests/live-plan-generality.test.mjs` checks the rule plan for 7 apartments x 7 common requests (each must cite the fitting section and the on-call person of the city). `node scripts/eval-live-plans.mjs --base <server>` runs the same requests through the real chat for all 10 apartments and checks the model plans; the last run: 70 of 70 cite the fitting section with every source verified.
+### Partner Technologies
 
-## When a case is done
+- **Google Gemini (`@ai-sdk/google`) and Vercel AI SDK (`ai`):** Structured case interpretation, guest replies, safety scoring, and plan refinement via `generateObject` with Zod schemas.
+- **Gradium:** Speech-to-text for live guest chat.
+- **Tavily (optional):** Opt-in, PII-stripped operator web search labeled unverified.
+- **Next.js (App Router, TypeScript) and Tailwind CSS v4:** Web application framework with `next/font` (Inter Tight, Inter, JetBrains Mono).
+- **Zod:** Runtime validation for model outputs, API payloads, and fixtures.
 
-`lib/case-closure.ts` is the one closure rule for predefined cases and live sessions (HOW_WE_WORK Rules, "When a case is done"; 7.6):
+## 11. Attribution
 
-- The fix counts as confirmed when every guest-visible repair ticket is done (cases without a repair track use their bridge tickets). The guest confirming does not close repair work; the team does.
-- The guest counts as told when they confirmed, or when an approved update said it is fixed.
-- Internal tickets (owner, compensation) never block or close a case. They are listed as follow-ups.
+The Arbio wordmark (`public/arbio-logo.svg`) belongs to Arbio and is used only for the Arbio track at Big Berlin Hack 2026.
+All operational data in `data/` is synthetic hackathon data described in `ARBIO_README.md` and remains unmodified.
 
-The CASE CLOSURE card in `/company` lists what still blocks closure. A case moves to Resolved only when the rule holds.
-
-## Needs attention
-
-`lib/case-attention.ts` flags, on the case clock (simulated in predefined mode, real time in live mode): tickets past their due time, a guest waiting for an answer longer than "How fast" allows for the severity (urgent 5 minutes, high 2 hours), and an emergency case without a guest update for 30 minutes (HOW_WE_WORK 11.4). The data cross-checks above appear in the same card.
-
-## Offline interpretations
-
-Every situation has an interpretation that is served when Gemini is off, fails or times out (`/api/interpret`, 30 s): S01 from the hand-checked `fixtures/s01-interpretation.json`, S02 to S14 from `fixtures/interpretations/`. Those were recorded with `node scripts/record-interpretations.mjs --base <dev server>` (Gemini output at the 10:00 snapshot whose citations all passed the server check), then fact-checked against `data/` and corrected by hand. Re-record and re-check them after changing the prompt or the data.
-
-## Model latency
-
-Flash models run with thinking off (`lib/gemini-model.ts`); with thinking on, 3.8 Flash took about 35 s per interpretation and every call ran past its timeout. Measured with thinking off: interpretation 5 to 18 s, auto-reply 3 to 8 s. Timeouts: interpretation 30 s, auto-reply 15 s, live chat 18 s, refine 25 s. Each falls back to the offline or rule-based path.
-
-## Known limitations
-
-- Case state lives in memory: a client store for `/guest?case=` and `/company?case=`, and a server-side map of live sessions for `/guest/<sessionId>` and `/company`. On serverless hosting with several instances the live sync is not reliable, and a full reload clears the client store.
-- Live voice transcription (`/api/demo/transcribe/stream`) keeps the upstream stream in process memory. On serverless hosting a chunk can reach another instance; the client then falls back to the one-shot `/api/demo/transcribe`.
-- Learned memory is a local JSON file (see above), not a shared database.
-- Only S01, S04 and S09 have event timelines; events are replayed by clicking. An event that answers a scripted guest message waits until that message was sent (predefined mode), and an event that depends on an earlier one waits for it (both modes). The data has no "technician came" step, so the conditional 16:45 event is gated on the 11:40 offer only.
-- Event drafts carry the scenario's clock times; a time that is already past on the case clock is removed from guest drafts and shown as "CONFIRMING TIME".
-- A live session is bound to the apartment it was started for (Support on a stay view) and to that apartment's current or next reservation. The binding is made once, server-side; the client cannot switch it. Sessions without a binding (old links, `?debug=true`) use Lindenhof Loft 31.
-- The step-by-step guides in the live chat (boiler reset, doors, wifi, stay requests) are written for Loft 31 and only run there. Other apartments get the safety triage guide; everything else is answered from their own unit data and knowledge entries (Gemini, or the rule-based fallback), or handed to the team.
-- Apartment photos in `public/units/` are illustrations generated from each listing description, not photos from `data/`.
-- A guest message with a code question next to another concern is split by sentence: the other concern is answered, and the reply adds one sentence that codes are not shared in chat (live chat only; the predefined auto-reply hands such messages over).
-- Operator access is a single shared token, not per-user accounts.
-
-## Design pipeline
-
-- `DESIGN.md` is the single source of truth for colors, typography, spacing, radii and component contracts.
-- `scripts/build-tokens.mjs` extracts the fenced CSS blocks under section `8. Code` in `DESIGN.md` into `app/tokens.generated.css` (imported by `app/globals.css`). Never edit the generated file.
-- Components in `components/ui/` use only semantic tokens: light mode only, no drop shadows.
-
-## Partner technologies
-
-- **Google Gemini (`@ai-sdk/google`)** with the **Vercel AI SDK (`ai`)**: structured case interpretation, guest replies and plan refinement via `generateObject` against Zod schemas.
-- **Gradium**: speech-to-text for the live guest chat.
-- **Tavily** (optional): operator-side web search, labelled unverified.
-- **Next.js (App Router, TypeScript) and Tailwind CSS v4**, `next/font` (Inter Tight, Inter, JetBrains Mono).
-- **Zod**: validates model output, request payloads and the fixtures.
-
-## Attribution
-
-The Arbio wordmark (`public/arbio-logo.svg`) belongs to Arbio and is used solely for the Arbio track at Big Berlin Hack 2026. All operational data in `data/` is synthetic hackathon data described in `ARBIO_README.md` and is never modified.
