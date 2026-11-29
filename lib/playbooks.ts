@@ -671,7 +671,8 @@ export function detectPatternForCase(
   caseId: string,
   title: string,
   whatIsGoingOn: string,
-  unitName?: string
+  unitName?: string,
+  heatingType?: HeatingType | null
 ): ProblemPatternId {
   const known = KNOWN_SITUATIONS[caseId.toUpperCase()];
   if (known) return known.pattern;
@@ -697,7 +698,18 @@ export function detectPatternForCase(
   if (has("internet", "wifi", "wi-fi", "wlan", "router", "fritz")) {
     return "connectivity_outage";
   }
-  if (has("f.28", "f.29", "boiler", "gastherme", "therme", "heating", "heizung")) {
+  if (
+    has(
+      "f.28", "f.29", "boiler", "gastherme", "therme", "heating", "heizung", "radiator",
+      "heizkörper", "hot water", "warmwasser", "cold shower", "kalte dusche"
+    )
+  ) {
+    // With the unit's heating type from its data, the type decides the way.
+    if (heatingType === "building") return "building_utility_outage";
+    if (heatingType === "in_flat") return "appliance_or_fixture_issue";
+    if (heatingType === "own_boiler") {
+      return cityForUnit(unitName ?? "") === "Berlin" ? "heating_unit_failure" : "appliance_or_fixture_issue";
+    }
     if (unitName !== undefined && !OWN_BOILER_UNITS.has(unitName)) {
       // Building-wide heating or an unknown heating type: no specific plan.
       return "general_triage";
@@ -734,7 +746,32 @@ interface BlueprintContext {
   speaker: string;
 }
 
+/**
+ * How the unit is heated, read from data/units.json `profile.technical`
+ * (heatingTypeFromTechnical). Decides which HOW_WE_WORK way a heating
+ * complaint takes:
+ * - "own_boiler": a gas boiler in the flat; only this flat is affected, so
+ *   the normal repair way (HOW_WE_WORK 11.2 -> 7).
+ * - "building": central or district heating of the building; HOW_WE_WORK 11
+ *   (work out whether the building or only this flat is affected).
+ * - "in_flat": electric heaters, floor heating or AC in the flat; HOW_WE_WORK 7.
+ */
+export type HeatingType = "own_boiler" | "building" | "in_flat";
+
+export function heatingTypeFromTechnical(
+  technical: { heating?: string | null; boiler?: string | null } | null | undefined
+): HeatingType | null {
+  const heating = `${technical?.heating ?? ""}`.toLowerCase();
+  const boiler = `${technical?.boiler ?? ""}`.toLowerCase();
+  if (!heating && !boiler) return null;
+  if (/gas boiler|gastherme|combi boiler/.test(heating)) return "own_boiler";
+  if (/central|district|building|fernwärme|zentral/.test(heating)) return "building";
+  return "in_flat";
+}
+
 export interface BlueprintOptions {
+  /** Heating of the unit from its data; without it the known Lindenhof boiler flats are used. */
+  heatingType?: HeatingType | null;
   /**
    * First name of the Guest Communication person who signs the intro
    * ("this is <speaker> from the Arbio team"). Use the shift person from
@@ -754,7 +791,7 @@ export function createPatternBlueprint(
 ): PatternBlueprint {
   const id = caseId.toUpperCase();
   const known = KNOWN_SITUATIONS[id];
-  const patternId = detectPatternForCase(caseId, title, whatIsGoingOn, unitName);
+  const patternId = detectPatternForCase(caseId, title, whatIsGoingOn, unitName, options.heatingType);
   const city = known?.city ?? cityForUnit(unitName);
   const ctx: BlueprintContext = {
     caseId: id,

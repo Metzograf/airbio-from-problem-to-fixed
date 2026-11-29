@@ -1,0 +1,49 @@
+{
+  "caseType": "Heating and hot water outage due to scheduled building maintenance",
+  "severity": "high",
+  "scope": "building",
+  "summary": "Guest in flat 21 reported no hot water and cold radiators. An unread ops email confirms HV Brandl is replacing the circulation pump today from 08:00 to 16:00. This planned work shuts off hot water and heating for the entire front building.",
+  "alreadyTried": [
+    "Guest ran shower for 5 minutes after auto-reply advice",
+    "Guest confirmed both shower and radiators remain cold",
+    "Lena acknowledged at 09:14 that the team is checking"
+  ],
+  "escalate": false,
+  "escalationReasons": [],
+  "missingInfo": [
+    "Confirmation whether HV Brandl's maintenance work is progressing on schedule for completion by approximately 16:00"
+  ],
+  "mitigate": [
+    {
+      "action": "Inform Sarah that HV Brandl is conducting scheduled pump replacement work in the front building from 08:00 until approximately 16:00, affecting all heating and hot water, and provide reassurance of updates.",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 10,
+      "rule": "HOW_WE_WORK 11.3; HOW_WE_WORK 11.4"
+    },
+    {
+      "action": "Check with on-call Property Management whether mobile electric heaters or additional blankets can be dispatched if the flat gets too cold before 16:00.",
+      "team": "Property Management",
+      "person": "Sophie Wendt",
+      "dueInMinutes": 30,
+      "rule": "HOW_WE_WORK 11.4; HOW_WE_WORK Rules: Fix first, compensate second"
+    }
+  ],
+  "repair": [
+    {
+      "action": "Review unread email 'WG: Wartungsarbeiten Heizung Vorderhaus' from Lindenhof Grundbesitz GmbH and call HV Brandl emergency line (030 23125 299) to verify that pump replacement work is on track to finish by 16:00.",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 15,
+      "rule": "HOW_WE_WORK 11.4; Lindenhof: heating and hot water"
+    },
+    {
+      "action": "Follow up after 16:00 to confirm with the guest that hot water and central heating have been restored following completion of building works.",
+      "team": "Guest Communication",
+      "person": "Tomás Ribeiro",
+      "dueInMinutes": 375,
+      "rule": "HOW_WE_WORK 11.4; HOW_WE_WORK Rules: When a case is done"
+    }
+  ],
+  "guestMessageDraft": "Hi Sarah, thank you for your patience while we investigated. The building management (HV Brandl) is currently replacing the central heating circulation pump for the front building today. As a result, both heating and hot water are temporarily shut off across the building until approximately 16:00. We are closely monitoring the work and will update you as soon as service is restored or if we have further news."
+}

@@ -422,7 +422,7 @@ export async function POST(request: Request) {
 
   try {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 8000);
+    const timeoutId = setTimeout(() => controller.abort(), 15_000);
 
     try {
       const { object } = await generateObject({

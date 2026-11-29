@@ -1,11 +1,17 @@
+import { evaluateCaseClosure } from "@/lib/case-closure";
 import {
   formatReservationPartySize,
   formatReservationStayDates,
   loadActiveReservationForUnit,
+  loadUnitWithInheritance,
 } from "@/lib/data";
+import { buildSectionPlan, matchPlanSection } from "@/lib/section-plan";
 import {
   applyOperationalEvent,
+  cityForUnit,
   createPatternBlueprint,
+  heatingTypeFromTechnical,
+  type HeatingType,
   detectSafetySignal,
   guestPatternLabel,
   isGuestVisibleTicket,
@@ -162,6 +168,16 @@ export interface LiveCaseState {
   /** Operator-only: why the plan last changed. */
   planUpdatedReason?: string;
   /**
+   * Where the ticket plan came from: "rules" (playbooks and HOW_WE_WORK
+   * steps, lib/section-plan.ts) or "model" (Gemini, lib/live-plan.ts, with
+   * its citations checked). Missing means "rules".
+   */
+  planSource?: "rules" | "model";
+  /** Model id of a model plan. */
+  planModel?: string;
+  /** Model plan steps whose citation did not pass the check. */
+  planCitationIssues?: number;
+  /**
    * Operator-only one-line plan summary (set when a plan starts or switches).
    * Never overwritten by guest drafts; the plan card shows this, not the
    * last message to the guest.
@@ -184,6 +200,11 @@ const GLOBAL_KEY = "__arbioLiveMultiCaseStore__";
 interface StoreContainer {
   cases: Map<string, LiveCaseState>;
   counter: number;
+  /**
+   * Unit a guest session was started for (apartment list -> stay view ->
+   * Support). Set once, before the first message; never changed afterwards.
+   */
+  sessionUnits?: Map<string, string>;
 }
 
 // ---------------------------------------------------------------------------
@@ -649,6 +670,32 @@ export function toGuestSafeLiveCase(liveCase: LiveCaseState | null): GuestSafeLi
 // ---------------------------------------------------------------------------
 
 /** Unconditional reset: one session, or every session when no id is given. */
+function sessionUnitMap(): Map<string, string> {
+  const container = getStoreContainer();
+  if (!container.sessionUnits) container.sessionUnits = new Map();
+  return container.sessionUnits;
+}
+
+/**
+ * Binds a guest session to the unit it was started for. A session that is
+ * already bound, or already has a case, keeps its unit: the binding is made
+ * once when the guest opens Support from the stay view.
+ */
+export function bindLiveSessionUnit(sessionId: string, unitId: string): string {
+  const map = sessionUnitMap();
+  const existingCase = getStoreContainer().cases.get(sessionId);
+  const current = existingCase?.unitId ?? map.get(sessionId);
+  if (current) return current;
+  map.set(sessionId, unitId);
+  return unitId;
+}
+
+/** Unit of a guest session: its case, else the binding, else null. */
+export function liveSessionUnitId(sessionId: string): string | null {
+  const existingCase = getStoreContainer().cases.get(sessionId);
+  return existingCase?.unitId ?? sessionUnitMap().get(sessionId) ?? null;
+}
+
 export function resetLiveCases(sessionId?: string): void {
   const container = getStoreContainer();
   if (sessionId) {
@@ -687,14 +734,52 @@ export function resetLiveCase(ifUpdatedAt?: string, sessionId?: string): boolean
  * triage. Assistant replies are not passed: the building check asks "is
  * anyone in danger?", which must not pick the emergency plan.
  */
-function blueprintFor(existing: Pick<LiveCaseState, "guestFirstName" | "unitName">, guestText: string): PatternBlueprint {
-  return createPatternBlueprint(
+/** Heating type of a unit from its data (lib/playbooks heatingTypeFromTechnical). */
+function heatingTypeOfUnit(unitId: string | undefined): HeatingType | null {
+  if (!unitId) return null;
+  try {
+    return heatingTypeFromTechnical(loadUnitWithInheritance(unitId).profile.technical);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Rule-based plan for a live case. The playbook comes from the guest text
+ * and the unit's own data (heating type). When no specific playbook fits,
+ * the tickets come from the steps of the HOW_WE_WORK section that fits the
+ * request (lib/section-plan.ts), so every section is planned by its rules
+ * and nothing is written per case. The model plan (lib/live-plan.ts) can
+ * replace this plan before dispatch.
+ */
+function blueprintFor(
+  existing: Pick<LiveCaseState, "guestFirstName" | "unitName"> &
+    Partial<Pick<LiveCaseState, "unitId" | "cityName">>,
+  guestText: string
+): PatternBlueprint {
+  const blueprint = createPatternBlueprint(
     "LIVE",
     guestText.slice(0, 80),
     guestText,
     existing.guestFirstName || "Guest",
-    existing.unitName
+    existing.unitName,
+    { heatingType: heatingTypeOfUnit(existing.unitId) }
   );
+  if (blueprint.patternId !== "general_triage") return blueprint;
+  const section = matchPlanSection(guestText);
+  if (!section) return blueprint;
+  const hhmm = nowHHMM();
+  const plan = buildSectionPlan(
+    section,
+    (team) => ownerForTeamAt(team, existing.cityName ?? cityForUnit(existing.unitName), hhmm).owner
+  );
+  if (plan.tickets.length === 0) return blueprint;
+  return {
+    ...blueprint,
+    patternLabel: plan.title,
+    initialTickets: plan.tickets,
+    operatorSummary: plan.summary,
+  };
 }
 
 function planSummaryFor(blueprint: PatternBlueprint): string {
@@ -856,7 +941,7 @@ export function recordDemoChatTurn(params: {
   // route passes, never from the guest's message text: a guest writing
   // "Studio 11" must not switch the case to another flat.
   const resolvedHierarchy = resolveUnitByHint({
-    unitId: existing?.unitId,
+    unitId: existing?.unitId ?? (params.sessionId ? sessionUnitMap().get(params.sessionId) : undefined),
     unitName: existing?.unitName || params.unitName || DEFAULT_LIVE_UNIT_NAME,
   });
   const resolvedUnitName = resolvedHierarchy.unit.profile.name;
@@ -876,7 +961,12 @@ export function recordDemoChatTurn(params: {
   const channelName = existing?.channelName ?? activeRsv?.channelName ?? "direct";
 
   const blueprint = blueprintFor(
-    { guestFirstName, unitName: resolvedUnitName },
+    {
+      guestFirstName,
+      unitName: resolvedUnitName,
+      unitId: resolvedHierarchy.unitId,
+      cityName: resolvedCityName,
+    },
     guestText
   );
 
@@ -1168,6 +1258,74 @@ export function recordReplannedChatTurn(params: {
 // ---------------------------------------------------------------------------
 // Operator actions
 // ---------------------------------------------------------------------------
+
+/**
+ * Fingerprint of a plan the team has not touched: ticket ids, statuses and
+ * titles. A model plan replaces the rule plan only while this is unchanged.
+ */
+export function livePlanSignature(liveCase: LiveCaseState): string {
+  return liveCase.tickets.map((t) => `${t.id}|${t.status}|${t.title}`).join("\n");
+}
+
+/** True when a model plan may still replace the plan of this case. */
+export function canReplaceWithModelPlan(liveCase: LiveCaseState | null): boolean {
+  return Boolean(
+    liveCase &&
+      liveCase.planActivated &&
+      !liveCase.dispatchApproved &&
+      liveCase.planSource !== "model" &&
+      // The HOW_WE_WORK 11 emergency plan is fixed on purpose.
+      liveCase.patternId !== "safety_emergency" &&
+      !liveCase.safetyEscalatedAt
+  );
+}
+
+export interface ModelPlanInput {
+  tickets: ParallelTicket[];
+  model: string;
+  summary: string;
+  caseType: string;
+  severity: "urgent" | "high" | "medium" | "low";
+  scope: "reservation" | "unit" | "building";
+  citationIssues: number;
+  /** livePlanSignature at the time the model call started. */
+  basedOnSignature: string;
+}
+
+/**
+ * Replaces the rule plan with a model plan (lib/live-plan.ts). Refused when
+ * the plan was dispatched, edited or switched in the meantime: the team's
+ * work and the emergency plan always win. Returns null when refused.
+ */
+export function applyModelPlan(caseKey: string, input: ModelPlanInput): LiveCaseState | null {
+  const existing = findCase(caseKey);
+  if (!existing || !canReplaceWithModelPlan(existing)) return null;
+  if (livePlanSignature(existing) !== input.basedOnSignature) return null;
+  if (input.tickets.length === 0) return null;
+
+  const nowMs = Date.now();
+  const time = nowHHMM();
+  const tickets = stampTicketDueTimes(
+    withShiftOwners(input.tickets.map(normalizeVisibility), time, existing.cityName),
+    nowMs,
+    true
+  );
+  return saveCase({
+    ...existing,
+    tickets,
+    planSource: "model",
+    planModel: input.model,
+    planCitationIssues: input.citationIssues,
+    patternLabel: input.caseType.slice(0, 80) || existing.patternLabel,
+    severity: stricterSeverity(existing.severity, input.severity),
+    scope: input.scope,
+    planSummary: input.summary.replace(/\s+/g, " ").slice(0, 300),
+    planUpdatedReason: `Plan made by ${input.model} from HOW_WE_WORK and the data of ${existing.unitName} (${tickets.length} steps${
+      input.citationIssues > 0 ? `, ${input.citationIssues} with an unverified source` : ", every source checked"
+    }). Review it, then approve and dispatch.`,
+    updatedAt: new Date(nowMs).toISOString(),
+  });
+}
 
 export function generateLivePlanManually(
   caseKey: string,
@@ -1522,17 +1680,31 @@ export function confirmLiveGuestResolution(caseKey: string): LiveCaseState | nul
     author: guestCommunicationOnShift(time),
   };
 
+  const confirmedTickets = existing.tickets.map((t) =>
+    !t.isPlanB && isGuestVisibleTicket(t) && t.track === "bridge"
+      ? { ...t, status: "done" as const }
+      : t
+  );
+  // Resolved only when the shared closure rule holds; otherwise the case stays
+  // in progress until the team closes the open repair work.
+  const closure = evaluateCaseClosure({
+    tickets: confirmedTickets,
+    dispatched: existing.dispatchApproved,
+    guestConfirmed: true,
+    guestToldFixed: true,
+  });
+
   return saveCase({
     ...existing,
-    resolved: true,
+    resolved: closure.canClose,
     repairedAt: existing.repairedAt ?? nowMs,
     guestConfirmedAt: nowMs,
     lastGuestUpdateAt: nowMs,
-    tickets: existing.tickets.map((t) =>
-      !t.isPlanB && isGuestVisibleTicket(t) && (t.track === "bridge" || t.track === "repair")
-        ? { ...t, status: "done" as const }
-        : t
-    ),
+    // Same rule as the predefined store (lib/case-store.ts): the guest's
+    // confirmation ends the bridge work. Repair tickets are closed by the team
+    // that did the repair (HOW_WE_WORK 7.6), so an open one stays open and
+    // shows up as a closure blocker (lib/case-closure.ts).
+    tickets: confirmedTickets,
     progress: {
       ...existing.progress,
       currentStep: 4,
@@ -1842,7 +2014,10 @@ export function updateLiveTicketStatus(
       : status !== "done"
         ? undefined
         : existing.repairedAt,
-    resolved: allGuestVisibleDone ? existing.resolved : false,
+    // A guest who already confirmed plus the last repair ticket done closes the case.
+    resolved: allGuestVisibleDone
+      ? existing.resolved || existing.guestConfirmedAt !== undefined
+      : false,
     tickets: nextTickets,
     progress: syncGuestProgressFromTicketUpdate(changed, nextTickets, existing.progress, time),
     updatedAt: new Date(nowMs).toISOString(),

@@ -3,6 +3,7 @@ import { AppShell } from "@/components/AppShell";
 import { CompanyCaseWorkspace } from "@/components/CompanyCaseWorkspace";
 import { CompanyInboxWorkspace } from "@/components/CompanyInboxWorkspace";
 import { resolveOperatorAccess } from "./operator-access";
+import { loadDataSignalsForUnit } from "@/lib/data-signals";
 
 export const dynamic = "force-dynamic";
 
@@ -53,6 +54,7 @@ export default async function CompanyPage({ searchParams }: CompanyPageProps) {
         channelName={bundle.reservation.channelName}
         initialPredefinedMessages={bundle.initialMessages}
         startClockIso={bundle.startClockIso}
+        dataSignals={loadDataSignalsForUnit(bundle.unit.resourceId)}
       />
     </AppShell>
   );

@@ -1,0 +1,54 @@
+{
+  "caseType": "Suspected bed bugs and relocation request",
+  "severity": "urgent",
+  "scope": "unit",
+  "summary": "Guest reported waking up with bites and seeing bugs on the mattress seam, refusing to stay another night.\nImmediate relocation or cancellation must be arranged as the flat is uninhabitable.\nOwner Herr Lechner (lives in top 9) must be consulted before scheduling pest control or entering the unit.",
+  "alreadyTried": [
+    "Guest reported bug bites and insects at 09:15",
+    "Auto-reply sent acknowledgement to guest at 09:16"
+  ],
+  "escalate": true,
+  "escalationReasons": [
+    "Suspected bed bug infestation makes the unit uninhabitable and requires guest relocation",
+    "Pests are explicitly not covered by standard operational guidelines",
+    "Incoming guest arrives tomorrow and owner requires direct consultation before pest control actions"
+  ],
+  "missingInfo": [
+    "Availability of alternative Arbio accommodation in Vienna for tonight",
+    "Photographic confirmation of bed bugs from the guest",
+    "Owner Herr Lechner's response regarding inspection and choice of pest control"
+  ],
+  "mitigate": [
+    {
+      "action": "Check inventory for an available replacement apartment in Vienna for tonight and hold it if found",
+      "team": "Central Ops",
+      "person": "Felix Brandt",
+      "dueInMinutes": 30,
+      "rule": "HOW_WE_WORK 10.3; HOW_WE_WORK 10.4"
+    },
+    {
+      "action": "Contact guest to offer relocation option or free cancellation/refund of remaining night if no apartment is available",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 45,
+      "rule": "HOW_WE_WORK 10.5; HOW_WE_WORK 10.6"
+    }
+  ],
+  "repair": [
+    {
+      "action": "Contact owner Herr Lechner (top 9) to inform him of the bed bug report and align on professional pest inspection and treatment",
+      "team": "Property Management",
+      "person": "Katharina Gruber",
+      "dueInMinutes": 60,
+      "rule": "HOW_WE_WORK Rules: Owners; Stadtbahn Studio: working with the owner; Operational notes: property (prp-6ba760f356ae)"
+    },
+    {
+      "action": "Block unit calendar and coordinate upcoming arrival of Mateusz on 2026-11-29 pending pest control diagnosis",
+      "team": "Central Ops",
+      "person": "Felix Brandt",
+      "dueInMinutes": 120,
+      "rule": "HOW_WE_WORK 10.6; HOW_WE_WORK Not covered here"
+    }
+  ],
+  "guestMessageDraft": "Bonjour Chloé. Je suis sincèrement désolée pour cette situation très désagréable. Votre confort et votre bien-être sont notre priorité, et nous comprenons parfaitement que vous ne souhaitiez pas y passer une autre nuit. Nous vérifions immédiatement nos disponibilités pour vous proposer une solution de relogement pour ce soir, ou l'annulation sans frais de votre dernière nuit si aucune option ne convient. Nous revenons vers vous dès que nous avons du nouveau."
+}

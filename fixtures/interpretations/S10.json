@@ -1,0 +1,53 @@
+{
+  "caseType": "Noise complaint and police call",
+  "severity": "high",
+  "scope": "unit",
+  "summary": "Building management reported loud party with ~10 people until 02:30 and police called at 01:50.\nThis is the third complaint in 2026, prompting notification to owner Frau Reiter and requiring statement by Monday.\nImmediate intervention with current guest Rhys needed before the final night.",
+  "alreadyTried": [
+    "Guest asked on Nov 26 if they could invite friends for dinner, auto-reply allowed it reminding them of quiet hours 22:00-06:00"
+  ],
+  "escalate": true,
+  "escalationReasons": [
+    "Police were called by neighbours due to loud music and ~10 people on terrace/staircase",
+    "Third noise complaint in 2026 threatens lease/owner relationship with Hausverwaltung Pichler & Söhne",
+    "Hausverwaltung requires formal statement by Monday and is writing to unit owner Frau Reiter"
+  ],
+  "missingInfo": [
+    "Police intervention outcome and report details from 01:50",
+    "Current occupancy status and whether external visitors are still in the apartment",
+    "Potential damage to the penthouse, rooftop terrace, or common stairwell"
+  ],
+  "mitigate": [
+    {
+      "action": "Message guest Rhys to issue an immediate warning regarding the noise complaint and police intervention, stating strictly no outside visitors and enforcing quiet hours 22:00-06:00",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 15,
+      "rule": "HOW_WE_WORK Rules: Fix first, compensate second; HOW_WE_WORK Not covered here"
+    },
+    {
+      "action": "Alert on-call Vienna Property Manager Katharina Gruber regarding email 0c68605f-8d65-4806-a1b4-3efcace2cf91 from Hausverwaltung Pichler & Söhne about third complaint and Monday statement deadline",
+      "team": "Property Management",
+      "person": "Katharina Gruber",
+      "dueInMinutes": 30,
+      "rule": "HOW_WE_WORK Rules: Nights and weekends; Operational notes: property (prp-2a58d584daf5)"
+    }
+  ],
+  "repair": [
+    {
+      "action": "Review case details and draft formal statement for Hausverwaltung Pichler & Söhne due Monday regarding the incident and preventative measures",
+      "team": "Property Management",
+      "person": "Katharina Gruber",
+      "dueInMinutes": 2880,
+      "rule": "Hofgarten Residenz: Hausordnung (Auszug); HOW_WE_WORK Rules: Owners"
+    },
+    {
+      "action": "Inform cleaning staff Dario Lukić before Sunday departure clean (job 31215138) to inspect terrace and apartment for potential party damages or trash",
+      "team": "Sauber & Co Wien",
+      "person": "Dario Lukić",
+      "dueInMinutes": 120,
+      "rule": "HOW_WE_WORK Rules: Fix first, compensate second"
+    }
+  ],
+  "guestMessageDraft": "Dear Rhys, we received a formal complaint from building management regarding excessive noise and loud music last night between 23:00 and 02:30, as well as at least 10 people on the rooftop terrace and in the staircase, which led neighbours to contact the police. As stated in our house rules, quiet hours run strictly from 22:00 to 06:00, the terrace is closed for the winter season, and the apartment is for a maximum of 4 guests and no visitors are allowed after 22:00. Please ensure that all external visitors leave immediately and that quiet hours are respected without exception for the remainder of your stay. Thank you for your cooperation."
+}

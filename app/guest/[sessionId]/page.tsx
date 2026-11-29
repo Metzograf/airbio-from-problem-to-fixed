@@ -1,6 +1,9 @@
 import { redirect } from "next/navigation";
 import { isGuestSessionId } from "@/components/demo/guest-session-id";
+import { bindLiveSessionUnit, liveSessionUnitId } from "@/lib/live-demo-store";
+import { isKnownUnitId } from "@/lib/stays";
 import {
+  S01_UNIT_ID,
   findCaseIdWithConversation,
   listCasesWithConversations,
   loadGuestCaseBundle,
@@ -15,7 +18,7 @@ export const dynamic = "force-dynamic";
 
 interface GuestSessionPageProps {
   params: Promise<{ sessionId: string }>;
-  searchParams: Promise<{ debug?: string; demo?: string; debugCase?: string }>;
+  searchParams: Promise<{ debug?: string; demo?: string; debugCase?: string; unit?: string }>;
 }
 
 export default async function GuestSessionPage({
@@ -35,7 +38,15 @@ export default async function GuestSessionPage({
     ? (findCaseIdWithConversation(query.debugCase ?? "") ?? undefined)
     : undefined;
 
-  const unit = loadUnitWithInheritance();
+  // The apartment comes from the session binding made at Support. A new
+  // request from the chat passes `?unit=` for its fresh session id; an
+  // already bound session keeps its apartment whatever the query says.
+  const requestedUnit = query.unit?.trim() ?? "";
+  if (isKnownUnitId(requestedUnit)) {
+    bindLiveSessionUnit(sessionId, requestedUnit);
+  }
+  const unitId = liveSessionUnitId(sessionId) ?? S01_UNIT_ID;
+  const unit = loadUnitWithInheritance(unitId);
 
   let debugCases: DebugCaseOption[] = [];
   if (debugMode) {
@@ -60,7 +71,8 @@ export default async function GuestSessionPage({
     <DemoChatApp
       key={sessionId}
       initialSessionId={sessionId}
-      propertyLabel={unit.inherited.propertyName || unit.profile.name}
+      propertyLabel={unit.profile.name}
+      unitId={unitId}
       debugMode={debugMode}
       debugCases={debugCases}
       initialDebugCaseId={initialDebugCaseId}

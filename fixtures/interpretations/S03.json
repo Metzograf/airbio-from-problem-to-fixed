@@ -1,0 +1,67 @@
+{
+  "caseType": "Mould complaint with health risk and relocation request",
+  "severity": "urgent",
+  "scope": "unit",
+  "summary": "Guest reported black mould on bathroom ceiling and behind washing machine. Child has asthma and was coughing; family of four requests relocation for remaining four nights. Unit has documented recurring mould history.",
+  "alreadyTried": [
+    "Automatic message suggested airing the bathroom for 10 minutes after showering",
+    "Guest confirmed they already ventilate and stated mould was present upon arrival",
+    "Previous anti-mould paint treatment completed on 2026-10-16 and dehumidifier installed on 2026-10-21"
+  ],
+  "escalate": true,
+  "escalationReasons": [
+    "Health hazard involving a child with asthma exposed to recurring black mould",
+    "Guest explicitly requested relocation to another apartment for four remaining nights"
+  ],
+  "missingInfo": [
+    "Availability of a suitable 4-guest alternative unit in the same building or across Berlin",
+    "Operating status and power state of the Comedes dehumidifier currently in the bathroom"
+  ],
+  "mitigate": [
+    {
+      "action": "Acknowledge the situation with the guest, advise keeping bathroom door closed and running the Comedes dehumidifier if plugged in, while checking relocation options.",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 15,
+      "rule": "HOW_WE_WORK Rules: How fast; HOW_WE_WORK 10.2; Operational notes: unit (unt-f781c5368a2e)"
+    },
+    {
+      "action": "Search inventory and place a temporary hold on a suitable replacement unit accommodating 4 guests in Berlin.",
+      "team": "Central Ops",
+      "person": "Felix Brandt",
+      "dueInMinutes": 45,
+      "rule": "HOW_WE_WORK 10.3; HOW_WE_WORK 10.4"
+    },
+    {
+      "action": "Present relocation option to Camille Moreau, seek agreement, and if accepted, issue new access details manually and update cleaning schedules.",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 90,
+      "rule": "HOW_WE_WORK 10.5; HOW_WE_WORK 10.6"
+    }
+  ],
+  "repair": [
+    {
+      "action": "Create maintenance ticket for recurring bathroom ceiling and washing machine mould inspection with photos from guest.",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 30,
+      "rule": "HOW_WE_WORK 7.2; Garden Flat 02: mould history"
+    },
+    {
+      "action": "Conduct site inspection of bathroom mould and dehumidifier status at Lindenhof Garden Flat 02.",
+      "team": "Property Management",
+      "person": "Sophie Wendt",
+      "dueInMinutes": 120,
+      "rule": "HOW_WE_WORK 7.3; Operational notes: unit (unt-f781c5368a2e)"
+    },
+    {
+      "action": "Contact owner (Lindenhof Grundbesitz GmbH / Frau Weiß) regarding recurrence of mould, relocation status, and required remedial treatment prior to Sven's arrival on 2026-12-03.",
+      "team": "Property Management",
+      "person": "Sophie Wendt",
+      "dueInMinutes": 240,
+      "rule": "HOW_WE_WORK Rules: Owners; HOW_WE_WORK 7.5; Operational notes: property (prp-0efd576848a5)"
+    }
+  ],
+  "guestMessageDraft": "Bonjour Camille, nous vous remercions pour votre retour et pour les photos. La santé et le confort de votre fille ainsi que de votre famille sont notre priorité absolue. Nous prenons immédiatement en charge votre situation et nous recherchons actuellement un autre appartement adapté pour quatre personnes afin de vous reloger pour le reste de votre séjour. En attendant, merci de laisser le déshumidificateur allumé dans la salle de bain. Nous revenons vers vous dès que nous avons des nouvelles précises sur les disponibilités."
+}

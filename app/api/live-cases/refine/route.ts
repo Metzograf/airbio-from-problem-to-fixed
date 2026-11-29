@@ -527,7 +527,7 @@ export async function POST(request: Request) {
         const promptTickets = ticketsForPrompt(currentTickets);
         const modelId = resolveGeminiModel();
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 14000);
+        const timer = setTimeout(() => controller.abort(), 25_000);
         try {
           const { object } = await generateObject({
             model: google(modelId),

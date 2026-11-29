@@ -619,6 +619,31 @@ export function getWizardOptionLabel(
   return option ? t(option.label, language) : null;
 }
 
+/** The unit the step-by-step guides were written for (Lindenhof Loft 31). */
+export const WIZARD_UNIT_ID = "unt-a80ad179fd0b";
+
+/**
+ * Heating, door, wifi and stay-request guides quote Loft 31 and Lindenhof
+ * facts (boiler reset, courtyard gate, router place, street parking). Only the
+ * safety triage is generic (HOW_WE_WORK 11), so another unit gets only that.
+ */
+export function wizardAllowedForUnit(wizardId: string, unitId: string): boolean {
+  return unitId === WIZARD_UNIT_ID || wizardId === "building_emergency";
+}
+
+/** Handover reply used instead of a guide that does not fit the unit. */
+export function wizardHandoverResult(lang: WizardLanguage): {
+  reply: string;
+  sources: string[];
+  handover: boolean;
+} {
+  return {
+    reply: lang === "de" ? WIZARD_HANDOVER_DE : WIZARD_HANDOVER_EN,
+    sources: [SRC_AUTO_REPLY],
+    handover: true,
+  };
+}
+
 export function matchWizardForMessage(
   message: string,
   language?: WizardLanguage
@@ -1197,6 +1222,42 @@ export function isAccessCodeRequestOnly(message: string): boolean {
   if (NOT_ACCESS_CODE_RE.test(lower)) return false;
   if (LOCKOUT_RE.test(lower)) return false;
   return ACCESS_CONTEXT_RE.test(lower) || lower.trim().length <= 60;
+}
+
+/**
+ * Splits a message that asks for an access code next to another concern
+ * ("The wifi is down. Also what is the door code?"). Each sentence is checked
+ * on its own, so a "not working" in the wifi sentence does not turn the code
+ * question into a lock-out. `applies` is true only when at least one sentence
+ * is a plain code request and at least one other sentence remains; `rest`
+ * then holds the other sentences for normal routing.
+ */
+export function splitAccessCodeRequest(message: string): {
+  applies: boolean;
+  rest: string;
+} {
+  const sentences = message
+    .split(/(?<=[.?!])\s+|\n+|\s+(?=(?:also|and also|außerdem|ausserdem|und noch)\b)/i)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (sentences.length < 2) return { applies: false, rest: message };
+  const codeSentences = sentences.filter((s) => isAccessCodeRequestOnly(s));
+  const others = sentences.filter((s) => !codeSentences.includes(s));
+  if (codeSentences.length === 0 || others.length === 0) {
+    return { applies: false, rest: message };
+  }
+  // A lock-out anywhere in the message is handled as a lock-out, not split.
+  if (others.some((s) => LOCKOUT_RE.test(s) && ACCESS_CONTEXT_RE.test(s))) {
+    return { applies: false, rest: message };
+  }
+  return { applies: true, rest: others.join(" ") };
+}
+
+/** One sentence added to a reply when a split-off code question was answered. */
+export function accessCodeRequestNote(lang: WizardLanguage): string {
+  return lang === "de"
+    ? "Codes kann ich in diesem Chat aus Sicherheitsgründen nicht teilen, beim Zugang hilft dir unser Team."
+    : "For your safety, I cannot share codes in this chat; our team will help you with access.";
 }
 
 /** Neutral reply to a code question (HOW_WE_WORK 6.1: the team gives access after checking). */

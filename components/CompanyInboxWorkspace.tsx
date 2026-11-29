@@ -29,6 +29,9 @@ import { ownerForTeamAt } from "@/lib/playbooks";
 import type { LearnedMemoryEntry } from "@/lib/learning-memory";
 import { toGuestStatusView } from "@/lib/guest-status-view";
 import { GuestProgressCard } from "@/components/GuestProgressCard";
+import { CaseClosureCard } from "@/components/CaseClosureCard";
+import { evaluateCaseClosure, type ClosureStatus } from "@/lib/case-closure";
+import { evaluateAttention, type AttentionItem } from "@/lib/case-attention";
 import {
   Badge,
   Button,
@@ -224,6 +227,63 @@ function clearResetMarker(): void {
 }
 
 /** Emergency plan after a safety report (HOW_WE_WORK 11). */
+/** Epoch ms of a Berlin "HH:MM" from today (live chat timestamps carry no date). */
+function berlinTodayMs(hhmm: string, nowMs: number): number | null {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
+  if (!m) return null;
+  const nowLabel = berlinTimeOf(nowMs);
+  const [nh, nm] = nowLabel.split(":").map(Number);
+  const diffMin = nh * 60 + nm - (Number(m[1]) * 60 + Number(m[2]));
+  return nowMs - (diffMin < 0 ? diffMin + 24 * 60 : diffMin) * 60_000;
+}
+
+/**
+ * Oldest guest message nobody has answered yet. Before the handover an
+ * automatic reply counts as an answer, after it only the team does.
+ */
+function liveGuestWaitingSince(c: LiveCaseState, nowMs: number): number | null {
+  let since: string | null = null;
+  let handedOver = false;
+  for (const m of c.messages) {
+    if (m.handover) handedOver = true;
+    if (m.role === "user") {
+      if (since === null) since = m.timestamp;
+    } else if (m.role === "team" || (m.role === "assistant" && !handedOver && !m.handover)) {
+      since = null;
+    }
+  }
+  return since ? berlinTodayMs(since, nowMs) : null;
+}
+
+/** Live case view for the shared closure rule and attention checks. */
+function liveClosureAndAttention(
+  c: LiveCaseState,
+  signals: AttentionItem[],
+  nowMs: number
+): { closure: ClosureStatus; attention: AttentionItem[] } {
+  const closure = evaluateCaseClosure({
+    tickets: c.tickets,
+    dispatched: c.dispatchApproved,
+    guestConfirmed: c.guestConfirmedAt !== undefined,
+    guestToldFixed: Boolean(c.progress?.awaitingGuestConfirmation),
+  });
+  const attention = [
+    ...evaluateAttention({
+      tickets: c.tickets,
+      dispatched: c.dispatchApproved,
+      severity: c.severity,
+      nowMs,
+      guestWaitingSinceMs: c.handover ? liveGuestWaitingSince(c, nowMs) : null,
+      emergency: isEmergencyCase(c),
+      lastGuestUpdateMs: c.lastGuestUpdateAt,
+      settled: c.resolved || c.guestConfirmedAt !== undefined,
+      formatTime: berlinTimeOf,
+    }),
+    ...signals,
+  ];
+  return { closure, attention };
+}
+
 function isEmergencyCase(c: LiveCaseState): boolean {
   return c.patternId === "safety_emergency" || Boolean(c.safetyEscalatedAt);
 }
@@ -1112,6 +1172,8 @@ export function CompanyInboxWorkspace({
   const [eventsForCase, setEventsForCase] = useState<{
     sessionId: string;
     events: CaseEventOption[];
+    /** Cross-checks over data/ for the unit of the case (lib/data-signals.ts). */
+    signals?: AttentionItem[];
   } | null>(null);
   // Full record of the selected case (GET ?sessionId= / action responses).
   // The cases list may omit heavy fields such as photo data, so guest photos
@@ -1261,6 +1323,7 @@ export function CompanyInboxWorkspace({
         cases?: LiveCaseState[];
         liveCase?: LiveCaseState | null;
         availableEvents?: CaseEventOption[];
+        dataSignals?: AttentionItem[];
       };
       const list = data.cases ?? [];
       setAllCases(list);
@@ -1272,6 +1335,7 @@ export function CompanyInboxWorkspace({
         setEventsForCase({
           sessionId: data.liveCase.sessionId,
           events: data.availableEvents ?? [],
+          signals: data.dataSignals ?? [],
         });
         setSelectedLiveCase(data.liveCase);
       }
@@ -1354,6 +1418,7 @@ export function CompanyInboxWorkspace({
     cases?: LiveCaseState[];
     liveCase?: LiveCaseState | null;
     availableEvents?: CaseEventOption[];
+    dataSignals?: AttentionItem[];
   }) {
     if (data.cases) {
       setAllCases(data.cases);
@@ -1367,6 +1432,7 @@ export function CompanyInboxWorkspace({
         setEventsForCase({
           sessionId: data.liveCase.sessionId,
           events: data.availableEvents,
+          signals: data.dataSignals ?? [],
         });
       }
     }
@@ -1391,6 +1457,7 @@ export function CompanyInboxWorkspace({
         cases?: LiveCaseState[];
         liveCase?: LiveCaseState | null;
         availableEvents?: CaseEventOption[];
+        dataSignals?: AttentionItem[];
       } = {};
       try {
         data = (await res.json()) as typeof data;
@@ -1467,6 +1534,10 @@ export function CompanyInboxWorkspace({
   const availableEvents: CaseEventOption[] =
     activeCase && eventsForCase?.sessionId === activeCase.sessionId
       ? eventsForCase.events
+      : [];
+  const activeDataSignals: AttentionItem[] =
+    activeCase && eventsForCase?.sessionId === activeCase.sessionId
+      ? (eventsForCase.signals ?? [])
       : [];
 
   // Reset case-scoped draft/proposal inputs whenever switching cases to prevent cross-case overwrites
@@ -2017,13 +2088,13 @@ export function CompanyInboxWorkspace({
             href={
               activeCase
                 ? `/guest/${encodeURIComponent(activeCase.sessionId)}`
-                : "/guest"
+                : "/stays"
             }
             className="flex items-center justify-between rounded-[var(--radius-lg)] border border-divider bg-bg px-3 py-2 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-tint hover:text-fg"
           >
             <span>GUEST CHAT</span>
             <span className="truncate max-w-[110px]">
-              {activeCase ? activeCase.sessionId : "/GUEST"}
+              {activeCase ? activeCase.sessionId : "/STAYS"}
             </span>
           </Link>
         </div>
@@ -2104,9 +2175,9 @@ export function CompanyInboxWorkspace({
                 land in New Cases sorted by priority.
               </p>
               <div className="flex items-center gap-2 pt-2">
-                <Link href="/guest">
+                <Link href="/stays">
                   <Button variant="highlight" size="sm">
-                    Open /guest
+                    Open apartments
                   </Button>
                 </Link>
                 <Link href="/guest?debug=true">
@@ -2533,6 +2604,33 @@ export function CompanyInboxWorkspace({
                 {operatorPlanSummary(activeCase)}
               </p>
 
+              {activeCase.planActivated ? (
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="font-mono text-label-s uppercase opacity-75">
+                    {activeCase.planSource === "model"
+                      ? `PLAN · ${(activeCase.planModel ?? "MODEL").toUpperCase()}`
+                      : "PLAN · RULES"}
+                  </span>
+                  {!activeCase.dispatchApproved &&
+                  activeCase.planSource !== "model" &&
+                  !isEmergencyCase(activeCase) ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() =>
+                        void postAction(
+                          { action: "model_plan", caseKey: activeCase.sessionId },
+                          "Plan made by Gemini from HOW_WE_WORK and the apartment data."
+                        )
+                      }
+                    >
+                      Plan with Gemini
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
+
               {activeCase.planUpdatedReason ? (
                 <div className="rounded-[var(--radius-lg)] bg-brand px-3 py-2 text-xs leading-4 text-[var(--text-on-brand)]">
                   <span className="font-mono text-label-s uppercase">
@@ -2659,6 +2757,11 @@ export function CompanyInboxWorkspace({
                 )}
               </div>
             </div>
+
+            {(() => {
+              const view = liveClosureAndAttention(activeCase, activeDataSignals, Date.now());
+              return <CaseClosureCard closure={view.closure} attention={view.attention} />;
+            })()}
 
             {/* Data-backed events (data/situations.json): replay what happened.
                 Rendered from the first payload for this case. An event that

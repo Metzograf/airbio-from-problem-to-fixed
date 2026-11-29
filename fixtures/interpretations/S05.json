@@ -1,0 +1,57 @@
+{
+  "caseType": "Broken washing machine miscommunicated before arrival",
+  "severity": "medium",
+  "scope": "unit",
+  "summary": "Guest inquired about washing football kits and auto-reply confirmed a washing machine, but it is currently out of order awaiting parts.\nGuests arrive today at 15:00 and stay through 02.12.2026.\nBuilding door code changes on 01.12.2026, which falls during their stay.\nThe previous guest may stay until 12:30, but departure clean job 31295767 is still set for 11:30.",
+  "alreadyTried": [
+    "Automatic message confirmed washing machine and dryer availability at 08:56",
+    "Technician diagnosed worn motor carbon brushes on 20.11.2026 (job #31730940) and ordered replacement parts"
+  ],
+  "escalate": false,
+  "escalationReasons": [],
+  "missingInfo": [
+    "Location and operating hours of the nearest laundromat open on Sunday in Berlin for guest alternatives",
+    "Whether the unit has been prepared with 5 towel sets and sofa bed made for 5 guests",
+    "Whether the departure clean can still finish by 15:00 after the previous guest leaves at 12:30"
+  ],
+  "mitigate": [
+    {
+      "action": "Correct the automated reply by informing Carlos in Spanish that the washing machine is out of order awaiting parts, the dryer works, and provide guidance on laundry alternatives",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 30,
+      "rule": "HOW_WE_WORK Rules: Fix first, compensate second; cleaning_and_repairs #31730940"
+    },
+    {
+      "action": "Move departure clean job 31295767 (11:30, Olena Shevchenko) to after the agreed 12:30 check-out of the previous guest and confirm with CleanCrew Berlin that the flat is ready for 15:00",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 30,
+      "rule": "HOW_WE_WORK 1.2; HOW_WE_WORK 1.3"
+    },
+    {
+      "action": "Confirm with cleaner Olena Shevchenko that the turnover clean prepares 5 towel sets and the sofa bed for 5 guests prior to 15:00 check-in",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 60,
+      "rule": "Operational notes: unit (unt-01c572fed84c)"
+    },
+    {
+      "action": "Schedule communication to send the new building door code (valid from 01.12.2026 as per email from Hausverwaltung) before 01.12.2026",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 240,
+      "rule": "Operational notes: property (prp-2907a8a99479); Kanalblick: building door code"
+    }
+  ],
+  "repair": [
+    {
+      "action": "Track open repair job #31143390 with ElektroBlitz Berlin for delivery and installation of motor carbon brushes, ensuring no repair date is promised prematurely",
+      "team": "Property Management",
+      "person": "Sophie Wendt",
+      "dueInMinutes": 1440,
+      "rule": "HOW_WE_WORK 7.3; cleaning_and_repairs #31143390"
+    }
+  ],
+  "guestMessageDraft": "Hola Carlos, te escribo para corregir la respuesta automática anterior. Lamentablemente, la lavadora se encuentra fuera de servicio debido a una pieza pendiente de recambio. La secadora en el baño funciona con normalidad. Les mantendremos informados sobre las opciones cercanas para el lavado de sus equipaciones. El mando del garaje (plaza 17, entrada por Kanalgasse) está en el cajón de la cocina, a la izquierda de los fogones; primero suban al apartamento y después aparquen."
+}

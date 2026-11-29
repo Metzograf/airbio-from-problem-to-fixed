@@ -1,0 +1,43 @@
+{
+  "caseType": "Stay extension request",
+  "severity": "medium",
+  "scope": "reservation",
+  "summary": "Arjun requested extending his stay at Hofgarten Classic 3 by one week until 7 December with billing to Fennwick & Doyle.\nThe unit is not free for the full week due to an incoming booking by Laura arriving on 2 December.\nAlternative units or partial stay options need to be evaluated before answering the guest.",
+  "alreadyTried": [
+    "Guest requested extension until 7 December via message at 08:05.",
+    "System sent auto-reply acknowledging the message."
+  ],
+  "escalate": false,
+  "escalationReasons": [],
+  "missingInfo": [
+    "Availability of alternative apartments in the same building or nearby from 2 December to 7 December",
+    "Whether Arjun accepts a move to another unit for 2 to 7 December",
+    "Current company billing and pricing details for the requested extension period"
+  ],
+  "mitigate": [
+    {
+      "action": "Acknowledge Arjun's extension request, explain that the current apartment has an incoming booking starting 2 December, and inform him that we are checking alternative options for the remaining dates.",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 60,
+      "rule": "HOW_WE_WORK 3.1"
+    }
+  ],
+  "repair": [
+    {
+      "action": "Check calendar availability with Central Ops to see if an alternative unit in the building or nearby is available for Arjun from 2 December to 7 December.",
+      "team": "Central Ops",
+      "person": "Felix Brandt",
+      "dueInMinutes": 120,
+      "rule": "HOW_WE_WORK 3.1; HOW_WE_WORK 10.3"
+    },
+    {
+      "action": "If extension in the same unit or a move is arranged, update or create the reservation, adjust the cleaning plan (job 31186268 on 2026-11-30), and arrange the company invoice for Fennwick & Doyle.",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 240,
+      "rule": "HOW_WE_WORK 3.3; HOW_WE_WORK Rules: Fix first, compensate second"
+    }
+  ],
+  "guestMessageDraft": "Hi Arjun, thank you for reaching out. We would love to keep hosting you. Hofgarten Classic 3 is currently available until 2 December, but there is an existing reservation arriving that day. We are checking right now whether we can extend you through 2 December and find a suitable alternative nearby for the remainder of your stay, or if other arrangements are possible. We will update you as soon as we have reviewed the calendar."
+}

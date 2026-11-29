@@ -1,0 +1,55 @@
+{
+  "caseType": "Wifi outage for remote worker",
+  "severity": "urgent",
+  "scope": "unit",
+  "summary": "Henrik, a remote worker staying 12 nights, lost internet at 08:30 and has a client call at 11:00.\nThe router (FRITZ!Box 5590) was restarted but the internet light remains off.\nThe automated reply gave outdated instructions for a retired Vodafone router.",
+  "alreadyTried": [
+    "Automatic reply instructed guest to restart a Vodafone Station",
+    "Guest restarted the FRITZ!Box in the flat",
+    "Guest verified the Internet light on the router stays off",
+    "Guest attempted to connect to visible networks"
+  ],
+  "escalate": true,
+  "escalationReasons": [
+    "Remote worker with critical client call in under one hour",
+    "On-site technical restart did not restore fiber connection"
+  ],
+  "missingInfo": [
+    "Status of fiber connection or provider-side outage for Am Kanalbogen 7",
+    "Availability of mobile hotspot or backup internet bridge from field ops",
+    "Whether neighbouring Arbio units exist in the building with reachable wifi"
+  ],
+  "mitigate": [
+    {
+      "action": "Reply to Henrik clarifying that the router is indeed the FRITZ!Box, acknowledging the 11:00 call deadline, and checking whether mobile tethering or nearby connectivity is possible while on-site ops is contacted.",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 10,
+      "rule": "HOW_WE_WORK Rules: Fix first, compensate second; HOW_WE_WORK 8.1"
+    },
+    {
+      "action": "Check with Field Ops Berlin whether a mobile 4G/5G backup router or pocket wifi can be delivered to Am Kanalbogen 7 before 11:00.",
+      "team": "Property Management",
+      "person": "Sophie Wendt",
+      "dueInMinutes": 20,
+      "rule": "HOW_WE_WORK Rules: How fast; HOW_WE_WORK 8.3"
+    }
+  ],
+  "repair": [
+    {
+      "action": "Create maintenance ticket for ElektroBlitz Berlin / fiber line diagnostic for FRITZ!Box 5590 at Kanalblick Work and Stay, and check Vodafone/provider line status.",
+      "team": "Property Management",
+      "person": "Sophie Wendt",
+      "dueInMinutes": 45,
+      "rule": "HOW_WE_WORK 8.4; cleaning_and_repairs #31906841"
+    },
+    {
+      "action": "Update check-in guide and knowledge base with new building door code (8124# effective 01.12.2026) per Hausverwaltung email 809c7b4d-424e-4c9c-a73a-828c40769c48, and correct outdated Vodafone info in unit wifi knowledge entry.",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 180,
+      "rule": "Kanalblick: building door code; Kanalblick 1.2 internet; Operational notes: property (prp-2907a8a99479)"
+    }
+  ],
+  "guestMessageDraft": "Hi Henrik, thank you for letting us know and apologies for the automated message mentioning the old router. You have the correct device with the FRITZ!Box. Since the internet light remains off after the restart, we are actively looking into emergency connection options for you and checking with our local team before your 11:00 call. We will update you as soon as we have concrete news."
+}

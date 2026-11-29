@@ -1,11 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
-import { NextResponse } from "next/server";
+import { NextResponse, after } from "next/server";
+import { generateLivePlan, wantsModelPlan } from "@/lib/live-plan";
 import { generateObject } from "ai";
 import { google } from "@ai-sdk/google";
 import { z } from "zod";
 import {
-  loadReservation,
+  S01_UNIT_ID,
+  loadActiveReservationForUnit,
   loadUnitWithInheritance,
   type KnowledgeEntry,
   type ResolvedUnit,
@@ -28,6 +30,7 @@ import {
 } from "@/lib/gemini-model";
 import {
   getLiveCase,
+  liveSessionUnitId,
   prepareBaseTicketsForCase,
   recordDemoChatTurn,
   recordReplannedChatTurn,
@@ -39,13 +42,17 @@ import {
   shouldReplanExistingCase,
 } from "@/lib/case-replanner";
 import {
+  accessCodeRequestNote,
   accessCodeRequestReply,
   advanceWizard,
+  wizardAllowedForUnit,
+  wizardHandoverResult,
   answerEquipmentQuestion,
   detectLanguage,
   findWizardInHistory,
   getWizardOptionLabel,
   isAccessCodeRequestOnly,
+  splitAccessCodeRequest,
   looksLikeProblemReport,
   looksLikeQuestion,
   matchWizardForMessage,
@@ -99,9 +106,10 @@ const RequestSchema = z.object({
   /** Live session id of /guest/[sessionId]; the case lives in the multi-session store. */
   sessionId: z.string().max(64).regex(SESSION_ID_RE).optional(),
   /**
-   * Accepted for client compatibility and ignored: the guest chat is always
-   * bound to the S01 reservation (Lindenhof Loft 31). A client-supplied unit
-   * never selects which unit's facts, codes or knowledge are used.
+   * Accepted for client compatibility and ignored. The unit comes from the
+   * session binding made when the guest opened Support from a stay view
+   * (lib/live-demo-store bindLiveSessionUnit); a client-supplied unit never
+   * selects which unit's facts, codes or knowledge are used.
    */
   unitName: z.string().max(160).optional(),
   messages: z
@@ -418,6 +426,14 @@ function runGroundedFallback(
   const lower = message.toLowerCase();
   const priorAssistant = priorBotText(history);
   const de = language === "de";
+  // Fixed answers below quote a knowledge entry. Each is used only when that
+  // entry belongs to the bound unit, its building, property or city.
+  const inScope = new Set(
+    selectUnitScopedKnowledge(unit, knowledge).map((k) => k.latestRevision.title)
+  );
+  const hasOwnBoiler = inScope.has("Gastherme Vaillant ecoTEC: reset and error codes");
+  const hasHouseManual = inScope.has("Lindenhof house manual");
+  const isBerlin = inScope.has("Berlin: Sundays and public holidays");
 
   // Safety first: danger signals always point to 112 and hand over (HOW_WE_WORK 11.1).
   if (isDangerMessage(message)) {
@@ -431,7 +447,7 @@ function runGroundedFallback(
   }
 
   // Direct boiler F.28 / F.29 handling when guest already gave the error code
-  if (/\bf\.?\s?(28|29)\b/i.test(lower)) {
+  if (hasOwnBoiler && /\bf\.?\s?(28|29)\b/i.test(lower)) {
     const alreadyReset =
       /(again|wieder|worked for|hat nicht|didn't|did not|tried|probiert|versucht)/i.test(lower) ||
       priorAssistant.includes("reset");
@@ -454,7 +470,7 @@ function runGroundedFallback(
   }
 
   // Direct boiler F.22 / F.75 handling (low pressure -> never self-refill, immediate handover)
-  if (/\bf\.?\s?(22|75)\b/i.test(lower)) {
+  if (hasOwnBoiler && /\bf\.?\s?(22|75)\b/i.test(lower)) {
     return {
       reply: de
         ? `Danke für den Hinweis. Bei F.22 oder F.75 ist der Wasserdruck zu niedrig. Bitte fülle die Therme nicht selbst auf. ${ARBIO_HANDOVER_DE}`
@@ -523,7 +539,7 @@ function runGroundedFallback(
         reply: de
           ? `Das WLAN heißt „${ssid}“. Aus Sicherheitsgründen teile ich in diesem Chat keine Passwörter. ${ARBIO_HANDOVER_DE}`
           : `The wifi network is "${ssid}". For your safety, I do not share passwords in this chat. ${ARBIO_HANDOVER_EN}`,
-        sources: ["Lindenhof Loft 31 unit data: wifiDetails", "HOW_WE_WORK 8.1"],
+        sources: [`${unit.profile.name} unit data: wifiDetails`, "HOW_WE_WORK 8.1"],
         handover: true,
       };
     }
@@ -552,6 +568,7 @@ function runGroundedFallback(
 
   // Sundays & public holidays (Berlin; the guest's unit is in Berlin)
   if (
+    isBerlin &&
     /(sunday|sonntag|holiday|feiertag|supermarket|supermarkt|pharmacy|apotheke|shop|geschäft|späti)/i.test(
       lower
     )
@@ -566,7 +583,7 @@ function runGroundedFallback(
   }
 
   // Luggage storage (Lindenhof)
-  if (/(luggage|baggage|suitcase|gepäck|koffer|bags & more|locker|schließfach)/i.test(lower)) {
+  if (hasHouseManual && /(luggage|baggage|suitcase|gepäck|koffer|bags & more|locker|schließfach)/i.test(lower)) {
     return {
       reply: de
         ? "Im Gebäude gibt es keine Gepäckaufbewahrung. Die nächsten Möglichkeiten sind Schließfächer am Hauptbahnhof oder der Shop \"Bags & More\" in der Kastanienallee (6 EUR pro Gepäckstück und Tag, geöffnet 9 bis 20 Uhr)."
@@ -577,7 +594,7 @@ function runGroundedFallback(
   }
 
   // Quiet hours / House rules / Trash / Bike room (Lindenhof house manual)
-  if (/(quiet|ruhezeit|trash|müll|bike|fahrrad|house rules|hausordnung)/i.test(lower)) {
+  if (hasHouseManual && /(quiet|ruhezeit|trash|müll|bike|fahrrad|house rules|hausordnung)/i.test(lower)) {
     return {
       reply: de
         ? "Ruhezeiten gelten von 22:00 bis 06:00 Uhr und sonntags. Der Fahrradraum ist links im Innenhof (tagsüber offen), die Mülltonnen stehen rechts im Innenhof."
@@ -588,7 +605,7 @@ function runGroundedFallback(
   }
 
   // Pets / Dogs (Lindenhof house manual)
-  if (/(dog|pet|hund|haustier)/i.test(lower)) {
+  if (hasHouseManual && /(dog|pet|hund|haustier)/i.test(lower)) {
     return {
       reply: de
         ? "Im gesamten Lindenhof sind keine Haustiere erlaubt."
@@ -790,9 +807,33 @@ function verifyHistory(
   });
 }
 
-/** The /demo guest is always bound to the S01 reservation (Lindenhof Loft 31). */
+/** Name of the unit the session is bound to (passed to the live store). */
 function boundUnitName(unit: ResolvedUnit): string {
   return unit.profile.name;
+}
+
+/** Unit of this guest session: bound at Support, Loft 31 for older sessions. */
+function sessionUnit(sessionId: string | undefined): ResolvedUnit {
+  const unitId = (sessionId && liveSessionUnitId(sessionId)) || S01_UNIT_ID;
+  try {
+    return loadUnitWithInheritance(unitId);
+  } catch {
+    return loadUnitWithInheritance(S01_UNIT_ID);
+  }
+}
+
+/**
+ * Drops sources that name another property or another flat (wizard and
+ * fallback texts written for Lindenhof Loft 31 cite Lindenhof entries).
+ */
+function scopeSourcesToUnit(sources: string[], unit: ResolvedUnit): string[] {
+  const property = unit.inherited.propertyName.toLowerCase();
+  return sources.filter((s) => {
+    const lower = s.toLowerCase();
+    if (lower.startsWith("lindenhof loft 31") && unit.resourceId !== S01_UNIT_ID) return false;
+    if (lower.startsWith("lindenhof") && !property.startsWith("lindenhof")) return false;
+    return true;
+  });
 }
 
 type GuardedReply = { reply: string; sources: string[]; handover: boolean };
@@ -830,6 +871,18 @@ function recordTurn(params: {
       handover: params.result.handover,
       sources: params.result.sources,
     });
+    // After a handover the rule plan is in place at once; the model plan
+    // (lib/live-plan.ts) is made after the reply is sent and replaces it if
+    // the team has not touched it yet.
+    if (wantsModelPlan(updated)) {
+      const sid = params.sessionId;
+      after(async () => {
+        const outcome = await generateLivePlan(sid);
+        if (outcome.status !== "applied") {
+          console.info(`[demo/chat] model plan for ${sid}: ${outcome.status} (${"reason" in outcome ? outcome.reason : ""})`);
+        }
+      });
+    }
     return {
       liveCase: toGuestSafeLiveCase(updated),
       dispatchApproved: Boolean(updated.dispatchApproved),
@@ -996,7 +1049,15 @@ export async function POST(request: Request) {
 
     const { sessionId, message, imageDataUrl, wizardAnswer } = parsed.data;
     const messages = verifyHistory(parsed.data.messages, sessionId);
-    const trimmedMessage = message.trim();
+    // The full text is what the guest wrote and what the team sees. Routing
+    // uses `trimmedMessage`: a code question next to another concern is split
+    // off (lib/demo-wizards.ts splitAccessCodeRequest), the other concern is
+    // answered normally and the reply gets one neutral "no codes" sentence.
+    const fullMessage = message.trim();
+    const codeSplit = wizardAnswer
+      ? { applies: false, rest: fullMessage }
+      : splitAccessCodeRequest(fullMessage);
+    const trimmedMessage = codeSplit.rest;
 
     if (imageDataUrl && imageDataUrl.length > MAX_IMAGE_DATA_URL_CHARS) {
       return NextResponse.json(
@@ -1012,15 +1073,19 @@ export async function POST(request: Request) {
     }
     const hasImage = Boolean(imageDataUrl);
 
-    // The guest is always bound to the S01 reservation (Lindenhof Loft 31);
+    // The unit comes from the session binding (Support on a stay view);
     // `unitName` from the client is ignored on purpose.
-    const sampleUnit = loadUnitWithInheritance();
+    const sampleUnit = sessionUnit(sessionId);
     const unitName = boundUnitName(sampleUnit);
 
     // 1. Handle structured follow-up wizard progression
     if (wizardAnswer) {
-      const result = advanceWizard(wizardAnswer);
-      const guarded = guardReply(result, wizardAnswer.language);
+      // Step-by-step guides carry Loft 31 facts: another unit gets the handover.
+      const result = wizardAllowedForUnit(wizardAnswer.wizardId, sampleUnit.resourceId)
+        ? advanceWizard(wizardAnswer)
+        : { ...wizardHandoverResult(wizardAnswer.language), wizard: null, wizardCompletedSummary: null };
+      const scopedResult = { ...result, sources: scopeSourcesToUnit(result.sources, sampleUnit) };
+      const guarded = guardReply(scopedResult, wizardAnswer.language);
       const optionLabel = getWizardOptionLabel(
         wizardAnswer.wizardId,
         wizardAnswer.stepId,
@@ -1044,7 +1109,7 @@ export async function POST(request: Request) {
         handover: guarded.handover,
         dispatchApproved: recorded.dispatchApproved,
         liveCase: recorded.liveCase,
-        wizard: guarded === result ? result.wizard : null,
+        wizard: guarded === scopedResult ? result.wizard : null,
         wizardCompletedSummary: result.wizardCompletedSummary,
         followUpQuestions: [],
         askHandoverConfirmation: false,
@@ -1059,7 +1124,25 @@ export async function POST(request: Request) {
       );
     }
 
-    const detectedLang = detectLanguage(trimmedMessage);
+    const detectedLang = detectLanguage(fullMessage);
+    /** guardReply plus the split-off code note (team takes over access, HOW_WE_WORK 6.1). */
+    const guardTurn = (
+      result: { reply: string; sources: string[]; handover: boolean },
+      language: WizardLanguage
+    ) => {
+      const guarded = guardReply(
+        { ...result, sources: scopeSourcesToUnit(result.sources, sampleUnit) },
+        language
+      );
+      if (!codeSplit.applies || /\bcodes?\b/i.test(guarded.reply)) return guarded;
+      return {
+        reply: `${guarded.reply} ${accessCodeRequestNote(language)}`.trim(),
+        sources: guarded.sources.includes("HOW_WE_WORK 6.1")
+          ? guarded.sources
+          : [...guarded.sources, "HOW_WE_WORK 6.1"],
+        handover: true,
+      };
+    };
     const existingCase = sessionId ? getLiveCase(sessionId) : null;
 
     // 2a. Deterministic answers that need neither the replanner, a wizard
@@ -1076,11 +1159,11 @@ export async function POST(request: Request) {
         loadAllAiEligibleKnowledge()
       );
       if (direct) {
-        const guarded = guardReply(direct, detectedLang);
+        const guarded = guardTurn(direct, detectedLang);
         const recorded = recordTurn({
           sessionId,
           unitName,
-          userText: trimmedMessage,
+          userText: fullMessage,
           hasImage,
           imageDataUrl,
           result: guarded,
@@ -1122,13 +1205,13 @@ export async function POST(request: Request) {
           guestMessage: trimmedMessage,
           detectedLanguage: detectedLang,
         });
-        const guarded = guardReply(
+        const guarded = guardTurn(
           activeCaseFollowUpReply(trimmedMessage, detectedLang, replan.reply, replan.sources),
           detectedLang
         );
         const updated = recordReplannedChatTurn({
           sessionId,
-          userText: trimmedMessage,
+          userText: fullMessage,
           hasImage,
           imageDataUrl: storableImage(hasImage, imageDataUrl),
           // The chat shows exactly the guarded reply; the replanner's guest
@@ -1167,7 +1250,14 @@ export async function POST(request: Request) {
     const WIZARD_CONFIDENCE_THRESHOLD = 0.8;
     const specificity = assessMessageSpecificity(trimmedMessage, messages);
     if (trimmedMessage && specificity.confidence < WIZARD_CONFIDENCE_THRESHOLD) {
-      const wizardMatch = matchWizardForMessage(trimmedMessage, detectedLang);
+      const rawWizardMatch = matchWizardForMessage(trimmedMessage, detectedLang);
+      // Step-by-step guides carry Loft 31 facts (boiler reset, doors, router):
+      // other units go to the model or the fallback, grounded in their own data.
+      const wizardMatch =
+        rawWizardMatch &&
+        wizardAllowedForUnit(rawWizardMatch.wizard.wizardId, sampleUnit.resourceId)
+          ? rawWizardMatch
+          : null;
 
       // 3a. Free text while a wizard is open, or the same topic again right
       //     after it: never restart the same wizard. The guest's words are
@@ -1188,14 +1278,14 @@ export async function POST(request: Request) {
         const wizardId = (answeringOpenWizard
           ? wizardContext.activeWizardId
           : wizardContext.recentWizardId) as string;
-        const guarded = guardReply(wizardFreeTextReply(wizardId, detectedLang), detectedLang);
+        const guarded = guardTurn(wizardFreeTextReply(wizardId, detectedLang), detectedLang);
         const handoverSummary = guardHandoverSummary(
           `${wizardTitle(wizardId) ?? "Wizard"}: guest wrote "${trimmedMessage.slice(0, 160)}"`
         );
         const recorded = recordTurn({
           sessionId,
           unitName,
-          userText: trimmedMessage,
+          userText: fullMessage,
           hasImage,
           imageDataUrl,
           result: guarded,
@@ -1222,7 +1312,7 @@ export async function POST(request: Request) {
         // Log the opening turn so the first guest message shows up in /company.
         // Locked out and building emergencies notify the team right away
         // (HOW_WE_WORK 6.1, 11.3); the wizard still runs as self-help.
-        const opening = guardReply(
+        const opening = guardTurn(
           {
             reply: wizardMatch.introReply,
             sources: wizardMatch.sources,
@@ -1234,7 +1324,7 @@ export async function POST(request: Request) {
         const recorded = recordTurn({
           sessionId,
           unitName,
-          userText: trimmedMessage,
+          userText: fullMessage,
           hasImage,
           imageDataUrl,
           result: openingIntact
@@ -1259,8 +1349,8 @@ export async function POST(request: Request) {
       }
     }
 
-    // 4. Load grounded repo data. The /demo guest is always bound to the S01
-    //    reservation (Lindenhof Loft 31); knowledge is scoped to that unit.
+    // 4. Load grounded repo data. Knowledge is scoped to the unit the session
+    //    is bound to (lib/arbio-system-prompt selectUnitScopedKnowledge).
     //    No learned memory and no web search in this guest path.
     const knowledge = loadAllAiEligibleKnowledge();
 
@@ -1272,7 +1362,7 @@ export async function POST(request: Request) {
         const modelId = resolveGeminiModel();
         let checkInTime: string | null = null;
         try {
-          checkInTime = loadReservation().checkInTime || null;
+          checkInTime = loadActiveReservationForUnit(sampleUnit.resourceId)?.checkInTime || null;
         } catch {
           checkInTime = null;
         }
@@ -1313,7 +1403,7 @@ export async function POST(request: Request) {
         }
 
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 12000);
+        const timeoutId = setTimeout(() => controller.abort(), 18_000);
 
         try {
           const { object } = await generateObject({
@@ -1328,7 +1418,7 @@ export async function POST(request: Request) {
 
           const answerLang: WizardLanguage = object.language;
           // Empty sources stay empty: no pseudo-source is invented.
-          const guarded = guardReply(
+          const guarded = guardTurn(
             {
               reply: object.reply.replace(/!/g, "."),
               sources: filterModelSources(object.sources, sampleUnit, knowledge),
@@ -1355,7 +1445,7 @@ export async function POST(request: Request) {
           const recorded = recordTurn({
             sessionId,
             unitName,
-            userText: trimmedMessage,
+            userText: fullMessage,
             hasImage,
             imageDataUrl,
             result: guarded,
@@ -1394,7 +1484,7 @@ export async function POST(request: Request) {
     }
 
     // 6. Deterministic bilingual repo-grounded fallback
-    const fallback = guardReply(
+    const fallback = guardTurn(
       runGroundedFallback(
         trimmedMessage,
         detectedLang,
@@ -1409,7 +1499,7 @@ export async function POST(request: Request) {
     const recorded = recordTurn({
       sessionId,
       unitName,
-      userText: trimmedMessage,
+      userText: fullMessage,
       hasImage,
       imageDataUrl,
       result: fallback,

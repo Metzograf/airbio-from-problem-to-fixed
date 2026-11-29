@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import type {
   WizardCompletedItem,
@@ -74,6 +75,8 @@ export interface DebugCaseOption {
 interface DemoChatAppProps {
   initialSessionId?: string;
   propertyLabel: string;
+  /** Apartment this session is bound to (stay view -> Support). */
+  unitId?: string;
   debugMode?: boolean;
   debugCases?: DebugCaseOption[];
   /** Preselected case in the debug panel (from `/demo?case=Sxx`). */
@@ -355,6 +358,7 @@ function readAllGuestHistoryFromStorage(
 export function DemoChatApp({
   initialSessionId,
   propertyLabel,
+  unitId,
   debugMode = false,
   debugCases = [],
   initialDebugCaseId,
@@ -1711,9 +1715,12 @@ export function DemoChatApp({
       recorderRef.current = null;
     }
     const nextId = createSessionId();
-    router.push(
-      debugMode ? `/guest/${nextId}?debug=true` : `/guest/${nextId}`
-    );
+    // A new request stays with the same apartment.
+    const params = new URLSearchParams();
+    if (debugMode) params.set("debug", "true");
+    if (unitId) params.set("unit", unitId);
+    const query = params.toString();
+    router.push(query ? `/guest/${nextId}?${query}` : `/guest/${nextId}`);
   };
 
   const handleDeleteSession = async (targetSessionId: string) => {
@@ -1837,19 +1844,40 @@ export function DemoChatApp({
                 ) : null}
               </button>
 
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src="/arbio-logo.svg"
-                alt="Arbio"
-                className="h-5 w-auto shrink-0"
-              />
-              <span
-                aria-hidden="true"
-                className="hidden h-4 w-px shrink-0 bg-divider sm:inline-block"
-              />
-              <span className="hidden truncate font-mono text-label-s uppercase text-fg-muted sm:inline">
-                {propertyLabel}
-              </span>
+              {unitId ? (
+                <Link
+                  href={`/stays/${unitId}`}
+                  aria-label={`Back to your stay at ${propertyLabel}`}
+                  className="flex min-h-11 min-w-0 items-center gap-2.5 rounded-lg text-fg transition-colors hover:text-fg-subtle"
+                >
+                  <span aria-hidden="true" className="font-mono text-label-m">←</span>
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src="/arbio-logo.svg"
+                    alt=""
+                    className="hidden h-5 w-auto shrink-0 sm:block"
+                  />
+                  <span className="truncate font-mono text-label-s uppercase text-fg-muted">
+                    {propertyLabel}
+                  </span>
+                </Link>
+              ) : (
+                <>
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src="/arbio-logo.svg"
+                    alt="Arbio"
+                    className="h-5 w-auto shrink-0"
+                  />
+                  <span
+                    aria-hidden="true"
+                    className="hidden h-4 w-px shrink-0 bg-divider sm:inline-block"
+                  />
+                  <span className="hidden truncate font-mono text-label-s uppercase text-fg-muted sm:inline">
+                    {propertyLabel}
+                  </span>
+                </>
+              )}
             </div>
 
             <button
