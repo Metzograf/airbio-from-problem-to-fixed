@@ -64,6 +64,10 @@ interface MessageThreadProps {
   /** Shows the knowledge sources under AI replies. Only for ?debug=true. */
   showSources?: boolean;
   liveStatus?: LiveGuestStatusInfo | null;
+  /** Pre-derived status view (when shared with the chat header). */
+  guestView?: GuestStatusView | null;
+  /** Incremented by the header status label to jump to the inline ticket card. */
+  statusJumpTick?: number;
   pendingHandover?: PendingHandoverPrompt | null;
   escalatingHandover?: boolean;
   onConfirmHandover?: () => void;
@@ -157,26 +161,31 @@ const SAFETY_HINT = {
   de: "Wenn jemand in Gefahr ist, ruf bitte sofort die 112 an.",
 } as const;
 
-/** Phone / small tablet: the status card starts collapsed above the thread. */
-const WIDE_QUERY = "(min-width: 1024px)";
-
-function useIsWide(): boolean {
-  const [isWide, setIsWide] = useState(false);
-  useEffect(() => {
-    if (typeof window === "undefined" || !window.matchMedia) return;
-    const mq = window.matchMedia(WIDE_QUERY);
-    const sync = () => setIsWide(mq.matches);
-    sync();
-    mq.addEventListener?.("change", sync);
-    return () => mq.removeEventListener?.("change", sync);
-  }, []);
-  return isWide;
-}
-
-/** Badge text (mono label) + the part of the sticky text after the dot. */
-function stickyParts(view: GuestStatusView): { label: string; detail: string } {
-  const [, ...rest] = view.stickyText.split(" · ");
-  return { label: view.badge.text, detail: rest.join(" · ") };
+export function resolveLiveGuestStatusView(
+  liveStatus: LiveGuestStatusInfo | null | undefined,
+  nowMs: number
+): GuestStatusView | null {
+  if (!liveStatus?.handedOver && !liveStatus?.dispatchApproved) {
+    return null;
+  }
+  if (liveStatus.caseSnapshot) {
+    return toGuestStatusView(liveStatus.caseSnapshot, nowMs);
+  }
+  if (liveStatus.progress) {
+    return fromLegacyProgressState(liveStatus.progress, nowMs);
+  }
+  return toGuestStatusView(
+    {
+      createdAt: nowMs,
+      causeFoundAt: nowMs,
+      lastGuestUpdateAt: nowMs,
+      updateIntervalMin: 30,
+      dispatchApproved: false,
+      patternLabel: "Stay Support",
+      tickets: [],
+    },
+    nowMs
+  );
 }
 
 export function MessageThread({
@@ -187,6 +196,8 @@ export function MessageThread({
   isLoading,
   showSources = false,
   liveStatus,
+  guestView: providedGuestView,
+  statusJumpTick = 0,
   pendingHandover = null,
   escalatingHandover = false,
   onConfirmHandover,
@@ -203,69 +214,60 @@ export function MessageThread({
 }: MessageThreadProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const lastMsgRef = useRef<HTMLDivElement | null>(null);
+  const statusCardRef = useRef<HTMLDivElement | null>(null);
   const lightboxCloseRef = useRef<HTMLButtonElement | null>(null);
   const [isNearBottom, setIsNearBottom] = useState(true);
   const isNearBottomRef = useRef(true);
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
-  const isWide = useIsWide();
-  // Collapsed by default: on phones the expanded card would cover the thread.
-  // Wide screens expand it once the media query has been read.
-  const [cardCollapsed, setCardCollapsed] = useState(true);
+  // Inline status card starts expanded inside the thread so the guest sees
+  // progress directly in the conversation without a separate top bar.
+  const [cardCollapsed, setCardCollapsed] = useState(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const prevLastIdRef = useRef<string | null>(null);
   const didInitialScrollRef = useRef(false);
 
   useEffect(() => {
+    if (providedGuestView !== undefined) return;
     const t = setInterval(() => setNowMs(Date.now()), 30_000);
     return () => clearInterval(t);
-  }, []);
-
-  useEffect(() => {
-    setCardCollapsed(!isWide);
-  }, [isWide]);
+  }, [providedGuestView]);
 
   const guestView =
-    liveStatus?.handedOver || liveStatus?.dispatchApproved
-      ? liveStatus.caseSnapshot
-        ? toGuestStatusView(liveStatus.caseSnapshot, nowMs)
-        : liveStatus.progress
-          ? fromLegacyProgressState(liveStatus.progress, nowMs)
-          : toGuestStatusView(
-              {
-                createdAt: nowMs,
-                causeFoundAt: nowMs,
-                lastGuestUpdateAt: nowMs,
-                updateIntervalMin: 30,
-                dispatchApproved: false,
-                patternLabel: "Stay Support",
-                tickets: [],
-              },
-              nowMs
-            )
-      : null;
+    providedGuestView !== undefined
+      ? providedGuestView
+      : resolveLiveGuestStatusView(liveStatus, nowMs);
 
   const hasLiveStatusCard = Boolean(guestView);
 
   // The latest danger reply decides the 112 hint and its language. The hint
   // sits above the thread and never collapses.
   const latestSafety = [...messages].reverse().find(isSafetyReply) ?? null;
-  // When the status view itself is the safety flow (G1 `safety`), its bar
-  // already carries the 112 line, so the separate hint is not repeated.
   const viewSafety = Boolean(guestView?.safety);
-  const safetyActive = Boolean(latestSafety) && !viewSafety;
+  const safetyActive = Boolean(latestSafety) || viewSafety;
   const safetyLanguage: "en" | "de" =
     latestSafety?.language ??
     (latestSafety && /\bdie 112\b|\bruf\b/i.test(latestSafety.text) ? "de" : "en");
 
-  // Wide screens: expand when the guest must confirm or when a delay shows.
-  // Phones keep the card compact; the step 4 buttons stay visible anyway.
+  // Auto-expand when the guest must confirm or a delay appears.
   const guestStep = guestView?.step ?? 0;
   const guestLate = Boolean(guestView?.isLate);
   useEffect(() => {
-    if (isWide && (guestStep === 4 || guestLate)) {
+    if (guestStep === 4 || guestLate) {
       setCardCollapsed(false);
     }
-  }, [guestStep, guestLate, isWide]);
+  }, [guestStep, guestLate]);
+
+  // Header status label click: expand and scroll smoothly to the inline card.
+  useEffect(() => {
+    if (statusJumpTick <= 0) return;
+    setCardCollapsed(false);
+    requestAnimationFrame(() => {
+      statusCardRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "center",
+      });
+    });
+  }, [statusJumpTick]);
 
   // Close lightbox on Escape and move focus to the Close button
   useEffect(() => {
@@ -279,20 +281,6 @@ export function MessageThread({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [lightboxImage]);
-
-  // Phones: opening the keyboard (composer focus) folds the status card away
-  // so the thread keeps its room.
-  useEffect(() => {
-    if (isWide) return;
-    const onFocusIn = (e: FocusEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (target?.id === "demo-chat-input") {
-        setCardCollapsed(true);
-      }
-    };
-    document.addEventListener("focusin", onFocusIn);
-    return () => document.removeEventListener("focusin", onFocusIn);
-  }, [isWide]);
 
   /**
    * Scroll target is the newest message, not the bottom of whatever follows
@@ -343,9 +331,6 @@ export function MessageThread({
     if (lastMessageId === prevId) return;
 
     const safety = isSafetyReply(lastMessage);
-    if (!isWide && (lastMessage.role !== "user" || safety)) {
-      setCardCollapsed(true);
-    }
     const force = lastMessage.role !== "team" || safety;
     if (force || isNearBottomRef.current) {
       isNearBottomRef.current = true;
@@ -355,16 +340,32 @@ export function MessageThread({
     // Runs per new message id only; the other values are read fresh.
   }, [lastMessageId]);
 
-  // Wizard steps, the typing indicator and the handover prompt follow the
-  // newest message: keep them in view while the guest is at the bottom.
+  // Wizard steps, the typing indicator, the handover prompt and the inline
+  // status card follow the newest message: keep them in view while near bottom.
   useEffect(() => {
     if (isNearBottomRef.current) {
-      requestAnimationFrame(() => scrollToLatest("smooth"));
+      requestAnimationFrame(() => {
+        if (guestView && statusCardRef.current) {
+          statusCardRef.current.scrollIntoView({
+            behavior: "smooth",
+            block: "end",
+          });
+        } else {
+          scrollToLatest("smooth");
+        }
+      });
     }
-  }, [activeWizard?.stepId, isLoading, pendingHandover, scrollToLatest]);
+  }, [
+    activeWizard?.stepId,
+    isLoading,
+    pendingHandover,
+    guestView?.step,
+    guestView?.badge.text,
+    scrollToLatest,
+  ]);
 
-  // The thread area shrinks when the status card expands or the keyboard
-  // opens. Keep the newest message in view instead of hiding it.
+  // The thread area shrinks when the keyboard opens. Keep the newest message
+  // in view instead of hiding it.
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
@@ -376,13 +377,6 @@ export function MessageThread({
     ro.observe(el);
     return () => ro.disconnect();
   }, [scrollToLatest]);
-
-  const sticky = guestView ? stickyParts(guestView) : null;
-  // Phones at step 4 keep the compact card visible so confirm / "Not yet"
-  // never hide behind a tap.
-  const showCompactCard =
-    Boolean(guestView) && cardCollapsed && guestView?.step === 4;
-  const showCardPanel = Boolean(guestView) && (!cardCollapsed || showCompactCard);
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
@@ -400,108 +394,6 @@ export function MessageThread({
               {SAFETY_HINT[safetyLanguage]}
             </p>
           </div>
-        </div>
-      ) : null}
-
-      {/* Status header above the thread: one compact bar that expands into
-          the full card. The card never sits at the end of the thread, so it
-          cannot cover the newest reply. */}
-      {guestView && sticky ? (
-        <div
-          className={[
-            "shrink-0 border-b border-divider",
-            viewSafety ? "bg-[var(--status-urgent-bg)]" : "bg-bg-secondary",
-          ].join(" ")}
-        >
-          <button
-            type="button"
-            onClick={() => setCardCollapsed((prev) => !prev)}
-            aria-expanded={!cardCollapsed}
-            aria-controls="guest-status-panel"
-            className={[
-              "block min-h-11 w-full px-4 py-2 text-left transition-colors",
-              viewSafety ? "" : "hover:bg-bg-soft",
-            ].join(" ")}
-          >
-            <div className="mx-auto flex w-full max-w-xl items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-2">
-                <span
-                  aria-hidden="true"
-                  className={[
-                    "h-2 w-2 shrink-0 rounded-full",
-                    viewSafety
-                      ? "bg-[var(--status-urgent-fg)]"
-                      : guestView.badge.tone === "late"
-                      ? "bg-[var(--status-high-fg)]"
-                      : guestView.badge.tone === "active"
-                        ? "border border-inverse bg-brand"
-                        : "bg-inverse",
-                  ].join(" ")}
-                />
-                <span
-                  className={[
-                    "shrink-0 font-mono text-label-s uppercase",
-                    viewSafety ? "text-[var(--status-urgent-fg)]" : "text-fg",
-                  ].join(" ")}
-                >
-                  {sticky.label}
-                </span>
-                {sticky.detail ? (
-                  <span
-                    className={[
-                      "text-[13px]",
-                      // The 112 line must stay readable: it wraps, never truncates.
-                      viewSafety ? "text-fg" : "truncate text-fg-subtle",
-                    ].join(" ")}
-                  >
-                    {sticky.detail}
-                  </span>
-                ) : null}
-              </div>
-              <span className="inline-flex shrink-0 items-center gap-1 font-mono text-label-s uppercase text-fg-muted">
-                {cardCollapsed ? "DETAILS" : "HIDE"}
-                <svg
-                  width="10"
-                  height="10"
-                  viewBox="0 0 10 10"
-                  fill="none"
-                  aria-hidden="true"
-                  className={`transition-transform duration-[var(--duration)] ${
-                    cardCollapsed ? "" : "rotate-180"
-                  }`}
-                >
-                  <path
-                    d="M2.25 3.75L5 6.5L7.75 3.75"
-                    stroke="currentColor"
-                    strokeWidth="1.4"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                </svg>
-              </span>
-            </div>
-          </button>
-
-          {showCardPanel ? (
-            <div
-              id="guest-status-panel"
-              className="max-h-[calc(var(--vv-height,100dvh)*0.5)] overflow-y-auto overscroll-contain px-4 pb-3"
-            >
-              <div className="mx-auto w-full max-w-xl">
-                <GuestProgressCard
-                  view={guestView}
-                  collapsed={cardCollapsed}
-                  onToggleCollapsed={() => setCardCollapsed((prev) => !prev)}
-                  hideToggle
-                  confirmingResolved={confirmingResolved}
-                  onConfirmResolved={onConfirmResolved}
-                  onNotYet={onNotYet}
-                  onAskQuestion={onAskQuestion}
-                  onRequestCall={onRequestCall}
-                />
-              </div>
-            </div>
-          ) : null}
         </div>
       ) : null}
 
@@ -631,6 +523,29 @@ export function MessageThread({
               </div>
             );
           })}
+
+          {/* Inline Live Case Status Card inside the conversation thread */}
+          {guestView ? (
+            <div
+              ref={statusCardRef}
+              id="guest-status-card"
+              className="flex w-full scroll-mt-4 flex-col gap-1.5"
+            >
+              <GuestProgressCard
+                view={guestView}
+                collapsed={cardCollapsed}
+                onToggleCollapsed={() => setCardCollapsed((prev) => !prev)}
+                confirmingResolved={confirmingResolved}
+                onConfirmResolved={onConfirmResolved}
+                onNotYet={onNotYet}
+                onAskQuestion={onAskQuestion}
+                onRequestCall={onRequestCall}
+              />
+              <span className="px-1 text-[12px] leading-4 text-fg-muted">
+                Case status · Live updates in this chat
+              </span>
+            </div>
+          ) : null}
 
           {/* Custom Handover Confirmation Card when LLM confidence >= threshold */}
           {!guestView && pendingHandover && onConfirmHandover && onDismissHandover ? (

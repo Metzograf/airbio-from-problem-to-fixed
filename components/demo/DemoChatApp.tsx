@@ -21,6 +21,7 @@ import {
 } from "@/components/demo/Composer";
 import {
   MessageThread,
+  resolveLiveGuestStatusView,
   type DemoChatMessage,
   type LiveGuestStatusInfo,
 } from "@/components/demo/MessageThread";
@@ -1792,6 +1793,19 @@ export function DemoChatApp({
     (item) => item.status === "active" || item.status === "confirm" || item.status === "late"
   ).length;
 
+  const [statusNowMs, setStatusNowMs] = useState<number>(() => Date.now());
+  const [statusJumpTick, setStatusJumpTick] = useState(0);
+
+  useEffect(() => {
+    const t = setInterval(() => setStatusNowMs(Date.now()), 30_000);
+    return () => clearInterval(t);
+  }, []);
+
+  const guestView = resolveLiveGuestStatusView(liveStatus, statusNowMs);
+  const statusIsDone = guestView?.step === 5;
+  const statusIsSafety = Boolean(guestView?.safety);
+  const statusIsLate = guestView?.badge.tone === "late";
+
   return (
     <div
       ref={shellRef}
@@ -1801,92 +1815,111 @@ export function DemoChatApp({
       }}
       className="fixed inset-x-0 flex w-full overflow-x-hidden bg-bg text-fg"
     >
-      <SupportHistorySidebar
-        open={historyDrawerOpen}
-        items={historyItems}
-        currentSessionId={sessionId}
-        propertyLabel={propertyLabel}
-        onClose={() => setHistoryDrawerOpen(false)}
-        onSelectSession={navigateToSession}
-        onNewRequest={handleNewRequest}
-        onDeleteSession={(id) => void handleDeleteSession(id)}
-      />
+      {debugMode ? (
+        <SupportHistorySidebar
+          open={historyDrawerOpen}
+          items={historyItems}
+          currentSessionId={sessionId}
+          propertyLabel={propertyLabel}
+          onClose={() => setHistoryDrawerOpen(false)}
+          onSelectSession={navigateToSession}
+          onNewRequest={handleNewRequest}
+          onDeleteSession={(id) => void handleDeleteSession(id)}
+        />
+      ) : null}
 
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Minimal Editorial Arbio Header with Mobile History Drawer Toggle & + New Request */}
+        {/* Minimal Editorial Arbio Header — consistent with /stays/[unitId] */}
         <header className="shrink-0 border-b border-divider bg-bg px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 sm:px-5">
-          <div className="mx-auto flex w-full max-w-xl items-center justify-between gap-2">
+          <div className="mx-auto flex w-full max-w-xl items-center justify-between gap-3">
             <div className="flex min-w-0 items-center gap-2.5">
-              <button
-                type="button"
-                onClick={() => setHistoryDrawerOpen(true)}
-                aria-label="Open support history"
-                className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-[var(--radius-pill)] bg-bg-secondary text-fg transition-colors hover:bg-bg-soft lg:hidden"
-              >
-                <svg
-                  width="18"
-                  height="18"
-                  viewBox="0 0 18 18"
-                  fill="none"
-                  aria-hidden="true"
+              {debugMode ? (
+                <button
+                  type="button"
+                  onClick={() => setHistoryDrawerOpen(true)}
+                  aria-label="Open support history"
+                  className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-[var(--radius-pill)] bg-bg-secondary text-fg transition-colors hover:bg-bg-soft lg:hidden"
                 >
-                  <path
-                    d="M3 5H15M3 9H15M3 13H11"
-                    stroke="currentColor"
-                    strokeWidth="1.6"
-                    strokeLinecap="round"
-                  />
-                </svg>
-                {activeHistoryCount > 0 ? (
-                  <span className="absolute -right-0.5 -top-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full border border-inverse bg-brand px-1 font-mono text-[10px] leading-none text-[var(--text-on-brand)]">
-                    {activeHistoryCount}
-                  </span>
-                ) : null}
-              </button>
+                  <svg
+                    width="18"
+                    height="18"
+                    viewBox="0 0 18 18"
+                    fill="none"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M3 5H15M3 9H15M3 13H11"
+                      stroke="currentColor"
+                      strokeWidth="1.6"
+                      strokeLinecap="round"
+                    />
+                  </svg>
+                  {activeHistoryCount > 0 ? (
+                    <span className="absolute -right-0.5 -top-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full border border-inverse bg-brand px-1 font-mono text-[10px] leading-none text-[var(--text-on-brand)]">
+                      {activeHistoryCount}
+                    </span>
+                  ) : null}
+                </button>
+              ) : null}
 
               {unitId ? (
                 <Link
                   href={`/stays/${unitId}`}
                   aria-label={`Back to your stay at ${propertyLabel}`}
-                  className="flex min-h-11 min-w-0 items-center gap-2.5 rounded-lg text-fg transition-colors hover:text-fg-subtle"
+                  className="inline-flex min-h-11 min-w-0 items-center gap-2 font-mono text-label-m uppercase text-fg transition-colors hover:text-fg-subtle"
                 >
-                  <span aria-hidden="true" className="font-mono text-label-m">←</span>
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src="/arbio-logo.svg"
-                    alt=""
-                    className="hidden h-5 w-auto shrink-0 sm:block"
-                  />
-                  <span className="truncate font-mono text-label-s uppercase text-fg-muted">
-                    {propertyLabel}
-                  </span>
+                  <span aria-hidden="true" className="text-fg-subtle">←</span>
+                  <span className="truncate">{propertyLabel}</span>
                 </Link>
               ) : (
-                <>
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src="/arbio-logo.svg"
-                    alt="Arbio"
-                    className="h-5 w-auto shrink-0"
-                  />
-                  <span
-                    aria-hidden="true"
-                    className="hidden h-4 w-px shrink-0 bg-divider sm:inline-block"
-                  />
-                  <span className="hidden truncate font-mono text-label-s uppercase text-fg-muted sm:inline">
-                    {propertyLabel}
-                  </span>
-                </>
+                <span className="inline-flex min-h-11 min-w-0 items-center truncate font-mono text-label-m uppercase text-fg-muted">
+                  {propertyLabel}
+                </span>
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={handleNewRequest}
-              className="min-h-11 shrink-0 rounded-[var(--radius-pill)] bg-bg-secondary px-3.5 font-mono text-label-s uppercase text-fg transition-colors duration-[var(--duration)] hover:bg-bg-soft lg:hidden"
-            >
-              + NEW REQUEST
-            </button>
+            <div className="flex shrink-0 items-center gap-3">
+              {guestView ? (
+                <button
+                  type="button"
+                  onClick={() => setStatusJumpTick((n) => n + 1)}
+                  aria-label={`Jump to case status: ${guestView.badge.text}`}
+                  className={[
+                    "inline-flex min-h-11 shrink-0 items-center gap-2 font-mono text-label-s uppercase transition-colors cursor-pointer",
+                    statusIsSafety
+                      ? "text-[var(--status-urgent-fg)]"
+                      : statusIsDone
+                        ? "text-[var(--status-done-fg)]"
+                        : "text-fg-subtle hover:text-fg",
+                  ].join(" ")}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={[
+                      "h-2 w-2 shrink-0 rounded-full",
+                      statusIsSafety
+                        ? "status-dot-breathe bg-[var(--status-urgent-fg)]"
+                        : statusIsDone
+                          ? "bg-[var(--status-done-fg)]"
+                          : statusIsLate
+                            ? "status-dot-breathe bg-[var(--status-high-fg)]"
+                            : "status-dot-breathe border border-inverse bg-brand",
+                    ].join(" ")}
+                  />
+                  <span>{guestView.badge.text}</span>
+                </button>
+              ) : null}
+
+              {debugMode ? (
+                <button
+                  type="button"
+                  onClick={handleNewRequest}
+                  className="min-h-11 shrink-0 rounded-[var(--radius-pill)] bg-bg-secondary px-3.5 font-mono text-label-s uppercase text-fg transition-colors duration-[var(--duration)] hover:bg-bg-soft lg:hidden"
+                >
+                  + NEW REQUEST
+                </button>
+              ) : null}
+            </div>
           </div>
         </header>
 
@@ -1899,6 +1932,8 @@ export function DemoChatApp({
         isLoading={isLoading}
         showSources={debugMode}
         liveStatus={liveStatus}
+        guestView={guestView}
+        statusJumpTick={statusJumpTick}
         pendingHandover={pendingHandover}
         escalatingHandover={escalatingHandover}
         onConfirmHandover={handleConfirmHandover}
