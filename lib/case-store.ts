@@ -42,6 +42,46 @@ export interface ApprovedGuestMessage {
 
 export type InterpretationStatus = "idle" | "pending" | "ready" | "unavailable";
 
+/** Who wrote a message of the simulated conversation (predefined mode). */
+export type SimulatedMessageRole = "guest" | "assistant" | "team";
+
+/** Where a simulated message came from. */
+export type SimulatedMessageSource =
+  | "guest_chip"
+  | "guest_composer"
+  | "guest_confirmation"
+  | "auto_reply"
+  | "handover_intro"
+  | "operational_event"
+  | "company_reply"
+  | "approved_update";
+
+/**
+ * One message of the simulated conversation after the data history
+ * (predefined mode, /guest?case=Sxx and /company?pre=1&case=Sxx). The data
+ * history itself (`bundle.initialMessages`) is not stored here.
+ */
+export interface SimulatedMessage {
+  id: string;
+  role: SimulatedMessageRole;
+  /**
+   * Internal sender label: "Guest", "Auto-reply" or a staff name such as
+   * "Lena Hartmann". The guest view maps it to a guest-safe label.
+   */
+  senderLabel: string;
+  body: string;
+  /** Simulated time, ISO 8601 with the Europe/Berlin offset (+01:00 in November). */
+  timeIso: string;
+  source: SimulatedMessageSource;
+  /** Scripted guest message (chip) this message was sent from. */
+  chipId?: string;
+  /** Operational event that posted this message. */
+  eventId?: string;
+}
+
+/** "scripted": data history plus chips; "empty": the chat starts empty. */
+export type SimulationMode = "scripted" | "empty";
+
 export interface StoredCaseState {
   handover: HandoverEvent | null;
   interpretation: CaseInterpretation | null;
@@ -62,7 +102,17 @@ export interface StoredCaseState {
   guestConfirmed: boolean;
   pendingGuestUpdates: PendingGuestUpdate[];
   approvedGuestMessages: ApprovedGuestMessage[];
+  /** Simulated clock of the case (ISO, Europe/Berlin offset). Only moves forward. */
   clockIso?: string;
+  /** Simulated conversation after the data history, in the order it happened. */
+  simulatedMessages?: SimulatedMessage[];
+  /** Ids of scripted guest messages (chips) already sent. */
+  sentChipIds?: string[];
+  simulationMode?: SimulationMode;
+  /** Number of simulated messages that existed when the case was handed over. */
+  handoverAfterMessageCount?: number;
+  /** Number of simulated messages that existed when the plan was activated. */
+  planActivatedAfterMessageCount?: number;
 }
 
 const store = new Map<string, StoredCaseState>();
@@ -81,6 +131,9 @@ const EMPTY_STATE: StoredCaseState = {
   guestConfirmed: false,
   pendingGuestUpdates: [],
   approvedGuestMessages: [],
+  simulatedMessages: [],
+  sentChipIds: [],
+  simulationMode: "scripted",
 };
 
 function emit() {
@@ -89,11 +142,166 @@ function emit() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Simulated clock helpers (all times Europe/Berlin, ISO strings with offset)
+// ---------------------------------------------------------------------------
+
+const ISO_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?([+-]\d{2}:\d{2}|Z)?$/;
+
+/** Simulated day of the predefined cases (Saturday 28.11.2026, Berlin). */
+const SIMULATED_DAY = "2026-11-28";
+const BERLIN_OFFSET = "+01:00";
+
+/** "HH:MM" of a simulated ISO time, read from the string (Berlin wall time). */
+export function simulatedTimeLabel(iso: string): string {
+  const m = iso.match(ISO_RE);
+  return m ? `${m[4]}:${m[5]}` : iso;
+}
+
+/** Turns "HH:MM" (on the simulated day) or an ISO string into an ISO string. */
+export function toSimulatedIso(time: string): string {
+  if (ISO_RE.test(time)) return time;
+  if (/^\d{2}:\d{2}$/.test(time)) {
+    return `${SIMULATED_DAY}T${time}:00${BERLIN_OFFSET}`;
+  }
+  return time;
+}
+
+function isoMs(iso: string): number {
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+/** Adds minutes to a simulated ISO time and keeps its offset. */
+export function addMinutesToSimulatedIso(iso: string, minutes: number): string {
+  const m = iso.match(ISO_RE);
+  if (!m) return iso;
+  const [, y, mo, d, hh, mm, ss, tz] = m;
+  const next = new Date(
+    Date.UTC(
+      Number(y),
+      Number(mo) - 1,
+      Number(d),
+      Number(hh),
+      Number(mm) + minutes,
+      Number(ss ?? "0")
+    )
+  );
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${next.getUTCFullYear()}-${pad(next.getUTCMonth() + 1)}-${pad(
+    next.getUTCDate()
+  )}T${pad(next.getUTCHours())}:${pad(next.getUTCMinutes())}:${pad(
+    next.getUTCSeconds()
+  )}${tz ?? BERLIN_OFFSET}`;
+}
+
+function laterIso(a: string | undefined, b: string | undefined): string | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return isoMs(b) > isoMs(a) ? b : a;
+}
+
+/**
+ * Current simulated time of a case: the stored clock or the latest simulated
+ * message, whichever is later. `null` when the case has neither yet.
+ */
+export function getSimulatedClockIso(state: StoredCaseState): string | null {
+  let latest = state.clockIso;
+  for (const m of state.simulatedMessages ?? []) {
+    latest = laterIso(latest, m.timeIso);
+  }
+  return latest ?? null;
+}
+
+/** "HH:MM" of the case's simulated clock, or `fallback` without a clock. */
+function clockLabelOf(state: StoredCaseState, fallback: string): string {
+  const iso = getSimulatedClockIso(state);
+  return iso ? simulatedTimeLabel(iso) : fallback;
+}
+
+/**
+ * Time for the next team message in predefined mode: the simulated clock,
+ * but at least one minute after the latest simulated message so the chat
+ * keeps its order. `fallbackIso` is used when the case has no clock yet
+ * (the company view opened before the guest view); it must come from the
+ * case data or the simulation start, never from the wall clock.
+ */
+export function nextSimulatedReplyIso(caseId: string, fallbackIso: string): string {
+  const state = store.get(caseId) ?? EMPTY_STATE;
+  const clock = state.clockIso ?? fallbackIso;
+  const messages = state.simulatedMessages ?? [];
+  const last = messages.reduce<string | undefined>(
+    (acc, m) => laterIso(acc, m.timeIso),
+    undefined
+  );
+  const afterLast = last ? addMinutesToSimulatedIso(last, 1) : undefined;
+  return laterIso(clock, afterLast) ?? clock;
+}
+
+/**
+ * Sets the simulated clock when the case has none yet (first visit). Does
+ * nothing once a clock exists, so a second view never moves it back.
+ */
+export function initSimulatedClock(caseId: string, iso: string): void {
+  const existing = store.get(caseId) ?? EMPTY_STATE;
+  if (existing.clockIso) return;
+  store.set(caseId, { ...existing, clockIso: iso });
+  emit();
+}
+
+/** Moves the simulated clock forward (never back). */
+export function advanceSimulatedClock(caseId: string, iso: string): void {
+  const existing = store.get(caseId) ?? EMPTY_STATE;
+  const next = laterIso(existing.clockIso, iso);
+  if (next === existing.clockIso) return;
+  store.set(caseId, { ...existing, clockIso: next });
+  emit();
+}
+
+/**
+ * Starts a fresh simulation for a case: clears everything stored for it
+ * (plan, tickets, interpretation, conversation) and sets mode and clock.
+ */
+export function startSimulation(
+  caseId: string,
+  mode: SimulationMode,
+  clockIso: string
+): void {
+  store.set(caseId, { ...EMPTY_STATE, simulationMode: mode, clockIso });
+  emit();
+}
+
+/**
+ * Appends a message to the simulated conversation (de-duplicated by id),
+ * moves the clock forward to its time and records a sent chip.
+ */
+export function appendSimulatedMessage(
+  caseId: string,
+  message: SimulatedMessage
+): void {
+  const existing = store.get(caseId) ?? EMPTY_STATE;
+  const messages = existing.simulatedMessages ?? [];
+  if (messages.some((m) => m.id === message.id)) return;
+  const sentChipIds = existing.sentChipIds ?? [];
+  store.set(caseId, {
+    ...existing,
+    simulatedMessages: [...messages, message],
+    sentChipIds:
+      message.chipId && !sentChipIds.includes(message.chipId)
+        ? [...sentChipIds, message.chipId]
+        : sentChipIds,
+    clockIso: laterIso(existing.clockIso, message.timeIso),
+  });
+  emit();
+}
+
 export function recordHandoverEvent(event: HandoverEvent): void {
   const existing = store.get(event.caseId) ?? EMPTY_STATE;
   store.set(event.caseId, {
     ...existing,
     handover: event,
+    handoverAfterMessageCount: (existing.simulatedMessages ?? []).length,
   });
   emit();
 }
@@ -144,28 +352,45 @@ export function markInterpretationUnavailable(caseId: string): void {
 
 /**
  * Appends a message written by the team in /company (predefined mode) to the
- * guest's chat, so the /guest view can render it. It is stored with the
- * approved guest messages; nothing is drafted or rewritten. Works before the
- * parallel plan is activated, too.
+ * guest's chat. It goes into the simulated conversation (rendered by both
+ * views) and into the approved guest messages, under the same id, so it is
+ * shown exactly once. Nothing is drafted or rewritten. Works before the
+ * parallel plan is activated, too. `time` is "HH:MM" on the simulated day or
+ * a simulated ISO time.
  */
 export function appendTeamGuestMessage(
   caseId: string,
   text: string,
   time: string,
-  fromDepartment: ArbioTeam = "Guest Communication"
+  fromDepartment: ArbioTeam = "Guest Communication",
+  senderLabel: string = "Arbio team"
 ): void {
   const trimmed = text.trim();
   if (!trimmed) return;
   const existing = store.get(caseId) ?? EMPTY_STATE;
+  const timeIso = toSimulatedIso(time);
+  const id = `team-${Date.now()}-${existing.approvedGuestMessages.length}`;
   const message: ApprovedGuestMessage = {
-    id: `team-${Date.now()}-${existing.approvedGuestMessages.length}`,
+    id,
     text: trimmed,
-    time,
+    time: simulatedTimeLabel(timeIso),
     fromDepartment,
   };
   store.set(caseId, {
     ...existing,
     approvedGuestMessages: [...existing.approvedGuestMessages, message],
+    simulatedMessages: [
+      ...(existing.simulatedMessages ?? []),
+      {
+        id,
+        role: "team",
+        senderLabel,
+        body: trimmed,
+        timeIso,
+        source: "company_reply",
+      },
+    ],
+    clockIso: laterIso(existing.clockIso, timeIso),
   });
   emit();
 }
@@ -190,6 +415,7 @@ export function activateParallelPlan(
     pendingGuestUpdates: [],
     // Messages already shown to the guest cannot be unsent, so they are kept.
     approvedGuestMessages: existing.approvedGuestMessages,
+    planActivatedAfterMessageCount: (existing.simulatedMessages ?? []).length,
   });
   emit();
 }
@@ -214,8 +440,9 @@ export function approveAllTicketsDispatch(caseId: string): void {
         currentStep: Math.max(existing.progress.currentStep, 2),
         helpOnTheWayTime: existing.progress.helpOnTheWayTime ?? "DISPATCHED",
         updateCount: existing.progress.updateCount + 1,
-        lastUpdatedAt: "NOW",
-        lastUpdateNotice: "Team dispatched across parallel tracks",
+        lastUpdatedAt: clockLabelOf(existing, existing.progress.lastUpdatedAt),
+        // Guest-facing: no internal words such as tickets or tracks.
+        lastUpdateNotice: "Our team is on it",
       }
     : null;
 
@@ -232,10 +459,13 @@ export function submitDepartmentReply(
   caseId: string,
   ticketId: string,
   internalReply: string,
-  timeShort: string = "11:40"
+  timeShortArg?: string
 ): void {
   const existing = store.get(caseId);
   if (!existing || !existing.planActivated) return;
+  // The case's simulated clock, never a fixed scenario time.
+  const timeShort =
+    timeShortArg ?? clockLabelOf(existing, existing.progress?.lastUpdatedAt ?? "");
 
   const ticket = existing.tickets.find((t) => t.id === ticketId);
   if (!ticket || !internalReply.trim()) return;
@@ -288,13 +518,21 @@ export function approveGuestUpdateDraft(
   if (!draft) return;
 
   const finalText = (editedMessage ?? draft.guestMessageDraft).trim();
+  // Delivery time: the simulated clock at approval (never before the draft).
+  const approvedIso =
+    laterIso(getSimulatedClockIso(existing) ?? undefined, toSimulatedIso(draft.createdAt)) ??
+    toSimulatedIso(draft.createdAt);
+  const approvedAt = simulatedTimeLabel(approvedIso);
   const nextTickets = existing.tickets.map((t) =>
     t.id === draft.ticketId
       ? {
           ...t,
+          // A done ticket never moves back to in progress.
           status:
-            draft.targetStep >= 3 ? ("done" as const) : ("in_progress" as const),
-          adaptedReason: `Guest update approved & sent (${draft.createdAt})`,
+            t.status === "done" || draft.targetStep >= 3
+              ? ("done" as const)
+              : ("in_progress" as const),
+          adaptedReason: `Guest update approved & sent (${approvedAt})`,
         }
       : t
   );
@@ -317,7 +555,7 @@ export function approveGuestUpdateDraft(
         : existing.progress.helpOnTheWayTime,
     fixedTime:
       draft.targetStep >= 3
-        ? `TODAY ${draft.createdAt}`
+        ? (existing.progress.fixedTime ?? `TODAY ${approvedAt}`)
         : existing.progress.fixedTime,
     awaitingGuestConfirmation:
       draft.targetStep >= 3
@@ -325,14 +563,15 @@ export function approveGuestUpdateDraft(
         : existing.progress.awaitingGuestConfirmation,
     guestStatusLine: finalText,
     updateCount: existing.progress.updateCount + 1,
-    lastUpdatedAt: draft.createdAt,
-    lastUpdateNotice: `Update approved & delivered (${draft.createdAt})`,
+    lastUpdatedAt: approvedAt,
+    // Guest-facing notice: no internal workflow words.
+    lastUpdateNotice: "New update from the team",
   };
 
   const approvedMsg: ApprovedGuestMessage = {
     id: `approved-${Date.now()}`,
     text: finalText,
-    time: draft.createdAt,
+    time: approvedAt,
     fromDepartment: draft.department,
   };
 
@@ -344,6 +583,19 @@ export function approveGuestUpdateDraft(
       (d) => d.id !== draftId
     ),
     approvedGuestMessages: [...existing.approvedGuestMessages, approvedMsg],
+    simulatedMessages: [
+      ...(existing.simulatedMessages ?? []),
+      {
+        id: approvedMsg.id,
+        role: "team",
+        // Guest Communication sends it; the department only wrote the update.
+        senderLabel: "Arbio team",
+        body: finalText,
+        timeIso: approvedIso,
+        source: "approved_update",
+      },
+    ],
+    clockIso: laterIso(existing.clockIso, approvedIso),
   });
   emit();
 }
@@ -360,23 +612,59 @@ export function dismissGuestUpdateDraft(caseId: string, draftId: string): void {
   emit();
 }
 
+/** Ids of required events that are not applied yet (empty when none). */
+export function missingRequiredEventIds(
+  state: StoredCaseState,
+  event: OperationalEvent
+): string[] {
+  const required = event.requiresEventIds ?? [];
+  return required.filter((id) => !state.appliedEventIds.includes(id));
+}
+
+/**
+ * Applies a scripted operational event (predefined mode). Refused (null)
+ * while a required event is not applied. With `teamMessage`, the event's
+ * guest message is added to the simulated conversation, spoken by the given
+ * sender (the shift owner at the event time).
+ */
 export function dispatchOperationalEvent(
   caseId: string,
-  event: OperationalEvent
+  event: OperationalEvent,
+  teamMessage?: { senderLabel: string; body: string }
 ): { tickets: ParallelTicket[]; progress: GuestProgressState } | null {
   const existing = store.get(caseId);
   if (!existing || !existing.progress) return null;
   if (existing.appliedEventIds.includes(event.id)) {
     return { tickets: existing.tickets, progress: existing.progress };
   }
+  if (missingRequiredEventIds(existing, event).length > 0) return null;
 
   const next = applyOperationalEvent(event, existing.tickets, existing.progress);
+  const messages = existing.simulatedMessages ?? [];
+  const messageId = `op-msg-${event.id}`;
+  const body = teamMessage?.body.trim();
   store.set(caseId, {
     ...existing,
     dispatchApproved: true,
     tickets: next.tickets,
     progress: next.progress,
     appliedEventIds: [...existing.appliedEventIds, event.id],
+    simulatedMessages:
+      body && !messages.some((m) => m.id === messageId)
+        ? [
+            ...messages,
+            {
+              id: messageId,
+              role: "team",
+              senderLabel: teamMessage?.senderLabel ?? "Arbio team",
+              body,
+              timeIso: event.at,
+              source: "operational_event",
+              eventId: event.id,
+            },
+          ]
+        : messages,
+    clockIso: laterIso(existing.clockIso, event.at),
   });
   emit();
   return next;
@@ -386,10 +674,13 @@ export function updateTicketStatusInStore(
   caseId: string,
   ticketId: string,
   status: TicketStatus,
-  timeShort: string = "14:00"
+  timeShortArg?: string
 ): void {
   const existing = store.get(caseId);
   if (!existing || !existing.progress) return;
+  // The case's simulated clock, never a fixed scenario time.
+  const timeShort =
+    timeShortArg ?? clockLabelOf(existing, existing.progress.lastUpdatedAt);
 
   const updatedTickets = existing.tickets.map((t) =>
     t.id === ticketId

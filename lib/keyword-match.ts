@@ -310,3 +310,183 @@ export function extractAccessCodes(texts: readonly string[]): string[] {
 export function containsAccessCode(text: string, codes: readonly string[]): boolean {
   return codes.some((code) => new RegExp(`(?<!\\d)${code}(?!\\d)`).test(text));
 }
+
+/* ------------------------------------------------------------------------ */
+/* Acknowledgements ("Thank you, we are waiting")                            */
+/* ------------------------------------------------------------------------ */
+
+/** Phrases that only acknowledge or thank (EN and DE). Longest first when matched. */
+export const ACKNOWLEDGEMENT_PHRASES: readonly string[] = [
+  "thank you very much",
+  "thank you so much",
+  "thanks a lot",
+  "thanks so much",
+  "many thanks",
+  "thank you",
+  "thanks",
+  "thx",
+  "ty",
+  "ok",
+  "okay",
+  "alright",
+  "all right",
+  "great",
+  "perfect",
+  "good",
+  "fine",
+  "cool",
+  "noted",
+  "got it",
+  "understood",
+  "sounds good",
+  "no problem",
+  "cheers",
+  "appreciate it",
+  "much appreciated",
+  "we are waiting",
+  "we're waiting",
+  "we will wait",
+  "we'll wait",
+  "i will wait",
+  "i'll wait",
+  "i am waiting",
+  "i'm waiting",
+  "we wait",
+  "waiting",
+  "danke schön",
+  "dankeschön",
+  "danke sehr",
+  "vielen dank",
+  "vielen lieben dank",
+  "danke",
+  "alles klar",
+  "super",
+  "prima",
+  "perfekt",
+  "gut",
+  "verstanden",
+  "in ordnung",
+  "wir warten",
+  "ich warte",
+  "wir warten ab",
+  "passt",
+];
+
+/** Filler words allowed around an acknowledgement ("ok, thank you for your help"). */
+const ACKNOWLEDGEMENT_FILLERS = new Set([
+  "and", "so", "we", "i", "you", "for", "the", "your", "help", "all", "that",
+  "then", "very", "much", "a", "lot", "oh", "ah", "yes", "yeah", "sure", "now",
+  "here", "are", "will", "be", "am", "it", "this", "guys", "team", "again",
+  "und", "wir", "ich", "dir", "euch", "für", "die", "deine", "eure", "hilfe",
+  "dann", "schon", "sehr", "ja", "gerne", "gern", "mal", "hier", "jetzt", "das",
+  "euer", "team", "liebe", "lieben",
+]);
+
+/**
+ * True when the message only thanks or acknowledges ("Thank you, we are
+ * waiting", "ok danke"). A question or any new detail ("Thanks, but it is
+ * still cold") makes it false. "still waiting" is a chaser, not an
+ * acknowledgement, so "still" is not a filler.
+ */
+export function isAcknowledgementOnly(text: string): boolean {
+  const normalized = normalizeForMatch(text).trim();
+  if (!normalized || normalized.length > 80 || normalized.includes("?")) return false;
+  let rest = ` ${normalized.replace(/[^\p{L}\p{N}' ]+/gu, " ").replace(/\s+/g, " ")} `;
+  let matched = false;
+  const phrases = [...ACKNOWLEDGEMENT_PHRASES].sort((a, b) => b.length - a.length);
+  for (const phrase of phrases) {
+    const re = new RegExp(` ${escapeRegExp(phrase).replace(/ /g, " +")}(?= )`, "gu");
+    const next = rest.replace(re, " ");
+    if (next !== rest) {
+      matched = true;
+      rest = next;
+    }
+  }
+  if (!matched) return false;
+  return rest
+    .split(" ")
+    .filter(Boolean)
+    .every((word) => ACKNOWLEDGEMENT_FILLERS.has(word));
+}
+
+/* ------------------------------------------------------------------------ */
+/* Meaningful words for knowledge matching                                   */
+/* ------------------------------------------------------------------------ */
+
+/**
+ * Words that say nothing about the topic of a guest question. They are left
+ * out when a question is matched against knowledge entries, so "Is there a
+ * hairdryer in the apartment?" does not match a text because of "there" and
+ * "apartment".
+ */
+export const MATCH_STOPWORDS: ReadonlySet<string> = new Set([
+  // English
+  "there", "here", "where", "what", "which", "when", "whom", "whose", "does",
+  "have", "has", "had", "having", "with", "without", "this", "that", "these",
+  "those", "from", "your", "yours", "about", "would", "could", "should",
+  "please", "thanks", "thank", "also", "need", "want", "like", "know", "tell",
+  "some", "many", "much", "more", "most", "very", "just", "only", "still",
+  "again", "will", "shall", "they", "them", "their", "then", "than", "into",
+  "been", "being", "were", "apartment", "apartments", "flat", "loft", "unit",
+  "room", "rooms", "place", "building", "house", "home", "stay", "staying",
+  "today", "tonight", "tomorrow", "hello", "dear", "anything", "something",
+  "someone", "anyone", "there's", "where's", "what's", "it's", "is", "are",
+  "available", "use", "using", "find", "get", "can", "cannot", "any", "our",
+  "ours", "inside", "lindenhof", "maybe", "really", "think", "check", "open",
+  // German
+  "gibt", "haben", "habt", "hast", "bitte", "danke", "eine", "einen", "einem",
+  "einer", "eines", "nicht", "auch", "noch", "kann", "können", "koennen",
+  "wann", "warum", "welche", "welcher", "welches", "dass", "oder", "und",
+  "mein", "meine", "unser", "unsere", "wohnung", "zimmer", "haus", "gebäude",
+  "hier", "dort", "diese", "dieser", "dieses", "sind", "wird", "werden", "wäre",
+  "wie", "was", "wo", "wer", "heute", "morgen", "hallo", "etwas", "vorhanden",
+  "finde", "finden",
+]);
+
+/** Lowercased content words of `text` (at least 4 letters, no stopwords, no duplicates). */
+export function meaningfulWords(text: string): string[] {
+  const words = normalizeForMatch(text)
+    .split(/[^\p{L}\p{N}']+/u)
+    .map((w) => w.replace(/^'+|'+$/g, ""))
+    .filter((w) => w.length >= 4 && !MATCH_STOPWORDS.has(w));
+  return [...new Set(words)];
+}
+
+/**
+ * The one line of the given knowledge texts that clearly answers `question`,
+ * cleaned of markdown, or null. A line counts only when its bold label
+ * ("**Gate:**") names a content word of the question, or when it contains at
+ * least two content words (see meaningfulWords; stopwords never count).
+ * Headings and bullet lines are skipped, and a line longer than `maxChars`
+ * is never cut: it is skipped, so no truncated excerpt reaches a guest.
+ */
+export function bestQuotableLine(
+  question: string,
+  entries: ReadonlyArray<{ title: string; body: string }>,
+  maxChars = 280
+): { text: string; title: string } | null {
+  const words = meaningfulWords(question);
+  if (words.length === 0) return null;
+  const hits = (haystack: string) =>
+    words.filter((w) => new RegExp(`(?<![\\p{L}\\p{N}])${escapeRegExp(w)}`, "iu").test(haystack))
+      .length;
+
+  let best: { text: string; title: string; score: number } | null = null;
+  for (const entry of entries) {
+    for (const rawLine of entry.body.split("\n")) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || /^#/.test(trimmed) || /^[-*] /.test(trimmed)) continue;
+      const label = trimmed.match(/^\*\*([^*]+)\*\*/)?.[1] ?? "";
+      const text = trimmed.replace(/\*\*/g, "").replace(/\s+/g, " ").trim();
+      if (text.length > maxChars) continue;
+      const labelHit = label ? hits(label) > 0 : false;
+      const textHits = hits(text);
+      if (!labelHit && textHits < 2) continue;
+      const score = textHits + (labelHit ? 1 : 0);
+      if (!best || score > best.score) best = { text, title: entry.title, score };
+    }
+  }
+  if (!best) return null;
+  const text = /[.?)]$/.test(best.text) ? best.text : `${best.text}.`;
+  return { text: text.replace(/!/g, "."), title: best.title };
+}

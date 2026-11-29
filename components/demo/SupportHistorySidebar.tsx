@@ -171,13 +171,19 @@ export function SupportHistorySidebar({
             }
             title={isConfirmingDelete ? "Tap again to remove" : "Remove"}
             className={[
-              "my-auto mr-1.5 flex min-h-9 shrink-0 items-center justify-center rounded-[var(--radius-lg)] px-2 font-mono text-label-s uppercase transition-colors cursor-pointer",
+              "my-auto mr-1 flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-[var(--radius-lg)] px-2 font-mono text-label-s uppercase transition-colors cursor-pointer",
               isConfirmingDelete
                 ? "bg-inverse text-fg-inverse"
-                : "text-fg-muted opacity-70 hover:bg-bg-soft hover:text-fg sm:opacity-0 sm:group-hover:opacity-100",
+                : "text-fg-subtle hover:bg-bg-soft hover:text-fg pointer-fine:opacity-0 pointer-fine:group-hover:opacity-100 pointer-fine:focus-visible:opacity-100",
             ].join(" ")}
           >
-            {isConfirmingDelete ? "DEL" : "×"}
+            {isConfirmingDelete ? (
+              "REMOVE"
+            ) : (
+              <span aria-hidden="true" className="text-[16px] leading-none">
+                ×
+              </span>
+            )}
           </button>
         ) : null}
       </div>

@@ -17,17 +17,24 @@ import type { CaseInterpretation, TaskItem } from "@/lib/schemas";
 import type { LivePendingGuestDraft } from "@/lib/live-demo-store";
 import {
   activateParallelPlan,
+  addMinutesToSimulatedIso,
   approveAllTicketsDispatch,
   approveGuestUpdateDraft,
   dismissGuestUpdateDraft,
   appendTeamGuestMessage,
   getCaseStoreState,
+  getSimulatedClockIso,
+  initSimulatedClock,
   markInterpretationPending,
   markInterpretationUnavailable,
+  nextSimulatedReplyIso,
   recordCaseInterpretation,
+  simulatedTimeLabel,
   submitDepartmentReply,
   updateTicketStatusInStore,
   useCaseStore,
+  type SimulatedMessage,
+  type StoredCaseState,
 } from "@/lib/case-store";
 import {
   createPatternBlueprint,
@@ -77,16 +84,71 @@ const STATUS_BADGE_MAP: Record<
  * Guest Experience is Mon–Fri only (people.json), so it has no Saturday preset.
  */
 const S01_CASE_ID = "S01";
-const S01_QUICK_REPLIES_BY_TEAM: Record<ArbioTeam, string[]> = {
+
+/**
+ * A preset that restates a scripted event is only offered once that event
+ * was applied (`requiresEventId`), so it never reveals what happens later.
+ * Presets without it restate facts that are known from the start
+ * (reservations: no free Berlin unit for the night of 28.11.).
+ */
+interface QuickReplyPreset {
+  text: string;
+  requiresEventId?: string;
+}
+
+const S01_QUICK_REPLIES_BY_TEAM: Record<ArbioTeam, QuickReplyPreset[]> = {
   "Property Management": [
-    "Haustechnik Kowalczyk can come today at 16:00 with the weekend surcharge (180 EUR call-out plus hours), or Monday 08:00 at the normal rate.",
-    "Ignition electrode broken, part arrives Monday. No safe temporary fix.",
-    "Owner out of office until Monday 30 November. Owner wants a call before any repair over 300 EUR.",
+    {
+      text: "Haustechnik Kowalczyk can come today at 16:00 with the weekend surcharge (180 EUR call-out plus hours), or Monday 08:00 at the normal rate.",
+      requiresEventId: "ev-s01-1140",
+    },
+    {
+      text: "Owner out of office until Monday 30 November. Owner wants a call before any repair over 300 EUR.",
+      requiresEventId: "ev-s01-1210",
+    },
+    {
+      text: "Ignition electrode broken, part arrives Monday. No safe temporary fix.",
+      requiresEventId: "ev-s01-1645",
+    },
   ],
-  "Central Ops": ["Availability check: no free Berlin unit for tonight."],
+  "Central Ops": [{ text: "Availability check: no free Berlin unit for tonight." }],
   "Guest Communication": [],
   "Guest Experience": [],
 };
+
+function presetsFor(
+  caseId: string,
+  team: ArbioTeam,
+  appliedEventIds: string[]
+): string[] {
+  if (caseId !== S01_CASE_ID) return [];
+  return (S01_QUICK_REPLIES_BY_TEAM[team] ?? [])
+    .filter(
+      (p) => !p.requiresEventId || appliedEventIds.includes(p.requiresEventId)
+    )
+    .map((p) => p.text);
+}
+
+/** Simulated day of the predefined cases (Saturday 28.11.2026, Berlin). */
+const SIMULATED_DAY = "2026-11-28";
+
+/** Inbox bucket of a predefined case, from its stored state. */
+function bucketOf(state: StoredCaseState): InboxBucket {
+  if (state.guestConfirmed || state.progress?.currentStep === 4) return "resolved";
+  if (state.handover || state.planActivated || state.dispatchApproved) {
+    return "in_progress";
+  }
+  return "new";
+}
+
+/** Chat label time: "HH:MM", with the date when it is not the simulated day. */
+function chatTimeLabel(iso: string): string {
+  const time = simulatedTimeLabel(iso);
+  if (iso.startsWith(SIMULATED_DAY) || !/^\d{4}-\d{2}-\d{2}T/.test(iso)) {
+    return time;
+  }
+  return `${iso.slice(8, 10)}.${iso.slice(5, 7)}. ${time}`;
+}
 
 type Severity = CaseInterpretation["severity"];
 
@@ -857,6 +919,71 @@ export interface CompanyCaseWorkspaceProps {
   cityName: string;
   channelName: string;
   initialPredefinedMessages: ConversationMessage[];
+  /** Simulation start of the case (bundle.startClockIso), Berlin offset. */
+  startClockIso?: string;
+}
+
+/** Simulation start used by lib/data (SIMULATION_START_ISO). */
+const DEFAULT_START_CLOCK_ISO = "2026-11-28T08:00:00+01:00";
+
+/** Shape of one chat row in the company view. */
+interface CompanyChatRow {
+  id: string;
+  role: "user" | "assistant" | "team";
+  text: string;
+  timestamp: string;
+  /** Staff name for team rows (internal view), when known. */
+  sender?: string;
+}
+
+function rowFromData(m: ConversationMessage): CompanyChatRow {
+  const role = m.isIncoming ? "user" : m.isAutomation ? "assistant" : "team";
+  return {
+    id: m.id,
+    role,
+    text: m.body,
+    timestamp: chatTimeLabel(m.date),
+    sender:
+      role === "team" && m.sentBy && !/automatic/i.test(m.sentBy)
+        ? m.sentBy
+        : undefined,
+  };
+}
+
+function rowFromSimulated(m: SimulatedMessage): CompanyChatRow {
+  return {
+    id: m.id,
+    role: m.role === "guest" ? "user" : m.role === "assistant" ? "assistant" : "team",
+    text: m.body,
+    timestamp: chatTimeLabel(m.timeIso),
+    sender: m.role === "team" && m.senderLabel !== "Arbio team" ? m.senderLabel : undefined,
+  };
+}
+
+/** Data history plus the simulated conversation, as sent to /api/interpret. */
+function interpretHistory(
+  state: StoredCaseState,
+  initial: ConversationMessage[]
+): ConversationMessage[] {
+  const base = (state.simulationMode ?? "scripted") === "empty" ? [] : initial;
+  const conversationId = initial[0]?.conversationId ?? "";
+  const channel = initial[0]?.communicationType ?? "";
+  return [
+    ...base,
+    ...(state.simulatedMessages ?? []).map((m) => ({
+      id: m.id,
+      conversationId,
+      body: m.body,
+      isIncoming: m.role === "guest",
+      isSeen: true,
+      status: "sent",
+      communicationType: channel,
+      isAutomation: m.role === "assistant",
+      date: m.timeIso,
+      sentBy:
+        m.role === "guest" ? null : m.role === "assistant" ? "Auto-reply" : m.senderLabel,
+    })),
+  ];
 }
 
 export function CompanyCaseWorkspace({
@@ -870,24 +997,47 @@ export function CompanyCaseWorkspace({
   cityName,
   channelName,
   initialPredefinedMessages,
+  startClockIso = DEFAULT_START_CLOCK_ISO,
 }: CompanyCaseWorkspaceProps) {
   const router = useRouter();
-  const [bucket, setBucket] = useState<InboxBucket>("new");
   const [roleView, setRoleView] = useState<RoleView>("Guest Communication");
   const [directChatInput, setDirectChatInput] = useState("");
-  const [predefinedLocalMsgs, setPredefinedLocalMsgs] = useState<
-    Array<{ id: string; role: "user" | "assistant" | "team"; text: string; timestamp: string }>
-  >(() =>
-    initialPredefinedMessages.slice(-8).map((m) => ({
-      id: m.id,
-      role: m.isIncoming ? "user" : m.isAutomation ? "assistant" : "team",
-      text: m.body,
-      timestamp: m.date.slice(11, 16),
-    }))
-  );
 
   // Store for predefined mode
   const storedPre = useCaseStore(selectedCaseId);
+  const [bucket, setBucket] = useState<InboxBucket>(() =>
+    bucketOf(getCaseStoreState(selectedCaseId))
+  );
+
+  /**
+   * Clock fallback when the case has no simulated clock yet (company view
+   * opened first): the simulation start, or one minute after the latest data
+   * message of the simulated day if that is later. Never the wall clock.
+   */
+  const fallbackClockIso = useMemo(() => {
+    const latestToday = initialPredefinedMessages
+      .filter((m) => m.date.startsWith(SIMULATED_DAY))
+      .map((m) => m.date)
+      .sort((a, b) => Date.parse(a) - Date.parse(b))
+      .at(-1);
+    if (!latestToday) return startClockIso;
+    const afterLatest = addMinutesToSimulatedIso(latestToday, 1);
+    return Date.parse(afterLatest) > Date.parse(startClockIso)
+      ? afterLatest
+      : startClockIso;
+  }, [initialPredefinedMessages, startClockIso]);
+
+  // First visit: the simulated clock starts here, shared with /guest.
+  useEffect(() => {
+    initSimulatedClock(selectedCaseId, fallbackClockIso);
+  }, [selectedCaseId, fallbackClockIso]);
+
+  /** Current simulated time "HH:MM" of the case. */
+  function currentSimTime(): string {
+    return simulatedTimeLabel(
+      getSimulatedClockIso(getCaseStoreState(selectedCaseId)) ?? fallbackClockIso
+    );
+  }
   const blueprint = useMemo(
     () =>
       createPatternBlueprint(
@@ -929,7 +1079,10 @@ export function CompanyCaseWorkspace({
     // Only from "idle": pending is running (maybe started by /guest), and
     // unavailable waits for an explicit "Try again".
     if (interpretationStatus !== "idle") return;
-    void requestInterpretation(selectedCaseId, initialPredefinedMessages);
+    void requestInterpretation(
+      selectedCaseId,
+      interpretHistory(getCaseStoreState(selectedCaseId), initialPredefinedMessages)
+    );
   }, [
     selectedCaseId,
     storedPre.interpretation,
@@ -942,18 +1095,6 @@ export function CompanyCaseWorkspace({
     replyInputRef.current?.focus();
   }
 
-  // Sync predefined messages when switching cases
-  useEffect(() => {
-    setPredefinedLocalMsgs(
-      initialPredefinedMessages.slice(-8).map((m) => ({
-        id: m.id,
-        role: m.isIncoming ? "user" : m.isAutomation ? "assistant" : "team",
-        text: m.body,
-        timestamp: m.date.slice(11, 16),
-      }))
-    );
-  }, [selectedCaseId, initialPredefinedMessages]);
-
   const activePlanActivated = storedPre.planActivated;
   const activeDispatchApproved = storedPre.dispatchApproved;
   const activeTickets = storedPre.tickets;
@@ -964,17 +1105,17 @@ export function CompanyCaseWorkspace({
   // dot shows "triage pending".
   const activeSeverity: Severity | null =
     storedPre.interpretation?.severity ?? null;
-  const presetsEnabled = selectedCaseId === S01_CASE_ID;
   const activePatternLabel = blueprint.patternLabel;
 
-  const activeMessages = [
-    ...predefinedLocalMsgs,
-    ...storedPre.approvedGuestMessages.map((m) => ({
-      id: m.id,
-      role: "team" as const,
-      text: m.text,
-      timestamp: m.time,
-    })),
+  // Chat column: the last data messages (unless the simulation started
+  // empty) plus the simulated conversation from lib/case-store (guest
+  // messages, auto-replies, handover intro, event messages, team replies and
+  // approved updates). Each store message appears once, by id.
+  const activeMessages: CompanyChatRow[] = [
+    ...((storedPre.simulationMode ?? "scripted") === "empty"
+      ? []
+      : initialPredefinedMessages.slice(-8).map(rowFromData)),
+    ...(storedPre.simulatedMessages ?? []).map(rowFromSimulated),
   ];
 
   const visibleTickets =
@@ -982,37 +1123,46 @@ export function CompanyCaseWorkspace({
       ? activeTickets
       : activeTickets.filter((t) => t.team === roleView);
 
-  // Determine which bucket the current case belongs to
-  const currentBucket: InboxBucket = activeProgress?.currentStep === 4
-    ? "resolved"
-    : activeDispatchApproved
-      ? "in_progress"
-      : "new";
-
-  const bucketCounts = {
-    new: currentBucket === "new" ? cases.length : Math.max(0, cases.length - 1),
-    in_progress: currentBucket === "in_progress" ? 1 : 0,
-    resolved: currentBucket === "resolved" ? 1 : 0,
+  // Bucket of every case from its stored state: a handed-over case is in
+  // progress, a case the guest confirmed is resolved.
+  const currentBucket: InboxBucket = bucketOf(storedPre);
+  const bucketCounts: Record<InboxBucket, number> = {
+    new: 0,
+    in_progress: 0,
+    resolved: 0,
     archived: 0,
   };
+  for (const c of cases) {
+    const b = c.id === selectedCaseId ? currentBucket : bucketOf(getCaseStoreState(c.id));
+    bucketCounts[b] += 1;
+  }
+
+  // Follow the selected case when it moves to another bucket.
+  useEffect(() => {
+    setBucket(currentBucket);
+  }, [currentBucket, selectedCaseId]);
 
   function handleGenerateDrafts() {
-    // Times come from the case conversation in data/, not fixed S01 values:
-    // first guest message today = reported, latest team message = updated.
-    const todays = initialPredefinedMessages.filter((m) =>
-      m.date.startsWith("2026-11-28")
+    // Times come from the conversation (data plus simulated messages) and the
+    // simulated clock, not fixed S01 values: first guest message of the
+    // simulated day = reported, the clock = updated.
+    const history = interpretHistory(
+      getCaseStoreState(selectedCaseId),
+      initialPredefinedMessages
     );
-    const firstGuest = todays.find((m) => m.isIncoming);
-    const lastTeam = [...todays]
-      .reverse()
-      .find((m) => !m.isIncoming && !m.isAutomation);
-    const reportedTime = firstGuest
-      ? firstGuest.date.slice(11, 16)
-      : (todays[0]?.date.slice(11, 16) ?? "");
+    const now = currentSimTime();
+    const firstGuest = history.find(
+      (m) => m.isIncoming && m.date.startsWith(SIMULATED_DAY)
+    );
+    const reportedTime = firstGuest ? simulatedTimeLabel(firstGuest.date) : now;
     const initialProgress: GuestProgressState = {
       ...blueprint.initialProgress,
       reportedTime,
-      lastUpdatedAt: lastTeam ? lastTeam.date.slice(11, 16) : reportedTime,
+      // Only a plan that knows the cause stamps it, at the simulated time.
+      causeFoundTime: blueprint.initialProgress.causeFoundTime
+        ? `TODAY ${now}`
+        : undefined,
+      lastUpdatedAt: now,
     };
     activateParallelPlan(
       selectedCaseId,
@@ -1031,40 +1181,15 @@ export function CompanyCaseWorkspace({
     const trimmed = directChatInput.trim();
     if (!trimmed) return;
     setDirectChatInput("");
-    // Stored in lib/case-store, so the /guest view renders it as a team
-    // message. The company chat shows it from the same store entry
-    // (approvedGuestMessages), so it is not added locally as well.
-    appendTeamGuestMessage(selectedCaseId, trimmed, nextSimulatedTime());
-  }
-
-  /**
-   * Time for a team reply in predefined mode, on the simulated day: one
-   * minute after the latest message of 28.11. known here, so the guest chat
-   * keeps its order. Wall-clock time only when the case has no message that
-   * day.
-   */
-  function nextSimulatedTime(): string {
-    const times = [
-      ...initialPredefinedMessages
-        .filter((m) => m.date.startsWith("2026-11-28"))
-        .map((m) => m.date.slice(11, 16)),
-      ...storedPre.approvedGuestMessages.map((m) => m.time),
-    ].filter((t) => /^\d{2}:\d{2}$/.test(t));
-    if (times.length === 0) {
-      return new Intl.DateTimeFormat("en-GB", {
-        hour: "2-digit",
-        minute: "2-digit",
-      }).format(new Date());
-    }
-    const latest = times.sort().at(-1) as string;
-    const total = Math.min(
-      Number(latest.slice(0, 2)) * 60 + Number(latest.slice(3, 5)) + 1,
-      23 * 60 + 59
+    // Stored in lib/case-store (simulated conversation), so both views render
+    // it once. Time: the case's simulated clock, at least one minute after
+    // the latest simulated message; never the wall clock.
+    appendTeamGuestMessage(
+      selectedCaseId,
+      trimmed,
+      nextSimulatedReplyIso(selectedCaseId, fallbackClockIso)
     );
-    const pad = (n: number) => String(n).padStart(2, "0");
-    return `${pad(Math.floor(total / 60))}:${pad(total % 60)}`;
   }
-
 
   return (
     <div className="mx-auto flex w-full max-w-[1440px] flex-1 bg-bg">
@@ -1255,8 +1380,9 @@ export function CompanyCaseWorkspace({
                     </span>
                   </div>
                   <span className="font-mono text-label-s uppercase opacity-75">
-                    {activeTickets.filter((t) => t.status === "done").length}/
-                    {activeTickets.length} DONE
+                    {activeTickets.length === 0
+                      ? "NO TICKETS YET"
+                      : `${activeTickets.filter((t) => t.status === "done").length}/${activeTickets.length} DONE`}
                   </span>
                 </div>
 
@@ -1303,7 +1429,10 @@ export function CompanyCaseWorkspace({
                   onRequest={() =>
                     void requestInterpretation(
                       selectedCaseId,
-                      initialPredefinedMessages
+                      interpretHistory(
+                        getCaseStoreState(selectedCaseId),
+                        initialPredefinedMessages
+                      )
                     )
                   }
                   onUseDraft={handleUseInterpretationDraft}
@@ -1325,23 +1454,25 @@ export function CompanyCaseWorkspace({
                       key={ticket.id}
                       ticket={ticket}
                       dispatchApproved={activeDispatchApproved}
-                      presets={
-                        presetsEnabled
-                          ? (S01_QUICK_REPLIES_BY_TEAM[ticket.team] ?? [])
-                          : []
-                      }
+                      presets={presetsFor(
+                        selectedCaseId,
+                        ticket.team,
+                        storedPre.appliedEventIds
+                      )}
                       onSetStatus={(status) =>
                         updateTicketStatusInStore(
                           selectedCaseId,
                           ticket.id,
-                          status
+                          status,
+                          currentSimTime()
                         )
                       }
                       onSubmitReply={(internalReply) =>
                         submitDepartmentReply(
                           selectedCaseId,
                           ticket.id,
-                          internalReply
+                          internalReply,
+                          currentSimTime()
                         )
                       }
                     />
@@ -1436,7 +1567,7 @@ export function CompanyCaseWorkspace({
                         {isGuest
                           ? `GUEST · ${m.timestamp}`
                           : m.role === "team"
-                            ? `TEAM · ${m.timestamp}`
+                            ? `${m.sender ? m.sender.split(/\s+/)[0] : "TEAM"} · ${m.timestamp}`
                             : `AUTO · ${m.timestamp}`}
                       </span>
                     </div>

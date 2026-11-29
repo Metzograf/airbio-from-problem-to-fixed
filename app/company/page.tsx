@@ -41,6 +41,7 @@ export default async function CompanyPage({ searchParams }: CompanyPageProps) {
   return (
     <AppShell cases={cases} selectedCaseId={bundle.caseId}>
       <CompanyCaseWorkspace
+        key={bundle.caseId}
         cases={cases}
         selectedCaseId={bundle.caseId}
         caseTitle={bundle.title}
@@ -51,6 +52,7 @@ export default async function CompanyPage({ searchParams }: CompanyPageProps) {
         cityName={bundle.unit.inherited.cityName}
         channelName={bundle.reservation.channelName}
         initialPredefinedMessages={bundle.initialMessages}
+        startClockIso={bundle.startClockIso}
       />
     </AppShell>
   );

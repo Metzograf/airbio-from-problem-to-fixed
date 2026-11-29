@@ -6,8 +6,10 @@ import {
 import {
   applyOperationalEvent,
   createPatternBlueprint,
+  detectSafetySignal,
   isGuestVisibleTicket,
   isInternalTicket,
+  ownerForTeamAt,
   syncGuestProgressFromTicketUpdate,
   type ArbioTeam,
   type GuestProgressState,
@@ -22,6 +24,8 @@ import {
   formatGuestSafeDraft,
   isConfirmedWindowLabel,
   isGuestSafeFreeText,
+  isPastTimeWindow,
+  stripPastTimes,
 } from "@/lib/guest-safe-draft";
 import type { GuestViewTicket } from "@/lib/guest-status-view";
 import {
@@ -57,9 +61,13 @@ import {
  * the live guest sees the time on their own phone, and Guest Communication
  * owners are picked from the Saturday roster for that hour. `updatedAt` and
  * the `...At` millisecond fields stay real machine values for polling.
- * Only the Guest Communication ticket owners follow the clock. Every other
- * name in the plan (property management on call, Central Ops, technician) is
- * the Saturday roster from people.json for the unit's city, whatever the real
+ * Guest Communication and Central Ops ticket owners follow the clock
+ * (`ownerForTeamAt` in lib/playbooks.ts): Lena 07:00 to 15:00, Tomás 15:00 to
+ * 23:00, Marek 23:00 to 07:00; Felix (Central Ops) 09:00 to 17:00, outside
+ * these hours Guest Communication carries his tickets. Owners are re-checked
+ * on every store write and on operator reads (`refreshLiveShiftOwners`), so
+ * a shift change moves the tickets. Property Management on call and the
+ * technician are the Saturday roster for the unit's city, whatever the real
  * day or hour is.
  */
 export const LIVE_TIME_ZONE = "Europe/Berlin";
@@ -103,6 +111,8 @@ export interface LivePendingGuestDraft {
   targetTimeWindow?: string;
   learnedEntryId?: string;
   createdAt: string;
+  /** Set for an event draft whose event established the cause (provider outage, building notice). */
+  establishesCause?: boolean;
 }
 
 export interface LiveCaseState {
@@ -141,6 +151,14 @@ export interface LiveCaseState {
   appliedEventIds?: string[];
   /** Operator-only: why the plan last changed. */
   planUpdatedReason?: string;
+  /**
+   * Operator-only one-line plan summary (set when a plan starts or switches).
+   * Never overwritten by guest drafts; the plan card shows this, not the
+   * last message to the guest.
+   */
+  planSummary?: string;
+  /** When a safety report switched the case to the emergency plan (HOW_WE_WORK 11). */
+  safetyEscalatedAt?: number;
   /** Guest-facing overrides. Only set from text Guest Communication approved. */
   outcomeHeadline?: string;
   customSubline?: string;
@@ -182,18 +200,75 @@ export function nowHHMM(date: Date = new Date()): string {
  * 15:00 to 23:00, Marek Nowak night phone 23:00 to 07:00.
  */
 export function guestCommunicationOnShift(hhmm: string): string {
-  const hour = Number.parseInt(hhmm.slice(0, 2), 10);
-  if (Number.isNaN(hour)) return "Lena Hartmann";
-  if (hour >= 7 && hour < 15) return "Lena Hartmann";
-  if (hour >= 15 && hour < 23) return "Tomás Ribeiro";
-  return "Marek Nowak";
+  return ownerForTeamAt("Guest Communication", "Berlin", hhmm).owner;
 }
 
-export function withShiftOwners(tickets: ParallelTicket[], hhmm: string): ParallelTicket[] {
-  const onShift = guestCommunicationOnShift(hhmm);
-  return tickets.map((t) =>
-    t.team === "Guest Communication" ? { ...t, owner: onShift } : t
-  );
+const SHIFT_TEAMS: ReadonlySet<ArbioTeam> = new Set(["Guest Communication", "Central Ops"]);
+
+/** Owner and team of one roster ticket at `hhmm`; other tickets come back unchanged. */
+function shiftTicket(t: ParallelTicket, hhmm: string, city: string | undefined): ParallelTicket {
+  const planned = t.plannedTeam ?? t.team;
+  if (!SHIFT_TEAMS.has(planned)) return t;
+  const shift = ownerForTeamAt(planned, city, hhmm);
+  const carried = shift.team !== planned;
+  const next: ParallelTicket = {
+    ...t,
+    owner: shift.owner,
+    team: shift.team,
+    shiftOwned: true,
+  };
+  if (carried) {
+    next.plannedTeam = planned;
+    if (shift.note && !(t.internalNote ?? "").includes(shift.note)) {
+      next.internalNote = t.internalNote ? `${shift.note} ${t.internalNote}` : shift.note;
+    }
+  } else {
+    delete next.plannedTeam;
+  }
+  return next;
+}
+
+/**
+ * Assigns the roster owner for `hhmm` to every Guest Communication and
+ * Central Ops ticket that an operator did not assign by hand
+ * (`shiftOwned !== false`). Outside Central Ops hours (Sat 09:00 to 17:00)
+ * its tickets move to Guest Communication, with the reason in the note.
+ * `city` is optional for backward compatibility (Berlin roster).
+ */
+export function withShiftOwners(
+  tickets: ParallelTicket[],
+  hhmm: string,
+  city?: string
+): ParallelTicket[] {
+  return tickets.map((t) => (t.shiftOwned === false ? t : shiftTicket(t, hhmm, city)));
+}
+
+/**
+ * Re-check of roster owners at a store write: only tickets that follow the
+ * roster (`shiftOwned === true`). A ticket whose owner changes gets a short
+ * operator note, so the handover at 15:00, 17:00 or 23:00 is visible.
+ */
+function refreshShiftOwners(
+  tickets: ParallelTicket[],
+  hhmm: string,
+  city: string | undefined
+): { tickets: ParallelTicket[]; changed: boolean } {
+  let changed = false;
+  const next = tickets.map((t) => {
+    if (t.shiftOwned !== true) return t;
+    const shifted = shiftTicket(t, hhmm, city);
+    if (shifted.owner === t.owner && shifted.team === t.team) return t;
+    changed = true;
+    const carriedNote =
+      shifted.team !== (shifted.plannedTeam ?? shifted.team)
+        ? ` ${shifted.plannedTeam} is off shift; ${shifted.team} carries this ticket.`
+        : "";
+    return {
+      ...shifted,
+      adaptedReason: `Shift change (${hhmm}): ${shifted.owner} owns this now (roster, people.json).${carriedNote}`,
+    };
+  });
+  return { tickets: changed ? next : tickets, changed };
 }
 
 function getStoreContainer(): StoreContainer {
@@ -235,6 +310,8 @@ function saveCase(next: LiveCaseState): LiveCaseState {
   const container = getStoreContainer();
   const stored: LiveCaseState = {
     ...next,
+    // Owners follow the roster: a write after 15:00, 17:00 or 23:00 moves them.
+    tickets: refreshShiftOwners(next.tickets, nowHHMM(), next.cityName).tickets,
     messages: keepLastImages(next.messages, MAX_IMAGES_PER_SESSION),
   };
   container.cases.delete(stored.sessionId);
@@ -262,10 +339,51 @@ function saveCase(next: LiveCaseState): LiveCaseState {
 }
 
 /**
+ * Operator reads: re-checks roster owners of every case against the clock
+ * (a shift can change between two writes). Does not touch `updatedAt`, so a
+ * guarded reset or a guest poll is not affected.
+ */
+export function refreshLiveShiftOwners(): void {
+  const container = getStoreContainer();
+  const time = nowHHMM();
+  for (const [key, c] of container.cases) {
+    const { tickets, changed } = refreshShiftOwners(c.tickets, time, c.cityName);
+    if (changed) container.cases.set(key, { ...c, tickets });
+  }
+}
+
+const SEVERITY_RANK: Record<CaseSeverity, number> = {
+  urgent: 0,
+  high: 1,
+  medium: 2,
+  low: 3,
+  unclear: 4,
+};
+
+/** The stricter of two severities. */
+function stricterSeverity(a: CaseSeverity, b: CaseSeverity): CaseSeverity {
+  return SEVERITY_RANK[a] <= SEVERITY_RANK[b] ? a : b;
+}
+
+/**
+ * Guest-written text only (user messages, plus an optional new message).
+ * Assistant replies are left out on purpose: they ask "is anyone in
+ * danger?" or name the emergency number, which must not make a case urgent.
+ */
+function guestOnlyText(messages: LiveChatMessage[], extra = ""): string {
+  return [...messages.filter((m) => m.role === "user").map((m) => m.text), extra]
+    .filter(Boolean)
+    .join(" ");
+}
+
+/**
  * Keyword triage for the operator inbox order. Whole words only, so "kind
- * regards" or "sonst" do not raise the severity.
+ * regards" or "sonst" do not raise the severity. Pass guest text only.
+ * Any safety signal (lib/keyword-match.ts guard: gas smell in any wording,
+ * smoke, fire, leaks, locked out, "immediate danger") is urgent first.
  */
 function classifySeverity(text: string): CaseSeverity {
+  if (detectSafetySignal(text)) return "urgent";
   const lower = text.toLowerCase();
   if (
     /(\bf\.?\s?2[89]\b|no heating|keine heizung|gas smell|gasgeruch|\bsmoke\b|\bfire\b|\bfeuer\b|water leak|wasserleck|locked out|ausgesperrt|bed ?bugs?|bettwanze|asthma|mould|mold|schimmel|\bchild\b|\bkind\b|\bson\b|\bsohn\b|\bbaby\b|15 degrees|15 grad)/i.test(
@@ -300,20 +418,38 @@ function classifySeverity(text: string): CaseSeverity {
 
 function severityFromBlueprint(
   blueprint: PatternBlueprint,
-  text: string
+  guestText: string
 ): CaseSeverity {
-  const keyword = classifySeverity(text);
-  const rank: Record<CaseSeverity, number> = {
-    urgent: 0,
-    high: 1,
-    medium: 2,
-    low: 3,
-    unclear: 4,
-  };
+  const keyword = classifySeverity(guestText);
   // Use the stricter of the keyword triage and the playbook severity, but a
   // general triage plan alone does not make a case look urgent.
   if (blueprint.patternId === "general_triage") return keyword;
-  return rank[blueprint.severity] < rank[keyword] ? blueprint.severity : keyword;
+  return stricterSeverity(blueprint.severity, keyword);
+}
+
+/**
+ * Past-time rule for guest drafts (lib/guest-safe-draft.ts `stripPastTimes`):
+ * the live case clock is the real Berlin time, so a draft may only hold a
+ * clock time that is still ahead today. A past time is replaced by "we will
+ * share the time with you as soon as it is confirmed", the time window falls
+ * back to "CONFIRMING TIME", and the operator gets a hint.
+ */
+function guardDraftTimes(
+  draft: string,
+  targetTimeWindow: string | undefined,
+  time: string
+): { draft: string; targetTimeWindow: string | undefined; hint: string } {
+  const stripped = stripPastTimes(draft, time);
+  const windowPast = isPastTimeWindow(targetTimeWindow, time);
+  const removed = [...stripped.removedTimes];
+  return {
+    draft: stripped.text,
+    targetTimeWindow: windowPast ? "CONFIRMING TIME" : targetTimeWindow,
+    hint:
+      stripped.changed || windowPast
+        ? ` Past time${removed.length > 1 ? "s" : ""} ${removed.length ? removed.join(", ") : "in the time window"} taken out of the guest draft: the live clock is ${time} Berlin time. Add a confirmed future time by editing the draft if there is one.`
+        : "",
+  };
 }
 
 function initialProgressFor(
@@ -532,16 +668,109 @@ export function resetLiveCase(ifUpdatedAt?: string, sessionId?: string): boolean
 // Guest chat turns
 // ---------------------------------------------------------------------------
 
-function blueprintFor(existing: Pick<LiveCaseState, "guestFirstName" | "unitName">, combinedText: string): PatternBlueprint {
-  // "LIVE" is not a known situation id, so the playbook falls back to keyword
-  // detection and, when nothing matches safely, to general triage.
+/**
+ * Playbook for a live case from GUEST text only. "LIVE" is not a known
+ * situation id, so the playbook falls back to keyword detection (a danger
+ * signal first, HOW_WE_WORK 11) and, when nothing matches safely, to general
+ * triage. Assistant replies are not passed: the building check asks "is
+ * anyone in danger?", which must not pick the emergency plan.
+ */
+function blueprintFor(existing: Pick<LiveCaseState, "guestFirstName" | "unitName">, guestText: string): PatternBlueprint {
   return createPatternBlueprint(
     "LIVE",
-    combinedText.slice(0, 80),
-    combinedText,
+    guestText.slice(0, 80),
+    guestText,
     existing.guestFirstName || "Guest",
     existing.unitName
   );
+}
+
+function planSummaryFor(blueprint: PatternBlueprint): string {
+  return blueprint.operatorSummary ?? `${blueprint.patternLabel}: ${blueprint.initialProgress.guestStatusLine}`;
+}
+
+/** Untrusted guest text as a short, single-line operator note. */
+function noteSnippet(text: string, max = 80): string {
+  const one = text.replace(/\s+/g, " ").trim();
+  return one.length > max ? `${one.slice(0, max - 1)}…` : one;
+}
+
+/**
+ * True when a new guest message reports danger in a case that runs another
+ * plan (a gas smell in a wifi case): the case must switch to the emergency
+ * plan instead of keeping the old one.
+ */
+function needsSafetyEscalation(existing: LiveCaseState | undefined | null, userText: string): boolean {
+  if (!existing || !existing.planActivated) return false;
+  if (existing.patternId === "safety_emergency") return false;
+  return detectSafetySignal(userText) === "danger";
+}
+
+/**
+ * Switches an active case to the HOW_WE_WORK 11 emergency plan. The safety
+ * tickets come first and start queued until Guest Communication approves the
+ * new plan (the guest card shows the emergency flow right away: "call 112 if
+ * anyone is in danger"). The old plan's open tickets stay for the operator,
+ * paused and hidden from the guest, so nothing of it is lost. Nothing of the
+ * old flow (connection, heating, cause found) stays on the guest card.
+ */
+function escalateToSafetyPlan(
+  existing: LiveCaseState,
+  userText: string,
+  nowMs: number,
+  time: string
+): Partial<LiveCaseState> {
+  const blueprint = blueprintFor(existing, userText);
+  const safety =
+    blueprint.patternId === "safety_emergency"
+      ? blueprint
+      : blueprintFor(existing, "immediate danger");
+  const safetyTickets = stampTicketDueTimes(
+    withShiftOwners(
+      safety.initialTickets.map((t) => normalizeVisibility({ ...t, status: "queued" as const })),
+      time,
+      existing.cityName
+    ),
+    nowMs
+  );
+  const paused = existing.tickets.map((t) =>
+    t.status === "done"
+      ? { ...t, guestVisible: false }
+      : {
+          ...t,
+          status: "blocked" as const,
+          guestVisible: false,
+          adaptedReason: `Paused at ${time}: safety report takes priority (HOW_WE_WORK 11.1). Pick this up again once the emergency is contained.`,
+        }
+  );
+  return {
+    patternId: safety.patternId,
+    patternLabel: safety.patternLabel,
+    severity: "urgent",
+    scope: safety.scope,
+    tickets: [...safetyTickets, ...paused],
+    causeFoundAt: undefined,
+    dispatchApproved: false,
+    dispatchedAt: undefined,
+    repairedAt: undefined,
+    guestConfirmedAt: undefined,
+    resolved: false,
+    handover: true,
+    planActivated: true,
+    lastGuestUpdateAt: nowMs,
+    updateIntervalMin: 30,
+    safetyEscalatedAt: nowMs,
+    planSummary: planSummaryFor(safety),
+    planUpdatedReason: `Safety report at ${time} ("${noteSnippet(userText)}"): plan switched from ${existing.patternLabel} to the ${safety.patternLabel} (HOW_WE_WORK 11.1). Ask whether anyone is in danger, call the Property Management lead on duty, first message within 5 minutes (11.3). Approve and dispatch the new plan.`,
+    progress: {
+      ...safety.initialProgress,
+      reportedTime: time,
+      causeFoundTime: undefined,
+      updateCount: (existing.progress?.updateCount ?? 0) + 1,
+      lastUpdatedAt: time,
+      lastUpdateNotice: "Urgent: safety report",
+    },
+  };
 }
 
 /**
@@ -556,7 +785,7 @@ export function prepareBaseTicketsForCase(
     return existing.tickets.map((t) => ({ ...t }));
   }
   const combinedText = [...existing.messages.map((m) => m.text), extraMessageText].join(" ");
-  const blueprint = blueprintFor(existing, combinedText);
+  const blueprint = blueprintFor(existing, guestOnlyText(existing.messages, extraMessageText));
   const learnedResult = applyLearnedTicketPatterns({
     tickets: blueprint.initialTickets.map((t) => ({ ...t })),
     unitId: existing.unitId,
@@ -564,7 +793,7 @@ export function prepareBaseTicketsForCase(
     patternId: blueprint.patternId,
     messageText: combinedText,
   });
-  return withShiftOwners(learnedResult.tickets.map(normalizeVisibility), nowHHMM());
+  return withShiftOwners(learnedResult.tickets.map(normalizeVisibility), nowHHMM(), existing.cityName);
 }
 
 export function recordDemoChatTurn(params: {
@@ -609,6 +838,7 @@ export function recordDemoChatTurn(params: {
     ...(existing?.messages.map((m) => m.text) ?? []),
     params.userText,
   ].join(" ");
+  const guestText = guestOnlyText(existing?.messages ?? [], params.userText);
 
   // The unit comes from the session (existing case) or the explicit hint the
   // route passes, never from the guest's message text: a guest writing
@@ -635,7 +865,7 @@ export function recordDemoChatTurn(params: {
 
   const blueprint = blueprintFor(
     { guestFirstName, unitName: resolvedUnitName },
-    combinedText
+    guestText
   );
 
   const isHandedOver = Boolean(existing?.handover || params.handover);
@@ -658,7 +888,7 @@ export function recordDemoChatTurn(params: {
       messageText: combinedText,
     });
     nextTickets = stampTicketDueTimes(
-      withShiftOwners(learnedResult.tickets.map(normalizeVisibility), time),
+      withShiftOwners(learnedResult.tickets.map(normalizeVisibility), time, resolvedCityName),
       nowMs
     );
     appliedLearnings = learnedResult.appliedEntries.map((e) => e.title);
@@ -711,7 +941,10 @@ export function recordDemoChatTurn(params: {
     channelName,
     patternId,
     patternLabel,
-    severity: severityFromBlueprint(blueprint, combinedText),
+    // Severity never drops within a session.
+    severity: existing
+      ? stricterSeverity(existing.severity, severityFromBlueprint(blueprint, guestText))
+      : severityFromBlueprint(blueprint, guestText),
     scope: existing?.planActivated ? existing.scope : blueprint.scope,
     messages: [...(existing?.messages ?? []), userMsg, assistantMsg].slice(-MAX_MESSAGES),
     handover: isHandedOver,
@@ -721,6 +954,12 @@ export function recordDemoChatTurn(params: {
     tickets: nextTickets,
     appliedLearnings,
     planUpdatedReason: existing?.planUpdatedReason,
+    planSummary: existing?.planActivated
+      ? existing.planSummary
+      : shouldActivatePlan
+        ? planSummaryFor(blueprint)
+        : undefined,
+    safetyEscalatedAt: existing?.safetyEscalatedAt,
     outcomeHeadline: existing?.outcomeHeadline,
     customSubline: existing?.customSubline,
     customRightNow: existing?.customRightNow,
@@ -729,6 +968,15 @@ export function recordDemoChatTurn(params: {
     approvedTeamMessages: existing?.approvedTeamMessages ?? [],
     updatedAt: new Date(nowMs).toISOString(),
   };
+
+  // A danger report in a case that already runs another plan switches it
+  // to the emergency plan (HOW_WE_WORK 11.1) instead of keeping the old one.
+  if (existing && needsSafetyEscalation(existing, params.userText)) {
+    return saveCase({
+      ...nextState,
+      ...escalateToSafetyPlan(existing, params.userText, nowMs, time),
+    });
+  }
 
   return saveCase(nextState);
 }
@@ -755,6 +1003,12 @@ export interface CaseReplanPayload {
   markReadyToConfirm?: boolean;
   /** Re-open a resolved case (guest says the problem is back). */
   reopen?: boolean;
+  /**
+   * The follow-up reports danger (gas smell, smoke, fire, water from the
+   * ceiling): the store switches the case to the HOW_WE_WORK 11 emergency
+   * plan instead of replanning the old tickets.
+   */
+  escalateToSafety?: boolean;
   /** Draft for Guest Communication approval, built by lib/guest-safe-draft. */
   guestDraft?: {
     ticketId: string;
@@ -796,8 +1050,7 @@ export function recordReplannedChatTurn(params: {
     timestamp: time,
   };
 
-  const combinedText = [...existing.messages.map((m) => m.text), params.userText].join(" ");
-  const blueprint = blueprintFor(existing, combinedText);
+  const blueprint = blueprintFor(existing, guestOnlyText(existing.messages, params.userText));
 
   // Only existing tickets survive (no new tickets from a replan), and internal
   // tickets stay internal.
@@ -811,24 +1064,24 @@ export function recordReplannedChatTurn(params: {
     nowMs
   );
 
-  const severityRank: Record<CaseSeverity, number> = {
-    urgent: 0,
-    high: 1,
-    medium: 2,
-    low: 3,
-    unclear: 4,
-  };
-  const nextSeverity =
-    severityRank[params.replan.severity] < severityRank[existing.severity]
-      ? params.replan.severity
-      : existing.severity;
+  const nextSeverity = stricterSeverity(
+    stricterSeverity(params.replan.severity, existing.severity),
+    classifySeverity(params.userText)
+  );
 
   const baseProgress =
     existing.progress ??
     initialProgressFor(blueprint, existing.messages[0]?.timestamp ?? time, time);
 
   const reopen = Boolean(params.replan.reopen && existing.resolved);
-  const pending: LivePendingGuestDraft[] = params.replan.guestDraft
+  const guarded = params.replan.guestDraft
+    ? guardDraftTimes(
+        params.replan.guestDraft.draft,
+        params.replan.guestDraft.targetTimeWindow,
+        time
+      )
+    : undefined;
+  const pending: LivePendingGuestDraft[] = params.replan.guestDraft && guarded
     ? [
         {
           id: `live-draft-${nowMs}`,
@@ -837,15 +1090,34 @@ export function recordReplannedChatTurn(params: {
             normalizedTickets.find((t) => t.id === params.replan.guestDraft?.ticketId)?.team ??
             "Guest Communication",
           author: guestCommunicationOnShift(time),
-          internalReply: params.replan.guestDraft.internalReply,
-          guestMessageDraft: params.replan.guestDraft.draft,
+          internalReply: `${params.replan.guestDraft.internalReply}${guarded.hint}`.trim(),
+          guestMessageDraft: guarded.draft,
           targetStep: params.replan.guestDraft.targetStep,
-          targetTimeWindow: params.replan.guestDraft.targetTimeWindow,
+          targetTimeWindow: guarded.targetTimeWindow,
           createdAt: time,
         },
         ...existing.pendingGuestUpdates,
       ]
     : existing.pendingGuestUpdates;
+
+  // Danger in a case that runs another plan: switch to the emergency plan
+  // (HOW_WE_WORK 11.1). The replanner's ticket changes for the old plan are
+  // not applied; its old tickets are paused inside the escalation.
+  if (
+    (params.replan.escalateToSafety || detectSafetySignal(params.userText) === "danger") &&
+    existing.patternId !== "safety_emergency"
+  ) {
+    const base: LiveCaseState = existing.planActivated
+      ? existing
+      : { ...existing, planActivated: true, tickets: [] };
+    return saveCase({
+      ...existing,
+      ...escalateToSafetyPlan(base, params.userText, nowMs, time),
+      messages: [...existing.messages, userMsg, assistantMsg].slice(-MAX_MESSAGES),
+      pendingGuestUpdates: existing.pendingGuestUpdates,
+      updatedAt: new Date(nowMs).toISOString(),
+    });
+  }
 
   const updated: LiveCaseState = {
     ...existing,
@@ -859,6 +1131,7 @@ export function recordReplannedChatTurn(params: {
     resolved: reopen ? false : existing.resolved,
     tickets: normalizedTickets,
     planUpdatedReason: params.replan.planUpdatedReason || existing.planUpdatedReason,
+    planSummary: existing.planActivated ? existing.planSummary : planSummaryFor(blueprint),
     messages: [...existing.messages, userMsg, assistantMsg].slice(-MAX_MESSAGES),
     // The guest card does not change until Guest Communication approves a draft.
     progress: reopen
@@ -895,7 +1168,9 @@ export function generateLivePlanManually(
   const combinedText = [...existing.messages.map((m) => m.text), handoverSummary ?? ""]
     .filter(Boolean)
     .join(" ");
-  const blueprint = blueprintFor(existing, combinedText);
+  // The handover summary is the guest's own summary, so it counts as guest text.
+  const guestText = guestOnlyText(existing.messages, handoverSummary ?? "");
+  const blueprint = blueprintFor(existing, guestText);
   const learnedResult = applyLearnedTicketPatterns({
     tickets: blueprint.initialTickets.map((t) => ({
       ...t,
@@ -915,16 +1190,17 @@ export function generateLivePlanManually(
     causeFoundAt: existing.causeFoundAt ?? (startsAtCauseFound ? nowMs : undefined),
     patternId: blueprint.patternId,
     patternLabel: blueprint.patternLabel,
-    severity: severityFromBlueprint(blueprint, combinedText),
+    severity: stricterSeverity(existing.severity, severityFromBlueprint(blueprint, guestText)),
     scope: blueprint.scope,
     planActivated: true,
+    planSummary: planSummaryFor(blueprint),
     dispatchApproved: false,
     // The guest's own summary is untrusted text: operator-only, never on the card.
     planUpdatedReason: handoverSummary
       ? `Guest confirmed human handover after the chat checks: ${handoverSummary.slice(0, 300)}`
       : existing.planUpdatedReason,
     tickets: stampTicketDueTimes(
-      withShiftOwners(learnedResult.tickets.map(normalizeVisibility), time),
+      withShiftOwners(learnedResult.tickets.map(normalizeVisibility), time, existing.cityName),
       nowMs
     ),
     appliedLearnings: learnedResult.appliedEntries.map((e) => e.title),
@@ -995,11 +1271,12 @@ export function submitLiveDepartmentReply(
   if (!ticket || !internalReply) return existing;
 
   const time = nowHHMM();
-  const { draft, targetStep, targetTimeWindow } = formatGuestSafeDraft(
-    ticket.team,
-    internalReply,
-    ticket
-  );
+  const formatted = formatGuestSafeDraft(ticket.team, internalReply, ticket);
+  const targetStep = formatted.targetStep;
+  // "Technician can come today 16:00" sent at 23:40 must not reach the guest.
+  const timeGuard = guardDraftTimes(formatted.draft, formatted.targetTimeWindow, time);
+  const draft = timeGuard.draft;
+  const targetTimeWindow = timeGuard.targetTimeWindow;
 
   const guestMsgText = existing.messages
     .filter((m) => m.role === "user")
@@ -1021,7 +1298,7 @@ export function submitLiveDepartmentReply(
     ticketId,
     department: ticket.team,
     author: ticket.owner,
-    internalReply,
+    internalReply: `${internalReply}${timeGuard.hint}`,
     guestMessageDraft: draft,
     targetStep,
     targetTimeWindow,
@@ -1070,8 +1347,16 @@ export function approveLiveGuestDraft(
 
   const nowMs = Date.now();
   const time = nowHHMM();
-  const finalText = (editedText ?? draft.guestMessageDraft).trim();
+  // A draft written earlier can hold a time that has passed by now: an
+  // unedited draft is checked again at approval. Text the operator edited is
+  // their own decision.
+  const edited = typeof editedText === "string" && editedText.trim().length > 0;
+  const approvalGuard = edited
+    ? undefined
+    : guardDraftTimes(draft.guestMessageDraft, draft.targetTimeWindow, time);
+  const finalText = (edited ? (editedText as string) : (approvalGuard?.draft ?? draft.guestMessageDraft)).trim();
   if (!finalText) return existing;
+  const draftWindow = approvalGuard ? approvalGuard.targetTimeWindow : draft.targetTimeWindow;
 
   const teamMsg: LiveChatMessage = {
     id: `live-team-${nowMs}`,
@@ -1083,7 +1368,7 @@ export function approveLiveGuestDraft(
 
   const prevWindow = existing.progress.helpOnTheWayTime;
   const windowChanged =
-    Boolean(prevWindow) && Boolean(draft.targetTimeWindow) && prevWindow !== draft.targetTimeWindow;
+    Boolean(prevWindow) && Boolean(draftWindow) && prevWindow !== draftWindow;
 
   const draftTicket = existing.tickets.find((t) => t.id === draft.ticketId);
   const ticketDone = draft.targetStep >= 3;
@@ -1104,11 +1389,15 @@ export function approveLiveGuestDraft(
   );
   const markCaseReadyToConfirm = isPrimaryRepairDraft && !otherOpenRepairExists;
   const effectiveTargetStep = markCaseReadyToConfirm ? 3 : Math.min(draft.targetStep, 2);
-  const windowLabel = confirmedWindowLabel(draft.targetTimeWindow);
+  const windowLabel = confirmedWindowLabel(draftWindow);
   const internal = draftTicket ? isInternalTicket(draftTicket) : false;
+  // "Cause found" only when the approved message carries an event that
+  // established the cause (provider outage, building notice).
+  const causeNow = Boolean(draft.establishesCause) && existing.causeFoundAt === undefined;
 
   const updated: LiveCaseState = {
     ...existing,
+    causeFoundAt: causeNow ? nowMs : existing.causeFoundAt,
     lastGuestUpdateAt: nowMs,
     repairedAt: markCaseReadyToConfirm ? nowMs : existing.repairedAt,
     tickets: existing.tickets.map((t) =>
@@ -1131,16 +1420,19 @@ export function approveLiveGuestDraft(
       : {
           ...existing.progress,
           currentStep: Math.max(existing.progress.currentStep, effectiveTargetStep),
+          causeFoundTime: causeNow ? `TODAY ${time}` : existing.progress.causeFoundTime,
           previousHelpWindow: windowChanged ? prevWindow : existing.progress.previousHelpWindow,
           helpOnTheWayTime:
-            effectiveTargetStep === 2 && draft.targetTimeWindow
-              ? draft.targetTimeWindow
+            effectiveTargetStep === 2 && draftWindow
+              ? draftWindow
               : existing.progress.helpOnTheWayTime,
           fixedTime: markCaseReadyToConfirm ? `TODAY ${time}` : existing.progress.fixedTime,
           awaitingGuestConfirmation: markCaseReadyToConfirm
             ? true
             : existing.progress.awaitingGuestConfirmation,
-          guestStatusLine: finalText,
+          // guestStatusLine stays the plan's own status line: the approved
+          // message is in the chat (approvedTeamMessages) and must not
+          // replace the plan summary on the operator card.
           updateCount: existing.progress.updateCount + 1,
           lastUpdatedAt: time,
           lastUpdateNotice: `Update approved & sent (${time})`,
@@ -1348,6 +1640,10 @@ export function editLiveTicket(
         ? normalizeVisibility({
             ...t,
             ...patch,
+            // An owner or team set by hand no longer follows the roster.
+            ...(patch.owner !== undefined || patch.team !== undefined
+              ? { shiftOwned: false, plannedTeam: undefined }
+              : {}),
             adaptedReason: "Edited by Guest Communication",
           })
         : t
@@ -1537,11 +1833,30 @@ export function updateLiveTicketStatus(
 }
 
 /**
+ * Event ids an event needs before it can be applied (`requiresEventIds`)
+ * that this case has not applied yet. Empty when the event may be applied.
+ */
+export function missingRequiredEvents(
+  liveCase: Pick<LiveCaseState, "appliedEventIds">,
+  event: OperationalEvent
+): string[] {
+  const applied = new Set(liveCase.appliedEventIds ?? []);
+  return (event.requiresEventIds ?? []).filter((id) => !applied.has(id));
+}
+
+/**
  * Applies a data-backed operational event (SITUATIONS.md / data/situations.json,
  * mirrored in lib/playbooks.ts) to a live case: ticket status, due label and
  * notes change through the playbook reducer. The guest card only changes for
  * guest-relevant events; any team message becomes a pending DRAFT for Guest
  * Communication, never a sent message.
+ *
+ * - An event whose `requiresEventIds` are not applied yet changes nothing
+ *   (the route answers 409 with `missingRequiredEvents`).
+ * - The draft passes the past-time rule against the real Berlin clock: the
+ *   11:40 offer replayed at 23:40 does not draft "today at 16:00".
+ * - An event that establishes the cause marks its draft, and "Cause found"
+ *   gets its time when Guest Communication approves that draft.
  */
 export function applyLiveOperationalEvent(
   caseKey: string,
@@ -1551,6 +1866,7 @@ export function applyLiveOperationalEvent(
   if (!existing || !existing.progress) return existing;
   // Idempotent: replaying the same event adds no second draft or note.
   if (existing.appliedEventIds?.includes(event.id)) return existing;
+  if (missingRequiredEvents(existing, event).length > 0) return existing;
 
   const nowMs = Date.now();
   const time = nowHHMM();
@@ -1558,8 +1874,14 @@ export function applyLiveOperationalEvent(
   const draftTicket =
     tickets.find((t) => t.track === "repair" && isGuestVisibleTicket(t)) ??
     tickets.find((t) => isGuestVisibleTicket(t));
+  const establishesCause =
+    Boolean(progress.causeFoundTime) &&
+    progress.causeFoundTime !== existing.progress.causeFoundTime;
+  const guarded = event.teamMessage
+    ? guardDraftTimes(event.teamMessage, progress.helpOnTheWayTime, time)
+    : undefined;
   const pending: LivePendingGuestDraft[] =
-    event.teamMessage && draftTicket
+    event.teamMessage && guarded && draftTicket
       ? [
           {
             id: `live-draft-${nowMs}`,
@@ -1568,11 +1890,12 @@ export function applyLiveOperationalEvent(
             author: guestCommunicationOnShift(time),
             // Operator hint: the timeline is the SITUATIONS.md scenario day,
             // while the live clock and chat times are real Berlin time.
-            internalReply: `Scenario event ${event.timeShort} (SITUATIONS.md, Sat 28.11.); times in this draft are scenario times, the live clock is real Berlin time (now ${time}). Check before approving. ${event.description}`,
-            guestMessageDraft: event.teamMessage,
+            internalReply: `Scenario event ${event.timeShort} (SITUATIONS.md, Sat 28.11.); times in this draft are scenario times, the live clock is real Berlin time (now ${time}). Check before approving. ${event.description}${guarded.hint}`,
+            guestMessageDraft: guarded.draft,
             targetStep: Math.min(progress.currentStep, 2),
-            targetTimeWindow: progress.helpOnTheWayTime,
+            targetTimeWindow: guarded.targetTimeWindow,
             createdAt: time,
+            establishesCause: establishesCause || undefined,
           },
           ...existing.pendingGuestUpdates,
         ]

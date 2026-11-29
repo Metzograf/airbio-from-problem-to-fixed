@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   WizardCompletedItem,
   WizardStepPayload,
@@ -17,6 +17,7 @@ import { GuestProgressCard } from "@/components/GuestProgressCard";
 import {
   fromLegacyProgressState,
   toGuestStatusView,
+  type GuestStatusView,
   type GuestViewCaseInput,
 } from "@/lib/guest-status-view";
 import type { GuestProgressState } from "@/lib/playbooks";
@@ -27,7 +28,17 @@ export interface DemoChatMessage {
   role: "user" | "assistant" | "team";
   text: string;
   imageDataUrl?: string;
+  /** Raw source references from the API (kept for /company and debugging). */
   sources?: string[];
+  /**
+   * Guest-friendly source labels from the chat API, when it sends them.
+   * Preferred over `sources` for the pills under a reply.
+   */
+  guestSources?: string[];
+  /** Language of the reply as reported by the chat API. */
+  language?: "en" | "de";
+  /** True for a danger / 112 reply. Such replies are never hidden. */
+  safety?: boolean;
   handover?: boolean;
   failed?: boolean;
   timestamp: string;
@@ -81,11 +92,87 @@ const INTERNAL_SOURCE_PREFIXES = [
 function isGuestVisibleSource(source: string): boolean {
   const trimmed = source.trim();
   return (
+    trimmed.length > 0 &&
     !HIDDEN_META_SOURCES.has(trimmed) &&
     !INTERNAL_SOURCE_PREFIXES.some((prefix) =>
       trimmed.toUpperCase().startsWith(prefix.toUpperCase())
     )
   );
+}
+
+/**
+ * Raw data references ("Lindenhof Loft 31 unit data: wifiDetails") carry
+ * field names. Guests see the kind of document only, never the field.
+ */
+const FIELD_REFERENCE =
+  /^.+? (unit data|house rules|check-in step|access info): .+$/i;
+const FIELD_REFERENCE_LABEL: Record<string, string> = {
+  "unit data": "Apartment info",
+  "house rules": "House rules",
+  "check-in step": "Check-in guide",
+  "access info": "Check-in guide",
+};
+
+function toGuestSourceLabel(source: string): string | null {
+  const trimmed = source.trim();
+  if (!isGuestVisibleSource(trimmed)) return null;
+  const field = FIELD_REFERENCE.exec(trimmed);
+  if (field) {
+    return FIELD_REFERENCE_LABEL[field[1].toLowerCase()] ?? null;
+  }
+  // A bare field name (camelCase or dotted path) is never a guest label.
+  if (/^[a-z]+[A-Z.][A-Za-z.]*$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+export function guestSourceLabelsFor(msg: DemoChatMessage): string[] {
+  const raw = Array.isArray(msg.guestSources) ? msg.guestSources : msg.sources ?? [];
+  const labels = raw
+    .map((s) => (typeof s === "string" ? toGuestSourceLabel(s) : null))
+    .filter((s): s is string => Boolean(s));
+  return [...new Set(labels)];
+}
+
+/** Danger replies point to 112 (HOW_WE_WORK 11.1). */
+export function isSafetyReply(msg: {
+  role: DemoChatMessage["role"];
+  text: string;
+  sources?: string[];
+  safety?: boolean;
+}): boolean {
+  if (msg.role === "user") return false;
+  if (msg.safety) return true;
+  if ((msg.sources ?? []).some((s) => /^HOW_WE_WORK 11(\.|\b)/.test(s.trim()))) {
+    return true;
+  }
+  return /(^|\D)112(\D|$)/.test(msg.text ?? "");
+}
+
+const SAFETY_HINT = {
+  en: "If anyone is in danger, please call 112 now.",
+  de: "Wenn jemand in Gefahr ist, ruf bitte sofort die 112 an.",
+} as const;
+
+/** Phone / small tablet: the status card starts collapsed above the thread. */
+const WIDE_QUERY = "(min-width: 1024px)";
+
+function useIsWide(): boolean {
+  const [isWide, setIsWide] = useState(false);
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia(WIDE_QUERY);
+    const sync = () => setIsWide(mq.matches);
+    sync();
+    mq.addEventListener?.("change", sync);
+    return () => mq.removeEventListener?.("change", sync);
+  }, []);
+  return isWide;
+}
+
+/** Badge text (mono label) + the part of the sticky text after the dot. */
+function stickyParts(view: GuestStatusView): { label: string; detail: string } {
+  const [, ...rest] = view.stickyText.split(" · ");
+  return { label: view.badge.text, detail: rest.join(" · ") };
 }
 
 export function MessageThread({
@@ -110,18 +197,27 @@ export function MessageThread({
   onWizardSkip,
 }: MessageThreadProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const bottomRef = useRef<HTMLDivElement | null>(null);
-  const statusCardRef = useRef<HTMLDivElement | null>(null);
+  const lastMsgRef = useRef<HTMLDivElement | null>(null);
   const lightboxCloseRef = useRef<HTMLButtonElement | null>(null);
   const [isNearBottom, setIsNearBottom] = useState(true);
+  const isNearBottomRef = useRef(true);
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
-  const [cardCollapsed, setCardCollapsed] = useState(false);
+  const isWide = useIsWide();
+  // Collapsed by default: on phones the expanded card would cover the thread.
+  // Wide screens expand it once the media query has been read.
+  const [cardCollapsed, setCardCollapsed] = useState(true);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const prevLastIdRef = useRef<string | null>(null);
+  const didInitialScrollRef = useRef(false);
 
   useEffect(() => {
     const t = setInterval(() => setNowMs(Date.now()), 30_000);
     return () => clearInterval(t);
   }, []);
+
+  useEffect(() => {
+    setCardCollapsed(!isWide);
+  }, [isWide]);
 
   const guestView =
     liveStatus?.handedOver || liveStatus?.dispatchApproved
@@ -145,14 +241,26 @@ export function MessageThread({
 
   const hasLiveStatusCard = Boolean(guestView);
 
-  // Auto-expand status card when guest confirmation is required or a delay happens
+  // The latest danger reply decides the 112 hint and its language. The hint
+  // sits above the thread and never collapses.
+  const latestSafety = [...messages].reverse().find(isSafetyReply) ?? null;
+  // When the status view itself is the safety flow (G1 `safety`), its bar
+  // already carries the 112 line, so the separate hint is not repeated.
+  const viewSafety = Boolean(guestView?.safety);
+  const safetyActive = Boolean(latestSafety) && !viewSafety;
+  const safetyLanguage: "en" | "de" =
+    latestSafety?.language ??
+    (latestSafety && /\bdie 112\b|\bruf\b/i.test(latestSafety.text) ? "de" : "en");
+
+  // Wide screens: expand when the guest must confirm or when a delay shows.
+  // Phones keep the card compact; the step 4 buttons stay visible anyway.
   const guestStep = guestView?.step ?? 0;
   const guestLate = Boolean(guestView?.isLate);
   useEffect(() => {
-    if (guestStep === 4 || guestLate) {
+    if (isWide && (guestStep === 4 || guestLate)) {
       setCardCollapsed(false);
     }
-  }, [guestStep, guestLate]);
+  }, [guestStep, guestLate, isWide]);
 
   // Close lightbox on Escape and move focus to the Close button
   useEffect(() => {
@@ -167,69 +275,229 @@ export function MessageThread({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [lightboxImage]);
 
-  const scrollToBottom = (behavior: ScrollBehavior = "smooth") => {
-    bottomRef.current?.scrollIntoView({ behavior, block: "end" });
-  };
+  // Phones: opening the keyboard (composer focus) folds the status card away
+  // so the thread keeps its room.
+  useEffect(() => {
+    if (isWide) return;
+    const onFocusIn = (e: FocusEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.id === "demo-chat-input") {
+        setCardCollapsed(true);
+      }
+    };
+    document.addEventListener("focusin", onFocusIn);
+    return () => document.removeEventListener("focusin", onFocusIn);
+  }, [isWide]);
+
+  /**
+   * Scroll target is the newest message, not the bottom of whatever follows
+   * it: when a tall wizard card follows the reply, the reply stays in view.
+   */
+  const scrollToLatest = useCallback((behavior: ScrollBehavior = "smooth") => {
+    const container = scrollRef.current;
+    if (!container) return;
+    const maxTop = container.scrollHeight - container.clientHeight;
+    let target = maxTop;
+    const lastEl = lastMsgRef.current;
+    if (lastEl) {
+      const offset =
+        lastEl.getBoundingClientRect().top -
+        container.getBoundingClientRect().top +
+        container.scrollTop -
+        12;
+      target = Math.min(maxTop, Math.max(0, offset));
+    }
+    container.scrollTo({ top: target, behavior });
+  }, []);
 
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setIsNearBottom(distanceFromBottom <= 80);
+    const near = distanceFromBottom <= 80;
+    isNearBottomRef.current = near;
+    setIsNearBottom(near);
   };
 
+  const lastMessage = messages[messages.length - 1] ?? null;
+  const lastMessageId = lastMessage?.id ?? null;
+
+  // New message: replies to an action of the guest, safety replies and
+  // messages of the guest always scroll into view. Team messages that arrive
+  // while the guest reads older messages show the LATEST button instead.
   useEffect(() => {
-    if (isNearBottom) {
-      scrollToBottom("smooth");
+    const prevId = prevLastIdRef.current;
+    prevLastIdRef.current = lastMessageId;
+    if (!lastMessage) return;
+
+    if (!didInitialScrollRef.current) {
+      didInitialScrollRef.current = true;
+      requestAnimationFrame(() => scrollToLatest("auto"));
+      return;
     }
-  }, [
-    messages.length,
-    activeWizard?.stepId,
-    isLoading,
-    isNearBottom,
-    liveStatus?.dispatchApproved,
-    liveStatus?.progress?.updateCount,
-  ]);
+    if (lastMessageId === prevId) return;
+
+    const safety = isSafetyReply(lastMessage);
+    if (!isWide && (lastMessage.role !== "user" || safety)) {
+      setCardCollapsed(true);
+    }
+    const force = lastMessage.role !== "team" || safety;
+    if (force || isNearBottomRef.current) {
+      isNearBottomRef.current = true;
+      setIsNearBottom(true);
+      requestAnimationFrame(() => scrollToLatest("smooth"));
+    }
+    // Runs per new message id only; the other values are read fresh.
+  }, [lastMessageId]);
+
+  // Wizard steps, the typing indicator and the handover prompt follow the
+  // newest message: keep them in view while the guest is at the bottom.
+  useEffect(() => {
+    if (isNearBottomRef.current) {
+      requestAnimationFrame(() => scrollToLatest("smooth"));
+    }
+  }, [activeWizard?.stepId, isLoading, pendingHandover, scrollToLatest]);
+
+  // The thread area shrinks when the status card expands or the keyboard
+  // opens. Keep the newest message in view instead of hiding it.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (isNearBottomRef.current) {
+        scrollToLatest("auto");
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [scrollToLatest]);
+
+  const sticky = guestView ? stickyParts(guestView) : null;
+  // Phones at step 4 keep the compact card visible so confirm / "Not yet"
+  // never hide behind a tap.
+  const showCompactCard =
+    Boolean(guestView) && cardCollapsed && guestView?.step === 4;
+  const showCardPanel = Boolean(guestView) && (!cardCollapsed || showCompactCard);
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
-      {/* Spec 2.2: Sticky bar above chat (`● {Badge-Text} · {short next time}`), tapping expands & scrolls to card */}
-      {guestView ? (
-        <button
-          type="button"
-          onClick={() => {
-            setCardCollapsed(false);
-            requestAnimationFrame(() => {
-              statusCardRef.current?.scrollIntoView({
-                behavior: "smooth",
-                block: "nearest",
-              });
-            });
-          }}
-          className="shrink-0 border-b border-divider bg-bg-secondary px-4 py-2.5 text-left transition-colors hover:bg-bg-soft"
+      {/* 112 hint: stays visible above the thread once a danger reply came in. */}
+      {safetyActive ? (
+        <div
+          role="note"
+          className="shrink-0 border-b border-divider bg-[var(--status-urgent-bg)] px-4 py-2.5"
         >
-          <div className="mx-auto flex w-full max-w-xl items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-2">
-              <span
-                aria-hidden="true"
-                className={[
-                  "h-2 w-2 shrink-0 rounded-full",
-                  guestView.badge.tone === "late"
-                    ? "bg-[var(--status-high-fg)]"
-                    : guestView.badge.tone === "active"
-                      ? "border border-inverse bg-brand"
-                      : "bg-inverse",
-                ].join(" ")}
-              />
-              <span className="truncate font-mono text-label-s uppercase text-fg">
-                {guestView.stickyText}
+          <div className="mx-auto flex w-full max-w-xl items-center gap-2.5">
+            <span className="shrink-0 font-mono text-label-s uppercase text-[var(--status-urgent-fg)]">
+              CALL 112
+            </span>
+            <p className="min-w-0 text-[13px] leading-[1.4] text-fg">
+              {SAFETY_HINT[safetyLanguage]}
+            </p>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Status header above the thread: one compact bar that expands into
+          the full card. The card never sits at the end of the thread, so it
+          cannot cover the newest reply. */}
+      {guestView && sticky ? (
+        <div
+          className={[
+            "shrink-0 border-b border-divider",
+            viewSafety ? "bg-[var(--status-urgent-bg)]" : "bg-bg-secondary",
+          ].join(" ")}
+        >
+          <button
+            type="button"
+            onClick={() => setCardCollapsed((prev) => !prev)}
+            aria-expanded={!cardCollapsed}
+            aria-controls="guest-status-panel"
+            className={[
+              "block min-h-11 w-full px-4 py-2 text-left transition-colors",
+              viewSafety ? "" : "hover:bg-bg-soft",
+            ].join(" ")}
+          >
+            <div className="mx-auto flex w-full max-w-xl items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <span
+                  aria-hidden="true"
+                  className={[
+                    "h-2 w-2 shrink-0 rounded-full",
+                    viewSafety
+                      ? "bg-[var(--status-urgent-fg)]"
+                      : guestView.badge.tone === "late"
+                      ? "bg-[var(--status-high-fg)]"
+                      : guestView.badge.tone === "active"
+                        ? "border border-inverse bg-brand"
+                        : "bg-inverse",
+                  ].join(" ")}
+                />
+                <span
+                  className={[
+                    "shrink-0 font-mono text-label-s uppercase",
+                    viewSafety ? "text-[var(--status-urgent-fg)]" : "text-fg",
+                  ].join(" ")}
+                >
+                  {sticky.label}
+                </span>
+                {sticky.detail ? (
+                  <span
+                    className={[
+                      "text-[13px]",
+                      // The 112 line must stay readable: it wraps, never truncates.
+                      viewSafety ? "text-fg" : "truncate text-fg-subtle",
+                    ].join(" ")}
+                  >
+                    {sticky.detail}
+                  </span>
+                ) : null}
+              </div>
+              <span className="inline-flex shrink-0 items-center gap-1 font-mono text-label-s uppercase text-fg-muted">
+                {cardCollapsed ? "DETAILS" : "HIDE"}
+                <svg
+                  width="10"
+                  height="10"
+                  viewBox="0 0 10 10"
+                  fill="none"
+                  aria-hidden="true"
+                  className={`transition-transform duration-[var(--duration)] ${
+                    cardCollapsed ? "" : "rotate-180"
+                  }`}
+                >
+                  <path
+                    d="M2.25 3.75L5 6.5L7.75 3.75"
+                    stroke="currentColor"
+                    strokeWidth="1.4"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
               </span>
             </div>
-            <span className="shrink-0 font-mono text-label-s uppercase text-fg-muted">
-              STATUS
-            </span>
-          </div>
-        </button>
+          </button>
+
+          {showCardPanel ? (
+            <div
+              id="guest-status-panel"
+              className="max-h-[calc(var(--vv-height,100dvh)*0.5)] overflow-y-auto overscroll-contain px-4 pb-3"
+            >
+              <div className="mx-auto w-full max-w-xl">
+                <GuestProgressCard
+                  view={guestView}
+                  collapsed={cardCollapsed}
+                  onToggleCollapsed={() => setCardCollapsed((prev) => !prev)}
+                  hideToggle
+                  confirmingResolved={confirmingResolved}
+                  onConfirmResolved={onConfirmResolved}
+                  onNotYet={onNotYet}
+                  onAskQuestion={onAskQuestion}
+                  onRequestCall={onRequestCall}
+                />
+              </div>
+            </div>
+          ) : null}
+        </div>
       ) : null}
 
       <div
@@ -238,7 +506,7 @@ export function MessageThread({
         role="log"
         aria-live="polite"
         aria-label="Conversation messages"
-        className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-6"
+        className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-6"
       >
         <div className="mx-auto flex min-h-full w-full max-w-xl flex-col gap-4">
           {/* Calm Editorial Welcome State when thread is empty */}
@@ -253,16 +521,17 @@ export function MessageThread({
             </div>
           ) : null}
 
-          {messages.map((msg) => {
+          {messages.map((msg, idx) => {
             const isUser = msg.role === "user";
             const isTeam = msg.role === "team";
-            const visibleSources = (msg.sources ?? []).filter(
-              isGuestVisibleSource
-            );
+            const isSafety = isSafetyReply(msg);
+            const isLastMsg = idx === messages.length - 1;
+            const visibleSources = isUser ? [] : guestSourceLabelsFor(msg);
 
             return (
               <div
                 key={msg.id}
+                ref={isLastMsg ? lastMsgRef : undefined}
                 className={[
                   "flex min-w-0 flex-col gap-1.5",
                   isUser ? "items-end" : "items-start",
@@ -273,9 +542,11 @@ export function MessageThread({
                     "min-w-0 max-w-[85%] break-words rounded-[var(--radius-card)] px-4 py-3 text-[15px] leading-[1.5]",
                     isUser
                       ? "rounded-br-[var(--radius-md)] bg-inverse text-fg-inverse"
-                      : isTeam
-                        ? "rounded-bl-[var(--radius-md)] border border-divider bg-bg-raised text-fg"
-                        : "rounded-bl-[var(--radius-md)] bg-bg-secondary text-fg",
+                      : isSafety
+                        ? "rounded-bl-[var(--radius-md)] bg-[var(--status-urgent-bg)] text-fg"
+                        : isTeam
+                          ? "rounded-bl-[var(--radius-md)] border border-divider bg-bg-raised text-fg"
+                          : "rounded-bl-[var(--radius-md)] bg-bg-secondary text-fg",
                   ].join(" ")}
                 >
                   {msg.imageDataUrl ? (
@@ -313,10 +584,12 @@ export function MessageThread({
                           TEAM NOTIFIED
                         </span>
                       ) : null}
+                      {/* Source titles are sentence-case text, not mono labels:
+                          titles can be longer than a three-word label. */}
                       {visibleSources.slice(0, 2).map((src) => (
                         <span
                           key={src}
-                          className="inline-block max-w-full truncate rounded-[var(--radius-pill)] bg-bg px-2.5 py-1 font-mono text-label-s uppercase text-fg-muted"
+                          className="inline-block max-w-full truncate rounded-[var(--radius-pill)] bg-bg px-2.5 py-1 text-xs leading-4 text-fg-muted"
                         >
                           {src}
                         </span>
@@ -353,22 +626,6 @@ export function MessageThread({
               </div>
             );
           })}
-
-          {/* Variant A Live Guest Status Card (purely derived from case + sub-tickets) */}
-          {guestView ? (
-            <div ref={statusCardRef} className="w-full">
-              <GuestProgressCard
-                view={guestView}
-                collapsed={cardCollapsed}
-                onToggleCollapsed={() => setCardCollapsed((prev) => !prev)}
-                confirmingResolved={confirmingResolved}
-                onConfirmResolved={onConfirmResolved}
-                onNotYet={onNotYet}
-                onAskQuestion={onAskQuestion}
-                onRequestCall={onRequestCall}
-              />
-            </div>
-          ) : null}
 
           {/* Custom Handover Confirmation Card when LLM confidence >= threshold */}
           {!guestView && pendingHandover && onConfirmHandover && onDismissHandover ? (
@@ -411,7 +668,7 @@ export function MessageThread({
             </div>
           ) : null}
 
-          <div ref={bottomRef} className="h-1 shrink-0" />
+          <div className="h-1 shrink-0" />
         </div>
       </div>
 
@@ -420,8 +677,9 @@ export function MessageThread({
           <button
             type="button"
             onClick={() => {
+              isNearBottomRef.current = true;
               setIsNearBottom(true);
-              scrollToBottom("smooth");
+              scrollToLatest("smooth");
             }}
             className="pointer-events-auto min-h-11 rounded-[var(--radius-pill)] bg-inverse px-4 font-mono text-label-s uppercase text-fg-inverse transition-opacity hover:opacity-90"
           >

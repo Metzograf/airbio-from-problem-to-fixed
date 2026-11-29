@@ -10,7 +10,16 @@ export interface WizardStepPayload {
   wizardId: string;
   title: string;
   stepIndex: number;
+  /**
+   * Steps on the longest path that passes through this step (index + the
+   * longest remaining path). When `totalStepsExact` is false the flow can
+   * also end earlier, so the UI should not show this as a fixed total.
+   */
   totalSteps: number;
+  /** True when every path from this step has the same length, so `totalSteps` is the real total. */
+  totalStepsExact?: boolean;
+  /** Ready-made step label for the UI: "STEP 2/2" when the total is known, else "STEP 1". */
+  stepLabel?: string;
   stepId: string;
   question: string;
   options: WizardOption[];
@@ -65,6 +74,12 @@ interface InternalStep {
   id: string;
   question: BilingualText;
   options: InternalOption[];
+  /**
+   * Option id -> next step id. Options not listed end the wizard. Mirrors
+   * the `next(...)` calls in advanceWizard (a test checks both agree); used
+   * to compute step counts that match the real path.
+   */
+  next?: Record<string, string>;
 }
 
 interface InternalWizardTree {
@@ -76,7 +91,6 @@ interface InternalWizardTree {
   introHandover?: boolean;
   steps: Record<string, InternalStep>;
   initialStepId: string;
-  totalSteps: number;
 }
 
 const GERMAN_WORD_REGEX =
@@ -156,12 +170,11 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
       de: "HEATING CHECK",
     },
     intro: {
-      en: "I can help with heating and hot water using the manual for your boiler. Please select what the boiler display shows.",
-      de: "Ich helfe dir gern bei Heizung und Warmwasser anhand der Anleitung für deine Therme. Bitte wähle aus, was das Display der Therme anzeigt.",
+      en: "I can help with heating and hot water using the manual for your boiler. Please tell me what the boiler display shows.",
+      de: "Ich helfe dir gern bei Heizung und Warmwasser anhand der Anleitung für deine Therme. Sag mir bitte, was das Display der Therme anzeigt.",
     },
     introSources: [SRC_BOILER, SRC_LINDENHOF_HEATING],
     initialStepId: "display_state",
-    totalSteps: 2,
     steps: {
       display_state: {
         id: "display_state",
@@ -169,6 +182,7 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
           en: "What does the boiler display show?",
           de: "Was zeigt das Display der Gastherme an?",
         },
+        next: { f28_f29: "reset_tried" },
         options: [
           {
             id: "f28_f29",
@@ -246,18 +260,22 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
     },
     intro: {
       en: `I am sorry you cannot get in. ${WIZARD_HANDOVER_EN} Meanwhile, please tell me which door does not open.`,
-      de: `Das tut mir leid, dass du nicht hineinkommst. ${WIZARD_HANDOVER_DE} Bitte wähle in der Zwischenzeit aus, welche Tür sich nicht öffnen lässt.`,
+      de: `Das tut mir leid, dass du nicht hineinkommst. ${WIZARD_HANDOVER_DE} Sag mir in der Zwischenzeit bitte, welche Tür sich nicht öffnen lässt.`,
     },
     introSources: ["HOW_WE_WORK 6.1", SRC_HOUSE_MANUAL],
     introHandover: true,
     initialStepId: "which_door",
-    totalSteps: 2,
     steps: {
       which_door: {
         id: "which_door",
         question: {
           en: "Which door will not open?",
           de: "Welche Tür lässt sich nicht öffnen?",
+        },
+        next: {
+          courtyard_gate: "keypad_state",
+          back_building_door: "keypad_state",
+          apartment_door: "keypad_state",
         },
         options: [
           {
@@ -322,7 +340,6 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
     },
     introSources: ["HOW_WE_WORK 8.1", "HOW_WE_WORK 8.2"],
     initialStepId: "wifi_issue",
-    totalSteps: 3,
     steps: {
       wifi_issue: {
         id: "wifi_issue",
@@ -330,6 +347,7 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
           en: "Which wifi issue are you experiencing?",
           de: "Welches WLAN-Problem hast du?",
         },
+        next: { no_internet: "router_restarted", slow_dropping: "router_restarted" },
         options: [
           {
             id: "need_credentials",
@@ -351,6 +369,7 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
           en: "Have you restarted the router? It is in the gallery, on the floor next to the stairs.",
           de: "Hast du den Router schon neu gestartet? Er steht in der Galerie auf dem Boden neben der Treppe.",
         },
+        next: { yes_still_down: "urgency_stay" },
         options: [
           {
             id: "not_yet",
@@ -398,7 +417,6 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
     introSources: ["HOW_WE_WORK 11.1", "HOW_WE_WORK 11.3"],
     introHandover: true,
     initialStepId: "immediate_danger",
-    totalSteps: 2,
     steps: {
       immediate_danger: {
         id: "immediate_danger",
@@ -406,6 +424,7 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
           en: "Is anyone in immediate danger right now?",
           de: "Ist gerade jemand in akuter Gefahr?",
         },
+        next: { no_danger: "issue_scope" },
         options: [
           {
             id: "yes_danger",
@@ -461,8 +480,8 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
       de: "STAY REQUEST",
     },
     intro: {
-      en: "I can explain how we handle stay requests and what our team checks next. Please choose your request.",
-      de: "Ich erkläre dir gern, wie wir Anfragen rund um deinen Aufenthalt bearbeiten und was unser Team als Nächstes prüft. Bitte wähle dein Anliegen.",
+      en: "I can explain how we handle stay requests and what our team checks next. Please tell me what your request is about.",
+      de: "Ich erkläre dir gern, wie wir Anfragen rund um deinen Aufenthalt bearbeiten und was unser Team als Nächstes prüft. Sag mir bitte, worum es bei deiner Anfrage geht.",
     },
     introSources: [
       "HOW_WE_WORK 1.2",
@@ -472,7 +491,6 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
       "HOW_WE_WORK 5.1",
     ],
     initialStepId: "request_type",
-    totalSteps: 1,
     steps: {
       request_type: {
         id: "request_type",
@@ -507,6 +525,33 @@ const WIZARD_TREES: Record<string, InternalWizardTree> = {
   },
 };
 
+/**
+ * Shortest and longest number of steps from `stepId` to the end, counting
+ * `stepId` itself. Options without a `next` entry end the wizard.
+ */
+function remainingSteps(
+  tree: InternalWizardTree,
+  stepId: string,
+  seen: Set<string> = new Set()
+): { min: number; max: number } {
+  const step = tree.steps[stepId];
+  if (!step || seen.has(stepId)) return { min: 1, max: 1 };
+  const nextSeen = new Set(seen).add(stepId);
+  let min = Infinity;
+  let max = 1;
+  for (const option of step.options) {
+    const nextId = step.next?.[option.id];
+    if (!nextId) {
+      min = Math.min(min, 1);
+      continue;
+    }
+    const sub = remainingSteps(tree, nextId, nextSeen);
+    min = Math.min(min, 1 + sub.min);
+    max = Math.max(max, 1 + sub.max);
+  }
+  return { min: Number.isFinite(min) ? min : 1, max };
+}
+
 function buildStepPayload(
   tree: InternalWizardTree,
   stepId: string,
@@ -515,11 +560,18 @@ function buildStepPayload(
   lang: WizardLanguage
 ): WizardStepPayload {
   const step = tree.steps[stepId];
+  const remaining = remainingSteps(tree, stepId);
+  const totalSteps = stepIndex + remaining.max;
+  const totalStepsExact = remaining.min === remaining.max;
   return {
     wizardId: tree.id,
     title: t(tree.title, lang),
     stepIndex,
-    totalSteps: tree.totalSteps,
+    totalSteps,
+    totalStepsExact,
+    stepLabel: totalStepsExact
+      ? `STEP ${stepIndex + 1}/${totalSteps}`
+      : `STEP ${stepIndex + 1}`,
     stepId: step.id,
     question: t(step.question, lang),
     options: step.options.map((opt) => ({
@@ -604,8 +656,11 @@ export function matchWizardForMessage(
     };
   }
 
-  // 3. Smart Lock / Door Access
+  // 3. Smart Lock / Door Access. A plain code question ("What is the door
+  //    code?") is not a lock-out: it gets the neutral "no codes in this chat"
+  //    handover (accessCodeRequestReply), not the lock-out wizard.
   if (
+    !isAccessCodeRequestOnly(message) &&
     /(locked out|ausgesperrt|smart lock|keypad|tastenfeld|türschloss|tuerschloss|\bschloss\b|door won't open|door does not open|cannot get in|can't get in|tür geht nicht auf|tuer geht nicht auf|komme nicht rein|red light|blinks.{0,12}red|blinkt.{0,12}rot|keybox|key box|schlüsselbox|gate code|door code|hoftor)/i.test(
       lower
     )
@@ -718,8 +773,8 @@ export function advanceWizard(
       if (input.optionId === "f28_f29") {
         return next(
           lang === "de"
-            ? "F.28 bedeutet keine Zündung, F.29 bedeutet, dass die Flamme im Betrieb ausgegangen ist. Bitte bestätige den nächsten Schritt."
-            : "F.28 means no ignition and F.29 means the flame went out while running. Please confirm the next step.",
+            ? "F.28 bedeutet keine Zündung, F.29 bedeutet, dass die Flamme im Betrieb ausgegangen ist. In beiden Fällen kannst du die Therme einmal zurücksetzen."
+            : "F.28 means no ignition and F.29 means the flame went out while running. For both, the boiler can be reset once.",
           [SRC_BOILER],
           "reset_tried",
           1
@@ -841,8 +896,8 @@ export function advanceWizard(
 
       return next(
         lang === "de"
-          ? "Prüfen wir zuerst den Router."
-          : "Let us check the router first.",
+          ? "Der erste Schritt ist ein Neustart des Routers."
+          : "The first step is to restart the router.",
         ["HOW_WE_WORK 8.2", SRC_UNIT_WIFI],
         "router_restarted",
         1
@@ -862,8 +917,8 @@ export function advanceWizard(
 
       return next(
         lang === "de"
-          ? "Verstanden. Noch eine kurze Frage, damit unser Team deinen Fall richtig einordnen kann."
-          : "Understood. One quick question so our team can prioritise your case.",
+          ? "Verstanden, der Neustart hat nicht geholfen."
+          : "Understood, the restart did not help.",
         ["HOW_WE_WORK 8 (What often goes wrong)"],
         "urgency_stay",
         2
@@ -896,8 +951,8 @@ export function advanceWizard(
 
       return next(
         lang === "de"
-          ? "Danke. Bitte wähle aus, was betroffen ist."
-          : "Thank you for confirming. Please select what is affected.",
+          ? "Danke für die Bestätigung, dass alle in Sicherheit sind."
+          : "Thank you for confirming that everyone is safe.",
         ["HOW_WE_WORK 11.2"],
         "issue_scope",
         1
@@ -991,4 +1046,387 @@ export function advanceWizard(
     ...handoverOnly(lang),
     wizardCompletedSummary: buildSummary(tree, nextAnswers, lang),
   };
+}
+
+/* ------------------------------------------------------------------------ */
+/* Wizard context from the chat history                                     */
+/* ------------------------------------------------------------------------ */
+
+type WizardMarker = { wizardId: string; text: string; inProgress: boolean };
+
+let cachedMarkers: WizardMarker[] | null = null;
+
+/**
+ * Texts that show a wizard was opened or is waiting for an answer: the intro
+ * and every step question (both languages), plus every reply that leads to a
+ * further step. Built once by walking every option of every wizard.
+ */
+function wizardMarkers(): WizardMarker[] {
+  if (cachedMarkers) return cachedMarkers;
+  const markers: WizardMarker[] = [];
+  for (const tree of Object.values(WIZARD_TREES)) {
+    for (const lang of ["en", "de"] as const) {
+      markers.push({ wizardId: tree.id, text: t(tree.intro, lang), inProgress: true });
+      for (const step of Object.values(tree.steps)) {
+        markers.push({ wizardId: tree.id, text: t(step.question, lang), inProgress: true });
+        for (const option of step.options) {
+          const result = advanceWizard({
+            wizardId: tree.id,
+            stepId: step.id,
+            optionId: option.id,
+            answers: {},
+            language: lang,
+          });
+          if (result.wizard && result.reply.trim()) {
+            markers.push({ wizardId: tree.id, text: result.reply.trim(), inProgress: true });
+          }
+        }
+      }
+    }
+  }
+  cachedMarkers = markers;
+  return markers;
+}
+
+export interface WizardHistoryContext {
+  /** The wizard whose question the latest assistant message is still waiting on. */
+  activeWizardId: string | null;
+  /** A wizard shown in one of the recent assistant messages (it may have ended). */
+  recentWizardId: string | null;
+}
+
+/**
+ * Finds the wizard the conversation is in. `history` must already be
+ * verified (assistant lines that the server did not write count as guest
+ * text). Only the last `lookback` assistant messages are checked.
+ */
+export function findWizardInHistory(
+  history: ReadonlyArray<{ role: string; text: string }>,
+  lookback = 3
+): WizardHistoryContext {
+  const assistant = history.filter((m) => m.role === "assistant").slice(-lookback);
+  const markers = wizardMarkers();
+  const wizardOf = (text: string): string | null =>
+    markers.find((m) => m.inProgress && text.includes(m.text))?.wizardId ?? null;
+
+  const last = history[history.length - 1];
+  const activeWizardId = last && last.role === "assistant" ? wizardOf(last.text) : null;
+  let recentWizardId: string | null = activeWizardId;
+  for (let i = assistant.length - 1; i >= 0 && !recentWizardId; i -= 1) {
+    recentWizardId = wizardOf(assistant[i].text);
+  }
+  return { activeWizardId, recentWizardId };
+}
+
+/** Wizard id for a message, or null (same matching as matchWizardForMessage). */
+export function wizardIdForMessage(message: string, language?: WizardLanguage): string | null {
+  return matchWizardForMessage(message, language)?.wizard.wizardId ?? null;
+}
+
+/** True for a question rather than an answer ("What time is check-out?"). */
+export function looksLikeQuestion(message: string): boolean {
+  const lower = message.trim().toLowerCase();
+  return (
+    lower.endsWith("?") ||
+    /^(what|when|where|which|who|why|how|is|are|can|could|do|does|may|will|wann|wo|was|welche|wer|warum|wie|gibt|kann|darf|ist|sind|habt|hast)\b/.test(lower)
+  );
+}
+
+/**
+ * Reply when the guest answers an open wizard in their own words, or brings
+ * up the same topic again right after it: the wizard is never restarted, the
+ * guest's words are kept in the case and the team takes over.
+ */
+export function wizardFreeTextReply(
+  wizardId: string,
+  lang: WizardLanguage
+): { reply: string; sources: string[]; handover: boolean } {
+  if (wizardId === "building_emergency") {
+    return {
+      reply:
+        lang === "de"
+          ? `Wenn jemand in Gefahr ist, ruf bitte sofort die 112 an. ${WIZARD_HANDOVER_DE}`
+          : `If anyone is in danger, please call 112 now. ${WIZARD_HANDOVER_EN}`,
+      sources: ["HOW_WE_WORK 11.1", "HOW_WE_WORK 11.3", SRC_EMERGENCY],
+      handover: true,
+    };
+  }
+  const sourcesByWizard: Record<string, string[]> = {
+    heating_boiler: ["HOW_WE_WORK 7.1", SRC_BOILER, SRC_AUTO_REPLY],
+    smart_lock_access: ["HOW_WE_WORK 6.1", SRC_AUTO_REPLY],
+    wifi_internet: ["HOW_WE_WORK 8.3", "HOW_WE_WORK 8.4", SRC_AUTO_REPLY],
+    stay_requests: [SRC_AUTO_REPLY],
+  };
+  return {
+    reply:
+      lang === "de"
+        ? `Danke für die Details. ${WIZARD_HANDOVER_DE}`
+        : `Thank you for the details. ${WIZARD_HANDOVER_EN}`,
+    sources: sourcesByWizard[wizardId] ?? [SRC_AUTO_REPLY],
+    handover: true,
+  };
+}
+
+/** Guest-facing title of a wizard, for the team's handover note. */
+export function wizardTitle(wizardId: string, lang: WizardLanguage = "en"): string | null {
+  const tree = WIZARD_TREES[wizardId];
+  return tree ? t(tree.title, lang) : null;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Access code questions                                                     */
+/* ------------------------------------------------------------------------ */
+
+const CODE_WORD_RE =
+  /(?<![\p{L}\p{N}])(code|codes|pin|passcode|zugangscode|türcode|tuercode|torcode)(?![\p{L}\p{N}])/iu;
+const ACCESS_CONTEXT_RE =
+  /(door|tür|tuer|gate|\btor\b|hoftor|key ?box|keybox|schlüssel|schluessel|lock|schloss|entrance|eingang|building|haus|apartment|wohnung|flat|loft|keypad|tastenfeld)/i;
+const NOT_ACCESS_CODE_RE =
+  /(wifi|wi-fi|wlan|internet|router|zip code|post ?code|postal code|discount|promo|voucher|booking code|confirmation code|reservation code|buchungs)/i;
+const LOCKOUT_RE =
+  /(locked out|lock(ed)? myself out|ausgesperrt|can'?t get in|cannot get in|can not get in|can'?t open|cannot open|komme nicht rein|kommen nicht rein|nicht rein|won'?t open|does ?n[o']?t open|not open|geht nicht auf|lässt sich nicht öffnen|stuck|outside|in front of|standing|draußen|vor der tür|vor dem tor|\bred\b|\brot\b|blink|not working|doesn'?t work|does not work|didn'?t work|funktioniert nicht|wrong code|falsche|rejected|no reaction|keine reaktion|urgent|dringend)/i;
+
+/**
+ * True when the guest asks for an access code without saying they are locked
+ * out ("What is the door code?"). Such a question gets the neutral
+ * "no codes in this chat" handover, not the "sorry you cannot get in" one.
+ */
+export function isAccessCodeRequestOnly(message: string): boolean {
+  const lower = message.toLowerCase();
+  if (!CODE_WORD_RE.test(lower)) return false;
+  if (NOT_ACCESS_CODE_RE.test(lower)) return false;
+  if (LOCKOUT_RE.test(lower)) return false;
+  return ACCESS_CONTEXT_RE.test(lower) || lower.trim().length <= 60;
+}
+
+/** Neutral reply to a code question (HOW_WE_WORK 6.1: the team gives access after checking). */
+export function accessCodeRequestReply(lang: WizardLanguage): {
+  reply: string;
+  sources: string[];
+  handover: boolean;
+} {
+  return {
+    reply:
+      lang === "de"
+        ? `Aus Sicherheitsgründen kann ich in diesem Chat keine Codes teilen. Meine Kolleginnen und Kollegen helfen dir beim Zugang. ${WIZARD_HANDOVER_DE}`
+        : `For your safety, I cannot share codes in this chat. My colleagues will help you with access. ${WIZARD_HANDOVER_EN}`,
+    sources: ["HOW_WE_WORK 6.1", SRC_AUTO_REPLY],
+    handover: true,
+  };
+}
+
+/* ------------------------------------------------------------------------ */
+/* Equipment and amenity questions                                           */
+/* ------------------------------------------------------------------------ */
+
+/** Minimal shape of a units.json `equipmentAndAmenities` item. */
+export interface EquipmentItemLike {
+  name: string;
+  location: string | null;
+  status: string;
+  availabilityType?: string | null;
+  isOnDemand?: boolean | null;
+  suppressed?: boolean | null;
+}
+
+interface EquipmentWord {
+  key: string;
+  re: RegExp;
+  /** English with indefinite article, e.g. "a hair dryer". */
+  enA: string;
+  /** English with definite article, capitalised, e.g. "The hair dryer". */
+  enThe: string;
+  /** German accusative with indefinite article, e.g. "einen Föhn". */
+  deAcc: string;
+  /** German nominative with definite article, capitalised, e.g. "Der Föhn". */
+  deThe: string;
+  /** German accusative pronoun, e.g. "ihn". */
+  dePron: string;
+}
+
+/** Order matters: "hair dryer" is checked before the tumble dryer. */
+const EQUIPMENT_WORDS: EquipmentWord[] = [
+  { key: "hair_dryer", re: /(hair ?dryer|hair-dryer|blow ?dryer|föhn|\bfön\b|foehn|haartrockner)/i, enA: "a hair dryer", enThe: "The hair dryer", deAcc: "einen Föhn", deThe: "Der Föhn", dePron: "ihn" },
+  { key: "tumble_dryer", re: /(tumble dryer|clothes dryer|(?<!hair |hair|blow |blow)\bdryer\b|wäschetrockner|(?<!haar)\btrockner\b)/i, enA: "a tumble dryer", enThe: "The tumble dryer", deAcc: "einen Wäschetrockner", deThe: "Der Wäschetrockner", dePron: "ihn" },
+  { key: "iron", re: /(\biron\b|ironing board|bügeleisen|bügelbrett)/i, enA: "an iron", enThe: "The iron", deAcc: "ein Bügeleisen", deThe: "Das Bügeleisen", dePron: "es" },
+  { key: "washing_machine", re: /(washing machine|\bwasher\b|waschmaschine)/i, enA: "a washing machine", enThe: "The washing machine", deAcc: "eine Waschmaschine", deThe: "Die Waschmaschine", dePron: "sie" },
+  { key: "dishwasher", re: /(dish ?washer|spülmaschine|spuelmaschine|geschirrspüler)/i, enA: "a dishwasher", enThe: "The dishwasher", deAcc: "eine Spülmaschine", deThe: "Die Spülmaschine", dePron: "sie" },
+  { key: "coffee_machine", re: /(coffee (machine|maker)|nespresso|espresso machine|kaffeemaschine)/i, enA: "a coffee machine", enThe: "The coffee machine", deAcc: "eine Kaffeemaschine", deThe: "Die Kaffeemaschine", dePron: "sie" },
+  { key: "kettle", re: /(kettle|wasserkocher)/i, enA: "a kettle", enThe: "The kettle", deAcc: "einen Wasserkocher", deThe: "Der Wasserkocher", dePron: "ihn" },
+  { key: "travel_cot", re: /(travel cot|baby cot|\bcot\b|\bcrib\b|reisebett|babybett|kinderbett)/i, enA: "a travel cot", enThe: "The travel cot", deAcc: "ein Reisebett", deThe: "Das Reisebett", dePron: "es" },
+  { key: "high_chair", re: /(high ?chair|hochstuhl)/i, enA: "a high chair", enThe: "The high chair", deAcc: "einen Hochstuhl", deThe: "Der Hochstuhl", dePron: "ihn" },
+  { key: "electric_heater", re: /(electric heater|space heater|portable heater|fan heater|extra heater|heizlüfter|elektroheizung|heizgerät|radiator heater)/i, enA: "an electric heater", enThe: "The electric heater", deAcc: "einen Heizlüfter", deThe: "Der Heizlüfter", dePron: "ihn" },
+  { key: "smoke_detector", re: /(smoke (detector|alarm)|rauchmelder)/i, enA: "a smoke detector", enThe: "The smoke detector", deAcc: "einen Rauchmelder", deThe: "Der Rauchmelder", dePron: "ihn" },
+  { key: "router", re: /\brouter\b/i, enA: "a router", enThe: "The router", deAcc: "einen Router", deThe: "Der Router", dePron: "ihn" },
+  { key: "desk", re: /(\bdesk\b|office chair|schreibtisch|bürostuhl)/i, enA: "a desk", enThe: "The desk", deAcc: "einen Schreibtisch", deThe: "Der Schreibtisch", dePron: "ihn" },
+  { key: "monitor", re: /(\bmonitor\b|bildschirm)/i, enA: "an external monitor", enThe: "The external monitor", deAcc: "einen Monitor", deThe: "Der Monitor", dePron: "ihn" },
+  { key: "air_conditioning", re: /(air ?con(ditioning)?|\bac\b|klimaanlage)/i, enA: "air conditioning", enThe: "The air conditioning", deAcc: "eine Klimaanlage", deThe: "Die Klimaanlage", dePron: "sie" },
+  { key: "bathtub", re: /(bath ?tub|badewanne)/i, enA: "a bathtub", enThe: "The bathtub", deAcc: "eine Badewanne", deThe: "Die Badewanne", dePron: "sie" },
+  { key: "dehumidifier", re: /(dehumidifier|luftentfeuchter)/i, enA: "a dehumidifier", enThe: "The dehumidifier", deAcc: "einen Luftentfeuchter", deThe: "Der Luftentfeuchter", dePron: "ihn" },
+  { key: "microwave", re: /(microwave|mikrowelle)/i, enA: "a microwave", enThe: "The microwave", deAcc: "eine Mikrowelle", deThe: "Die Mikrowelle", dePron: "sie" },
+  { key: "oven", re: /(\boven\b|backofen)/i, enA: "an oven", enThe: "The oven", deAcc: "einen Backofen", deThe: "Der Backofen", dePron: "ihn" },
+  { key: "toaster", re: /toaster/i, enA: "a toaster", enThe: "The toaster", deAcc: "einen Toaster", deThe: "Der Toaster", dePron: "ihn" },
+  { key: "tv", re: /(\btv\b|television|fernseher)/i, enA: "a TV", enThe: "The TV", deAcc: "einen Fernseher", deThe: "Der Fernseher", dePron: "ihn" },
+  { key: "speaker", re: /(bluetooth speaker|\bspeaker\b|lautsprecher)/i, enA: "a Bluetooth speaker", enThe: "The Bluetooth speaker", deAcc: "einen Bluetooth-Lautsprecher", deThe: "Der Bluetooth-Lautsprecher", dePron: "ihn" },
+];
+
+/** Location strings used in data/units.json, phrased for a sentence. */
+const LOCATION_PHRASES: Record<string, BilingualText> = {
+  "cupboard in the hallway": { en: "in the cupboard in the hallway", de: "im Schrank im Flur" },
+  "hallway and gallery": { en: "in the hallway and the gallery", de: "im Flur und in der Galerie" },
+  "bathroom cabinet": { en: "in the bathroom cabinet", de: "im Badezimmerschrank" },
+  kitchen: { en: "in the kitchen", de: "in der Küche" },
+  bathroom: { en: "in the bathroom", de: "im Bad" },
+  "living room": { en: "in the living room", de: "im Wohnzimmer" },
+  "gallery, on the floor next to the stairs": {
+    en: "in the gallery, on the floor next to the stairs",
+    de: "in der Galerie auf dem Boden neben der Treppe",
+  },
+};
+
+const EQUIPMENT_QUESTION_RE =
+  /(\bis there\b|\bare there\b|\bdo (you|we|i) have\b|\bdoes (the|my|our|this) (apartment|flat|loft|unit|place) have\b|\bhave you got\b|\bany\b|\bwhere\b|\bcan (i|we) (use|find|get|borrow)\b|gibt es|gibt's|habt ihr|haben wir|hast du|\bwo\b|kann ich|können wir|vorhanden|\?\s*$)/i;
+const EQUIPMENT_PROBLEM_RE =
+  /(broken|not working|doesn'?t work|does not work|isn'?t working|won'?t|stopped|leak|beep|smell|smoke(?! (detector|alarm))|error|fault|kaputt|funktioniert nicht|geht nicht|defekt|piept|undicht|fehler|tropft)/i;
+
+function sentenceLocation(location: string | null, lang: WizardLanguage): string | null {
+  if (!location?.trim()) return null;
+  const known = LOCATION_PHRASES[location.trim().toLowerCase()];
+  if (known) return t(known, lang);
+  return null;
+}
+
+/**
+ * Answers "Is there a hair dryer?" / "Wo ist der Heizlüfter?" from the
+ * guest's own unit data only (equipmentAndAmenities, router location):
+ * - listed and working: yes, with the location from the data;
+ * - on request: available on request, the team takes over (HOW_WE_WORK 5.1);
+ * - out of order: not available right now, the team takes over;
+ * - not listed: no guess, the team checks (HOW_WE_WORK 5.2).
+ * Returns null when the message is not a plain equipment question (problem
+ * reports such as "the washing machine is broken" go their usual way).
+ */
+export function answerEquipmentQuestion(
+  message: string,
+  lang: WizardLanguage,
+  context: {
+    unitName: string;
+    equipment: ReadonlyArray<EquipmentItemLike>;
+    routerLocation?: string | null;
+  }
+): { reply: string; sources: string[]; handover: boolean } | null {
+  const text = message.trim();
+  if (!text || text.length > 160) return null;
+  if (!EQUIPMENT_QUESTION_RE.test(text) || EQUIPMENT_PROBLEM_RE.test(text)) return null;
+  const word = EQUIPMENT_WORDS.find((w) => w.re.test(text));
+  if (!word) return null;
+
+  const de = lang === "de";
+  const handoverText = de ? WIZARD_HANDOVER_DE : WIZARD_HANDOVER_EN;
+  const equipmentSource = `${context.unitName} unit data: equipmentAndAmenities`;
+
+  const yesReply = (location: string | null): string => {
+    const phrase = sentenceLocation(location, lang);
+    if (de) {
+      const where = phrase
+        ? ` Du findest ${word.dePron} ${phrase}.`
+        : location
+          ? ` Ort laut Wohnungsinfo: ${location}.`
+          : "";
+      return `Ja, in deiner Wohnung gibt es ${word.deAcc}.${where}`;
+    }
+    const where = phrase ? ` It is ${phrase}.` : location ? ` Location: ${location}.` : "";
+    return `Yes, your apartment has ${word.enA}.${where}`;
+  };
+
+  if (word.key === "router" && context.routerLocation?.trim()) {
+    return {
+      reply: yesReply(context.routerLocation.trim()),
+      sources: [`${context.unitName} unit data: wifiDetails`],
+      handover: false,
+    };
+  }
+
+  const item = context.equipment.find(
+    (e) => !e.suppressed && typeof e.name === "string" && word.re.test(e.name)
+  );
+  if (!item) {
+    return {
+      reply: de
+        ? `Ich kann dir leider nicht bestätigen, ob es in deiner Wohnung ${word.deAcc} gibt. ${handoverText}`
+        : `I cannot confirm whether your apartment has ${word.enA}. ${handoverText}`,
+      sources: ["HOW_WE_WORK 5.2", SRC_AUTO_REPLY],
+      handover: true,
+    };
+  }
+  if (item.status !== "operational") {
+    return {
+      reply: de
+        ? `${word.deThe} ist gerade nicht nutzbar. ${handoverText}`
+        : `${word.enThe} is not available at the moment. ${handoverText}`,
+      sources: [equipmentSource, "HOW_WE_WORK 7.1"],
+      handover: true,
+    };
+  }
+  if (item.availabilityType === "on_request" || item.isOnDemand) {
+    return {
+      reply: de
+        ? `Auf Anfrage bekommst du ${word.deAcc}. ${handoverText}`
+        : `${word.enA.charAt(0).toUpperCase()}${word.enA.slice(1)} is available on request. ${handoverText}`,
+      sources: [equipmentSource, "HOW_WE_WORK 5.1", "HOW_WE_WORK 5.3"],
+      handover: true,
+    };
+  }
+  return {
+    reply: yesReply(item.location),
+    sources: [equipmentSource],
+    handover: false,
+  };
+}
+
+/* ------------------------------------------------------------------------ */
+/* Guest-facing source labels                                                */
+/* ------------------------------------------------------------------------ */
+
+/**
+ * Short, guest-friendly label for one cited source (at most three words), or
+ * null when the source stays internal: HOW_WE_WORK sections, learned
+ * operator memory, repair-log records and the auto-reply meta entry. The
+ * exact citation stays in the API `sources` for /company.
+ */
+export function guestSourceLabel(source: string): string | null {
+  const s = source.trim();
+  if (!s) return null;
+  if (/^(HOW_WE_WORK|LEARNED|cleaning_and_repairs)/i.test(s)) return null;
+  if (s === SRC_AUTO_REPLY) return null;
+  if (/ check-in step: /i.test(s)) return "Check-in guide";
+  if (/ house rules: /i.test(s)) return "House rules";
+  if (/ access info: /i.test(s)) return "Arrival info";
+  if (/ unit data: /i.test(s)) return "Apartment info";
+  const lower = s.toLowerCase();
+  if (/house manual|hausordnung|house rules/.test(lower)) return "House manual";
+  if (/heating|boiler|gastherme|therme|hot water/.test(lower)) return "Heating guide";
+  if (/internet|wifi|wi-fi|wlan/.test(lower)) return "Wifi guide";
+  if (/door|key|keypad|arrival|garage/.test(lower)) return "Check-in guide";
+  if (/sunday|sonntag|holiday|feiertag|luggage/.test(lower)) return "City guide";
+  return "Guest guide";
+}
+
+/** Deduplicated guest labels for a source list, in order (internal sources dropped). */
+export function toGuestSourceLabels(sources: ReadonlyArray<string> | null | undefined): string[] {
+  const labels: string[] = [];
+  for (const source of sources ?? []) {
+    const label = guestSourceLabel(source);
+    if (label && !labels.includes(label)) labels.push(label);
+  }
+  return labels;
+}
+
+/**
+ * True when the message reports a problem (something broken, an error, a
+ * lock-out) rather than asking a plain question. Such messages keep their
+ * usual path (wizard, handover) instead of a quoted fact.
+ */
+export function looksLikeProblemReport(message: string): boolean {
+  return EQUIPMENT_PROBLEM_RE.test(message) || LOCKOUT_RE.test(message);
 }

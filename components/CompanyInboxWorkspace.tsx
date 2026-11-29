@@ -100,12 +100,141 @@ const S01_QUICK_REPLIES_BY_TEAM: Record<ArbioTeam, string[]> = {
   "Guest Experience": [],
 };
 
+/** Unknown or missing severity sorts with "unclear", never above a known one. */
+function severityRank(severity: CaseSeverity | undefined): number {
+  return severity && severity in SEVERITY_RANK
+    ? SEVERITY_RANK[severity]
+    : SEVERITY_RANK.unclear;
+}
+
+function safeSeverity(severity: CaseSeverity | undefined): CaseSeverity {
+  return severity && severity in SEVERITY_RANK ? severity : "unclear";
+}
+
+/**
+ * Severity first (urgent, high, medium, low, unclear), then first come,
+ * first served inside the same severity: the guest who has waited longest
+ * is on top, so an older case is never pushed down by newer ones.
+ */
 function sortByPriorityThenFCFS(list: LiveCaseState[]): LiveCaseState[] {
   return [...list].sort((a, b) => {
-    const rankDiff = SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity];
+    const rankDiff = severityRank(a.severity) - severityRank(b.severity);
     if (rankDiff !== 0) return rankDiff;
     return a.createdAt - b.createdAt;
   });
+}
+
+function categorizeCases(list: LiveCaseState[]) {
+  const aiHandled = sortByPriorityThenFCFS(
+    list.filter((c) => !c.handover && !c.planActivated && !c.resolved)
+  );
+  const newCases = sortByPriorityThenFCFS(
+    list.filter(
+      (c) => (c.handover || c.planActivated) && !c.dispatchApproved && !c.resolved
+    )
+  );
+  const inProgress = sortByPriorityThenFCFS(
+    list.filter((c) => c.dispatchApproved && !c.resolved)
+  );
+  const resolved = sortByPriorityThenFCFS(list.filter((c) => c.resolved));
+  return { newCases, inProgress, aiHandled, resolved };
+}
+
+/** The case an operator would pick first: top of New, then In Progress, ... */
+function topPriorityCase(list: LiveCaseState[]): LiveCaseState | null {
+  const c = categorizeCases(list);
+  return (
+    c.newCases[0] ?? c.inProgress[0] ?? c.aiHandled[0] ?? c.resolved[0] ?? null
+  );
+}
+
+/**
+ * Data-backed event as listed by /api/live-cases. `requiresEventIds` comes
+ * from the playbook event metadata: the event only applies after those
+ * events were applied (the server answers 409 otherwise).
+ */
+type CaseEventOption = {
+  id: string;
+  timeShort: string;
+  label: string;
+  requiresEventIds?: string[];
+  answersGuestMessageAt?: string;
+};
+
+/**
+ * Team of each person, from data/people.json (`parent` team id). Used to
+ * label a guest draft by the team of the person who wrote it, which can
+ * differ from the team of the ticket (for example a Central Ops ticket after
+ * the Saturday shift of Felix Brandt, when Guest Communication carries it).
+ */
+const TEAM_BY_PERSON: Record<string, ArbioTeam> = {
+  "Lena Hartmann": "Guest Communication",
+  "Tomás Ribeiro": "Guest Communication",
+  "Aylin Demir": "Guest Communication",
+  "Marek Nowak": "Guest Communication",
+  "Jonas Albrecht": "Property Management",
+  "Sophie Wendt": "Property Management",
+  "Katharina Gruber": "Property Management",
+  "Stefan Huber": "Property Management",
+  "Priya Menon": "Guest Experience",
+  "Felix Brandt": "Central Ops",
+};
+
+function teamForPerson(name: string | undefined): ArbioTeam | undefined {
+  if (!name) return undefined;
+  const trimmed = name.trim();
+  if (TEAM_BY_PERSON[trimmed]) return TEAM_BY_PERSON[trimmed];
+  // Owners can carry a suffix such as "Priya Menon (Mon–Fri)".
+  const match = Object.keys(TEAM_BY_PERSON).find((person) =>
+    trimmed.startsWith(person)
+  );
+  return match ? TEAM_BY_PERSON[match] : undefined;
+}
+
+function teamInitials(team: ArbioTeam | undefined): string {
+  return ROLES.find((r) => r.id === team)?.initials ?? "OPS";
+}
+
+/**
+ * Operator summary of the plan for the dark plan card. Never the guest text:
+ * the store writes every approved guest update into
+ * `progress.guestStatusLine`, so that line is only used while it is still
+ * the summary of the plan itself. `planSummary` is used when the store has it.
+ */
+function operatorPlanSummary(c: LiveCaseState): string {
+  const explicit = (c as LiveCaseState & { planSummary?: string }).planSummary;
+  if (explicit && explicit.trim()) return explicit.trim();
+
+  if (!c.planActivated && !c.handover) {
+    return (
+      c.messages.filter((m) => m.role === "user").slice(-1)[0]?.text ??
+      "Conversation active."
+    );
+  }
+
+  const guestTexts = new Set([
+    ...[
+      ...(c.approvedTeamMessages ?? []),
+      ...c.messages.filter((m) => m.role === "team"),
+    ].map((m) => m.text.trim()),
+    ...(c.pendingGuestUpdates ?? []).map((d) => d.guestMessageDraft.trim()),
+  ]);
+  const statusLine = c.progress?.guestStatusLine?.trim();
+  if (statusLine && !guestTexts.has(statusLine)) return statusLine;
+
+  // Fallback built only from the tickets of this case.
+  const open = c.tickets.filter((t) => t.status !== "done");
+  if (c.tickets.length === 0) return "No sub-tickets yet.";
+  if (open.length === 0) return "All sub-tickets are done.";
+  const byTrack = (track: TicketTrack) =>
+    open.find((t) => t.track === track)?.title;
+  const parts = [
+    byTrack("bridge") ? `Bridge: ${byTrack("bridge")}.` : null,
+    byTrack("repair") ? `Repair: ${byTrack("repair")}.` : null,
+  ].filter(Boolean);
+  return parts.length > 0
+    ? parts.join(" ")
+    : `Open: ${open[0].title}.`;
 }
 
 function SeverityDot({ severity }: { severity: CaseSeverity }) {
@@ -117,11 +246,12 @@ function SeverityDot({ severity }: { severity: CaseSeverity }) {
     unclear: "bg-[var(--text-muted)]",
   };
 
+  const known = safeSeverity(severity);
   return (
     <span
-      aria-label={severity}
-      title={severity.toUpperCase()}
-      className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${styles[severity]}`}
+      aria-label={known}
+      title={known.toUpperCase()}
+      className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${styles[known]}`}
     />
   );
 }
@@ -585,14 +715,26 @@ function MemorySourceLine({ entry }: { entry: LearnedMemoryEntry }) {
 function PendingGuestDraftItem({
   draft,
   canApprove,
+  dispatchApproved,
   onApprove,
   onDismiss,
 }: {
   draft: LivePendingGuestDraft;
   canApprove: boolean;
+  /**
+   * A guest update is only sent after "Approve & dispatch all": until then no
+   * team has started, so the update could promise work that is not happening.
+   * The direct reply box stays open for anything the guest needs now.
+   */
+  dispatchApproved: boolean;
   onApprove: (text: string) => void;
   onDismiss: () => void;
 }) {
+  const authorTeam =
+    (draft as LivePendingGuestDraft & { authorTeam?: ArbioTeam }).authorTeam ??
+    teamForPerson(draft.author) ??
+    draft.department;
+  const ticketTeamDiffers = draft.department !== authorTeam;
   const [text, setText] = useState(draft.guestMessageDraft);
   const [confirmDismiss, setConfirmDismiss] = useState(false);
 
@@ -605,9 +747,17 @@ function PendingGuestDraftItem({
   return (
     <div className="flex flex-col gap-2 rounded-[var(--radius-xl)] border border-[var(--divider-medium)] bg-bg p-3">
       <div className="flex items-center justify-between gap-2">
-        <Badge variant="brand">
-          DRAFT · {ROLES.find((r) => r.id === draft.department)?.initials ?? "OPS"}
-        </Badge>
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Badge variant="brand">DRAFT · {teamInitials(authorTeam)}</Badge>
+          {ticketTeamDiffers ? (
+            <span
+              className="font-mono text-label-s uppercase text-fg-muted"
+              title={`Ticket of ${draft.department}, written by ${authorTeam}`}
+            >
+              {teamInitials(draft.department)} TICKET
+            </span>
+          ) : null}
+        </div>
         <span className="font-mono text-label-s uppercase text-fg-muted tabular-nums">
           {draft.createdAt}
         </span>
@@ -629,6 +779,12 @@ function PendingGuestDraftItem({
         onChange={(e) => setText(e.target.value)}
         className="w-full rounded-[var(--radius-lg)] border border-divider bg-bg-secondary p-2 text-xs leading-5 text-fg focus:border-[var(--divider-strong)] focus:bg-bg focus:outline-none disabled:opacity-60"
       />
+      {canApprove && !dispatchApproved ? (
+        <p className="text-xs leading-4 text-fg-muted">
+          Sent after Approve &amp; dispatch all, so the update matches work the
+          teams have started. For anything urgent, reply directly below.
+        </p>
+      ) : null}
       <div className="flex items-center justify-end gap-1.5">
         {canApprove ? (
           <>
@@ -650,10 +806,15 @@ function PendingGuestDraftItem({
             <Button
               variant="primary"
               size="sm"
-              disabled={!text.trim()}
+              disabled={!text.trim() || !dispatchApproved}
+              title={
+                dispatchApproved
+                  ? undefined
+                  : "Approve & dispatch all first"
+              }
               onClick={() => onApprove(text)}
             >
-              Approve & send
+              {dispatchApproved ? "Approve & send" : "Dispatch first"}
             </Button>
           </>
         ) : (
@@ -770,6 +931,8 @@ export function CompanyInboxWorkspace({
   };
 
   const handleSelectCase = (sessionId: string) => {
+    autoSelectAllowedRef.current = false;
+    selectedSessionIdRef.current = sessionId;
     setSelectedSessionId(sessionId);
     router.replace(`/company/${encodeURIComponent(sessionId)}`, {
       scroll: false,
@@ -782,9 +945,14 @@ export function CompanyInboxWorkspace({
     tone: "info" | "warning";
     message: string;
   } | null>(null);
-  const [missingSessionNotice, setMissingSessionNotice] = useState<
-    string | null
-  >(null);
+  // True once the first operator payload arrived, so "case not in the
+  // inbox" is never shown before the list loaded.
+  const [casesLoaded, setCasesLoaded] = useState(false);
+  // Bare /company only: the first payload may open the top-priority case.
+  // After that (and always with a deep link) the selection only changes when
+  // the operator picks a case: a vanished case is never replaced silently by
+  // a case of another guest.
+  const autoSelectAllowedRef = useRef<boolean>(!initialSessionId);
   const [caseNotice, setCaseNotice] = useState<{
     label: string;
     text: string;
@@ -793,9 +961,12 @@ export function CompanyInboxWorkspace({
   // Data-backed timeline events (data/situations.json) for the selected case,
   // as listed by /api/live-cases. Applying one updates status, due label and
   // notes of existing tickets; guest text only ever arrives as a draft.
-  const [availableEvents, setAvailableEvents] = useState<
-    Array<{ id: string; timeShort: string; label: string }>
-  >([]);
+  // Stored with the session they belong to, so they render with the first
+  // payload for that case and never leak into another case.
+  const [eventsForCase, setEventsForCase] = useState<{
+    sessionId: string;
+    events: CaseEventOption[];
+  } | null>(null);
   // Full record of the selected case (GET ?sessionId= / action responses).
   // The cases list may omit heavy fields such as photo data, so guest photos
   // are only read from this record.
@@ -942,46 +1113,45 @@ export function CompanyInboxWorkspace({
       const data = (await res.json()) as {
         cases?: LiveCaseState[];
         liveCase?: LiveCaseState | null;
-        availableEvents?: Array<{ id: string; timeShort: string; label: string }>;
+        availableEvents?: CaseEventOption[];
       };
       const list = data.cases ?? [];
       setAllCases(list);
-      if (selected && data.liveCase?.sessionId === selected) {
-        setAvailableEvents(data.availableEvents ?? []);
+      setCasesLoaded(true);
+      // Without a selection the server answers with its most recent case;
+      // keep its record and events keyed by session, they are used only if
+      // that case is (or becomes) the open one.
+      if (data.liveCase && (!selected || data.liveCase.sessionId === selected)) {
+        setEventsForCase({
+          sessionId: data.liveCase.sessionId,
+          events: data.availableEvents ?? [],
+        });
         setSelectedLiveCase(data.liveCase);
       }
-      setSelectedSessionId((prev) => {
-        if (
-          prev &&
-          list.some((c) => c.sessionId === prev || c.id === prev)
-        ) {
-          return prev;
+      if (!selected && autoSelectAllowedRef.current && list.length > 0) {
+        autoSelectAllowedRef.current = false;
+        const top = topPriorityCase(list);
+        if (top) {
+          selectedSessionIdRef.current = top.sessionId;
+          setSelectedSessionId(top.sessionId);
         }
-        if (
-          initialSessionId &&
-          list.length > 0 &&
-          !list.some(
-            (c) =>
-              c.sessionId === initialSessionId || c.id === initialSessionId
-          )
-        ) {
-          setMissingSessionNotice(
-            `Session ${initialSessionId} is no longer active. Showing latest case.`
-          );
-          return list[0]?.sessionId ?? null;
-        }
-        return initialSessionId ?? list[0]?.sessionId ?? null;
-      });
+      }
     } catch {
       // ignore transient errors
     }
-  }, [initialSessionId, locked, operatorHeaders]);
+  }, [locked, operatorHeaders]);
 
   useEffect(() => {
     void fetchCases();
     const interval = setInterval(() => void fetchCases(), 2000);
     return () => clearInterval(interval);
   }, [fetchCases]);
+
+  // Load the full record and its case events as soon as a case is opened,
+  // instead of waiting for the next poll.
+  useEffect(() => {
+    if (selectedSessionId) void fetchCases();
+  }, [selectedSessionId, fetchCases]);
 
   useEffect(() => {
     if (!accountMenuOpen) return;
@@ -1027,6 +1197,29 @@ export function CompanyInboxWorkspace({
     return () => clearTimeout(t);
   }, [feedback]);
 
+  /** Applies an operator payload (cases list, full case, its events). */
+  function applyOperatorPayload(data: {
+    cases?: LiveCaseState[];
+    liveCase?: LiveCaseState | null;
+    availableEvents?: CaseEventOption[];
+  }) {
+    if (data.cases) {
+      setAllCases(data.cases);
+    }
+    if (
+      data.liveCase &&
+      data.liveCase.sessionId === selectedSessionIdRef.current
+    ) {
+      setSelectedLiveCase(data.liveCase);
+      if (data.availableEvents) {
+        setEventsForCase({
+          sessionId: data.liveCase.sessionId,
+          events: data.availableEvents,
+        });
+      }
+    }
+  }
+
   async function postAction(
     payload: Record<string, unknown>,
     successMessage?: string
@@ -1041,30 +1234,33 @@ export function CompanyInboxWorkspace({
         },
         body: JSON.stringify(payload),
       });
-      if (!res.ok) {
-        setFeedback({
-          tone: "warning",
-          message: "Action could not be saved. Please try again.",
-        });
-        return false;
-      }
-      const data = (await res.json()) as {
+      let data: {
+        error?: string;
         cases?: LiveCaseState[];
         liveCase?: LiveCaseState | null;
-        availableEvents?: Array<{ id: string; timeShort: string; label: string }>;
-      };
-      if (data.cases) {
-        setAllCases(data.cases);
+        availableEvents?: CaseEventOption[];
+      } = {};
+      try {
+        data = (await res.json()) as typeof data;
+      } catch {
+        data = {};
       }
-      if (
-        data.liveCase &&
-        data.liveCase.sessionId === selectedSessionIdRef.current
-      ) {
-        setSelectedLiveCase(data.liveCase);
+      if (!res.ok) {
+        // 400/404/409 carry a short reason (for example an event that needs
+        // an earlier one) and often the current case: show both calmly.
+        applyOperatorPayload(data);
+        const reason =
+          typeof data.error === "string" && data.error.trim()
+            ? data.error.trim()
+            : "Action could not be saved. Please try again.";
+        if (payload.action === "apply_event") {
+          setCaseNotice({ label: "EVENT NOT APPLIED", text: reason });
+        } else {
+          setFeedback({ tone: "warning", message: reason });
+        }
+        return false;
       }
-      if (data.availableEvents) {
-        setAvailableEvents(data.availableEvents);
-      }
+      applyOperatorPayload(data);
       if (successMessage) {
         setFeedback({ tone: "info", message: successMessage });
       }
@@ -1098,34 +1294,28 @@ export function CompanyInboxWorkspace({
     });
   }, [allCases, searchQuery]);
 
-  // Categorize & sort: Priority (Urgent -> High -> Medium -> Low -> Unclear), then FCFS (createdAt asc)
-  const categorized = useMemo(() => {
-    const aiHandled = sortByPriorityThenFCFS(
-      filteredCases.filter((c) => !c.handover && !c.planActivated && !c.resolved)
-    );
-    const newCases = sortByPriorityThenFCFS(
-      filteredCases.filter(
-        (c) => (c.handover || c.planActivated) && !c.dispatchApproved && !c.resolved
-      )
-    );
-    const inProgress = sortByPriorityThenFCFS(
-      filteredCases.filter((c) => c.dispatchApproved && !c.resolved)
-    );
-    const resolved = sortByPriorityThenFCFS(
-      filteredCases.filter((c) => c.resolved)
-    );
-    return { newCases, inProgress, aiHandled, resolved };
-  }, [filteredCases]);
+  // Categorize & sort: severity (urgent first), then first come, first served
+  const categorized = useMemo(
+    () => categorizeCases(filteredCases),
+    [filteredCases]
+  );
 
+  // Only the case the operator selected. No fallback to another case: if the
+  // selected session was reset or cleared, the inbox shows the list and an
+  // empty state instead of a case of another guest.
   const activeCase =
-    allCases.find(
-      (c) => c.sessionId === selectedSessionId || c.id === selectedSessionId
-    ) ??
-    categorized.newCases[0] ??
-    categorized.inProgress[0] ??
-    categorized.aiHandled[0] ??
-    categorized.resolved[0] ??
-    null;
+    (selectedSessionId
+      ? allCases.find(
+          (c) => c.sessionId === selectedSessionId || c.id === selectedSessionId
+        )
+      : undefined) ?? null;
+  const selectedCaseMissing =
+    casesLoaded && Boolean(selectedSessionId) && !activeCase;
+
+  const availableEvents: CaseEventOption[] =
+    activeCase && eventsForCase?.sessionId === activeCase.sessionId
+      ? eventsForCase.events
+      : [];
 
   // Reset case-scoped draft/proposal inputs whenever switching cases to prevent cross-case overwrites
   const activeCaseId = activeCase?.id ?? null;
@@ -1137,8 +1327,7 @@ export function CompanyInboxWorkspace({
     setNewTitle("");
     setNewDetail("");
     setDirectChatInput("");
-    setAvailableEvents([]);
-    setSelectedLiveCase(null);
+    setCaseNotice(null);
   }, [activeCaseId]);
 
   useEffect(() => {
@@ -1273,6 +1462,7 @@ export function CompanyInboxWorkspace({
    */
   async function handleResetCase() {
     if (!activeCase) return;
+    const resetLabel = activeCase.id;
     setBusy(true);
     setCaseNotice(null);
     try {
@@ -1304,12 +1494,23 @@ export function CompanyInboxWorkspace({
         return;
       }
       const data = (await res.json()) as { cases?: LiveCaseState[] };
+      // The reset case is gone. Close it and show the list: never open
+      // a case of another guest in its place.
+      autoSelectAllowedRef.current = false;
+      selectedSessionIdRef.current = null;
+      setSelectedSessionId(null);
+      setSelectedLiveCase(null);
+      setEventsForCase(null);
+      router.replace("/company", { scroll: false });
       if (data.cases) {
         setAllCases(data.cases);
       } else {
         await fetchCases();
       }
-      setFeedback({ tone: "info", message: "Case reset." });
+      setFeedback({
+        tone: "info",
+        message: `${resetLabel} reset. Pick the next case from the list.`,
+      });
     } catch {
       setCaseNotice({
         label: "RESET FAILED",
@@ -1678,43 +1879,86 @@ export function CompanyInboxWorkspace({
 
       {/* MAIN AREA: 2-COLUMN OPERATOR ROOM + RIGHT LIVE GUEST CHAT */}
       {!activeCase && !memoryDrawerOpen ? (
-        <main className="flex flex-1 items-center justify-center p-8">
-          <Card
-            surface="secondary"
-            density="default"
-            className="flex max-w-lg flex-col items-center gap-3 py-12 text-center"
-          >
-            <h1 className="font-display text-h2 font-normal text-fg">
-              Waiting for guest chats
-            </h1>
-            <p className="text-sm leading-[21px] text-fg-subtle">
-              Every conversation started in /guest appears here automatically.
-              AI-resolved chats stay tucked under AI Handled; escalated cases
-              land in New Cases sorted by priority.
-            </p>
-            <div className="flex items-center gap-2 pt-2">
-              <Link href="/guest">
-                <Button variant="highlight" size="sm">
-                  Open /guest
-                </Button>
-              </Link>
-              <Link href="/guest?debug=true">
-                <Button variant="tertiary" size="sm">
-                  Open /guest?debug=true
-                </Button>
-              </Link>
-              <Button
-                variant="tertiary"
-                size="sm"
-                onClick={() => {
-                  setMemoryFilterUnitOnly(false);
-                  setMemoryDrawerOpen(true);
-                }}
+        <main className="flex flex-1 flex-col items-center justify-center gap-4 p-8">
+          {feedback ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className={[
+                "flex w-full max-w-lg items-center justify-between gap-2 rounded-[var(--radius-xl)] px-3.5 py-2 text-xs",
+                feedback.tone === "warning"
+                  ? "bg-[var(--status-high-bg)] text-[var(--status-high-fg)]"
+                  : "border border-divider bg-bg-secondary text-fg",
+              ].join(" ")}
+            >
+              <span>{feedback.message}</span>
+              <button
+                type="button"
+                onClick={() => setFeedback(null)}
+                className="font-mono text-label-s uppercase opacity-80 hover:opacity-100 cursor-pointer"
               >
-                Learned memory ({learnedEntries.length})
-              </Button>
+                DISMISS
+              </button>
             </div>
-          </Card>
+          ) : null}
+          {allCases.length > 0 || selectedCaseMissing ? (
+            <Card
+              surface="secondary"
+              density="default"
+              className="flex max-w-lg flex-col items-center gap-3 py-12 text-center"
+            >
+              <span className="font-mono text-label-s uppercase text-fg-muted">
+                {selectedCaseMissing ? "CASE CLOSED" : "NO CASE OPEN"}
+              </span>
+              <h1 className="font-display text-h2 font-normal text-fg">
+                {selectedCaseMissing
+                  ? "This case is no longer in the inbox"
+                  : "Pick a case from the list"}
+              </h1>
+              <p className="text-sm leading-[21px] text-fg-subtle">
+                {selectedCaseMissing
+                  ? `Session ${selectedSessionId} was reset or cleared. No other case was opened in its place. Pick the next case from the list.`
+                  : "Cases are sorted by severity, urgent first. Within the same severity, the guest who has waited longest is on top."}
+              </p>
+            </Card>
+          ) : (
+            <Card
+              surface="secondary"
+              density="default"
+              className="flex max-w-lg flex-col items-center gap-3 py-12 text-center"
+            >
+              <h1 className="font-display text-h2 font-normal text-fg">
+                Waiting for guest chats
+              </h1>
+              <p className="text-sm leading-[21px] text-fg-subtle">
+                Every conversation started in /guest appears here automatically.
+                AI-resolved chats stay tucked under AI Handled; escalated cases
+                land in New Cases sorted by priority.
+              </p>
+              <div className="flex items-center gap-2 pt-2">
+                <Link href="/guest">
+                  <Button variant="highlight" size="sm">
+                    Open /guest
+                  </Button>
+                </Link>
+                <Link href="/guest?debug=true">
+                  <Button variant="tertiary" size="sm">
+                    Open /guest?debug=true
+                  </Button>
+                </Link>
+                <Button
+                  variant="tertiary"
+                  size="sm"
+                  onClick={() => {
+                    setMemoryFilterUnitOnly(false);
+                    setMemoryDrawerOpen(true);
+                  }}
+                >
+                  Learned memory ({learnedEntries.length})
+                </Button>
+              </div>
+            </Card>
+          )}
         </main>
       ) : !activeCase && memoryDrawerOpen ? (
         <main className="flex flex-1 flex-col gap-5 overflow-y-auto p-6">
@@ -1988,22 +2232,6 @@ export function CompanyInboxWorkspace({
         >
           {/* CENTER: OPERATOR ROOM */}
           <main className="flex min-w-0 flex-col gap-5 p-6 xl:h-full xl:overflow-y-auto">
-            {missingSessionNotice ? (
-              <div
-                role="status"
-                className="flex items-center justify-between gap-2 rounded-[var(--radius-xl)] border border-divider bg-bg-secondary px-3.5 py-2 text-xs text-fg-subtle"
-              >
-                <span>{missingSessionNotice}</span>
-                <button
-                  type="button"
-                  onClick={() => setMissingSessionNotice(null)}
-                  className="font-mono text-label-s uppercase text-fg-muted hover:text-fg cursor-pointer"
-                >
-                  DISMISS
-                </button>
-              </div>
-            ) : null}
-
             {feedback ? (
               <div
                 role="status"
@@ -2079,12 +2307,15 @@ export function CompanyInboxWorkspace({
                 <Badge
                   variant="status"
                   status={
-                    activeCase.severity === "unclear"
+                    safeSeverity(activeCase.severity) === "unclear"
                       ? "low"
-                      : activeCase.severity
+                      : (safeSeverity(activeCase.severity) as Exclude<
+                          CaseSeverity,
+                          "unclear"
+                        >)
                   }
                 >
-                  {activeCase.severity}
+                  {safeSeverity(activeCase.severity)}
                 </Badge>
                 {canSendToGuest ? (
                   <Button
@@ -2124,13 +2355,9 @@ export function CompanyInboxWorkspace({
                 </span>
               </div>
 
+              {/* Operator plan summary, never the guest draft or sent update */}
               <p className="text-sm leading-[21px] opacity-85">
-                {activeCase.customSubline ??
-                  activeCase.progress?.guestStatusLine ??
-                  activeCase.messages
-                    .filter((m) => m.role === "user")
-                    .slice(-1)[0]?.text ??
-                  "Conversation active."}
+                {operatorPlanSummary(activeCase)}
               </p>
 
               {activeCase.planUpdatedReason ? (
@@ -2221,7 +2448,9 @@ export function CompanyInboxWorkspace({
               </div>
             </div>
 
-            {/* Data-backed events (data/situations.json): replay what happened */}
+            {/* Data-backed events (data/situations.json): replay what happened.
+                Rendered from the first payload for this case. An event that
+                needs an earlier one stays disabled with the reason. */}
             {activeCase.planActivated && availableEvents.length > 0 ? (
               <section className="flex flex-col gap-2.5 rounded-[var(--radius-card)] bg-bg-secondary p-4">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -2234,29 +2463,68 @@ export function CompanyInboxWorkspace({
                   </span>
                 </div>
                 <div className="flex flex-col gap-1.5">
-                  {availableEvents.map((ev) => (
-                    <button
-                      key={ev.id}
-                      type="button"
-                      disabled={busy}
-                      onClick={() =>
-                        void postAction(
-                          {
-                            action: "apply_event",
-                            caseKey: activeCase.sessionId,
-                            eventId: ev.id,
-                          },
-                          "Event applied. Tickets updated from data."
-                        )
-                      }
-                      className="flex w-full items-start gap-3 rounded-[var(--radius-lg)] bg-bg px-3 py-2 text-left text-sm text-fg transition-colors hover:bg-bg-tint disabled:opacity-50 cursor-pointer"
-                    >
-                      <span className="shrink-0 font-mono text-label-s uppercase tabular-nums text-fg-muted pt-0.5">
-                        {ev.timeShort}
-                      </span>
-                      <span className="min-w-0 flex-1">{ev.label}</span>
-                    </button>
-                  ))}
+                  {availableEvents.map((ev) => {
+                    const appliedIds = activeCase.appliedEventIds ?? [];
+                    const applied = appliedIds.includes(ev.id);
+                    const missing = (ev.requiresEventIds ?? []).filter(
+                      (id) => !appliedIds.includes(id)
+                    );
+                    const missingTimes = missing.map(
+                      (id) =>
+                        availableEvents.find((e) => e.id === id)?.timeShort ??
+                        "an earlier event"
+                    );
+                    const blockedReason =
+                      missing.length > 0
+                        ? `Apply ${missingTimes.join(" and ")} first. This event depends on it.`
+                        : null;
+                    const disabled = busy || applied || Boolean(blockedReason);
+                    return (
+                      <button
+                        key={ev.id}
+                        type="button"
+                        disabled={disabled}
+                        aria-describedby={
+                          blockedReason ? `event-reason-${ev.id}` : undefined
+                        }
+                        onClick={() =>
+                          void postAction(
+                            {
+                              action: "apply_event",
+                              caseKey: activeCase.sessionId,
+                              eventId: ev.id,
+                            },
+                            "Event applied. Tickets updated from data."
+                          )
+                        }
+                        className="flex w-full items-start gap-3 rounded-[var(--radius-lg)] bg-bg px-3 py-2 text-left text-sm text-fg transition-colors hover:bg-bg-tint disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-bg cursor-pointer"
+                      >
+                        <span className="shrink-0 font-mono text-label-s uppercase tabular-nums text-fg-muted pt-0.5">
+                          {ev.timeShort}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block">{ev.label}</span>
+                          {blockedReason && !applied ? (
+                            <span
+                              id={`event-reason-${ev.id}`}
+                              className="mt-0.5 block text-xs leading-4 text-fg-muted"
+                            >
+                              {blockedReason}
+                            </span>
+                          ) : null}
+                        </span>
+                        {applied ? (
+                          <span className="shrink-0 pt-0.5 font-mono text-label-s uppercase text-fg-muted">
+                            APPLIED
+                          </span>
+                        ) : blockedReason ? (
+                          <span className="shrink-0 pt-0.5 font-mono text-label-s uppercase text-fg-muted">
+                            NEEDS EARLIER EVENT
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
                 </div>
               </section>
             ) : null}
@@ -2700,8 +2968,9 @@ export function CompanyInboxWorkspace({
                     </p>
                     {!webSearchResult.used ? (
                       <p className="text-sm text-fg-subtle">
-                        No web search ran. It needs a configured search key and
-                        a longer instruction.
+                        No web search ran. Web search needs a search key
+                        configured on the server (TAVILY_API_KEY). If the key is
+                        set, the search service did not answer; try again.
                       </p>
                     ) : (
                       <>
@@ -2994,6 +3263,7 @@ export function CompanyInboxWorkspace({
                       key={draft.id}
                       draft={draft}
                       canApprove={canSendToGuest}
+                      dispatchApproved={activeCase.dispatchApproved}
                       onApprove={(edited) =>
                         void postAction(
                           {

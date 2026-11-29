@@ -11,7 +11,16 @@
  * JSON files (units.json holds key box codes and wifi passwords that must not
  * be bundled into the browser). The few facts it needs are mirrored below with
  * their source id, so they can be checked against the data by hand.
+ * The one import is lib/keyword-match.ts (pure keyword lists, no data), so
+ * the safety detection is the same as the guest chat guard.
  */
+
+import {
+  classifyGuardReason,
+  containsAnyKeyword,
+  keywordToRegExp,
+  normalizeForMatch,
+} from "@/lib/keyword-match";
 
 export type ProblemPatternId =
   | "heating_unit_failure"
@@ -20,6 +29,12 @@ export type ProblemPatternId =
   | "health_or_relocation"
   /** Something in the flat is broken (HOW_WE_WORK 7), not heating or wifi. */
   | "appliance_or_fixture_issue"
+  /**
+   * Someone may be in danger (gas smell, smoke, fire, sparks, water from the
+   * ceiling): HOW_WE_WORK 11 (danger first, emergency services, Property
+   * Management lead on duty, first message within 5 minutes).
+   */
+  | "safety_emergency"
   /** Safe default: triage by Guest Communication, no specific repair plan. */
   | "general_triage";
 
@@ -86,6 +101,17 @@ export interface ParallelTicket {
    * never set it.
    */
   planBText?: string;
+  /**
+   * True while the owner follows the Saturday roster (`ownerForTeamAt`), so
+   * the live store can move the ticket at a shift change. Cleared when an
+   * operator sets the owner or team by hand.
+   */
+  shiftOwned?: boolean;
+  /**
+   * The team the playbook planned for this ticket, kept when another team
+   * carries it outside that team's hours (Central Ops after 17:00).
+   */
+  plannedTeam?: ArbioTeam;
 }
 
 export interface GuestProgressState {
@@ -130,6 +156,25 @@ export interface OperationalEvent {
   description: string;
   /** Optional message posted by Guest Communication into the guest chat */
   teamMessage?: string;
+  /**
+   * Guest Communication person on shift at the event time (`ownerForTeamAt`),
+   * so a 16:45 message is not signed by the 07:00 to 15:00 shift.
+   */
+  teamMessageAuthor?: string;
+  /**
+   * Events that must be applied first. The data has no separate "technician
+   * came" step, so the S01 16:45 note is gated on the 11:40 offer and is
+   * labelled as conditional (`requiresNote`).
+   */
+  requiresEventIds?: string[];
+  /** Operator-facing reason shown while `requiresEventIds` are missing. */
+  requiresNote?: string;
+  /**
+   * HH:MM of the scripted guest message (SITUATIONS.md "What can still
+   * happen") this team message answers. The predefined UI releases the event
+   * only after that guest message; the live store does not enforce it.
+   */
+  answersGuestMessageAt?: string;
 }
 
 export interface PatternBlueprint {
@@ -141,6 +186,8 @@ export interface PatternBlueprint {
   initialTickets: ParallelTicket[];
   initialProgress: Omit<GuestProgressState, "reportedTime" | "lastUpdatedAt">;
   operationalEvents: OperationalEvent[];
+  /** Operator-only one-line summary of the plan (never guest copy). */
+  operatorSummary?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -236,6 +283,133 @@ const CENTRAL = {
 
 function staffFor(city: CaseCity | null): LocalStaff {
   return city ? LOCAL_STAFF[city] : UNKNOWN_CITY_STAFF;
+}
+
+// ---------------------------------------------------------------------------
+// Shift-aware owners (Saturday 28.11.2026 roster, data/people.json)
+// ---------------------------------------------------------------------------
+
+/**
+ * Saturday roster mirrored from data/people.json:
+ * - Guest Communication: Lena Hartmann 07:00 to 15:00 (80204b2637f39f058f9823c3,
+ *   de/en), Tomás Ribeiro 15:00 to 23:00 (ce9f5895823b3860b75d7bc8, en/pt/es),
+ *   Marek Nowak night phone 23:00 to 07:00, Fri to Sun (17f8847be6bf83c9f64c669a).
+ * - Central Ops: Felix Brandt Sat 09:00 to 17:00 (b98583a0916569eacd8924b7).
+ * - Property Management: on call all weekend (Berlin Sophie Wendt, Wien
+ *   Katharina Gruber).
+ * - Guest Experience: Priya Menon, Mon to Fri only.
+ */
+const ROSTER = {
+  gcEarly: { name: "Lena Hartmann", from: 7 * 60, to: 15 * 60 },
+  gcLate: { name: "Tomás Ribeiro", from: 15 * 60, to: 23 * 60 },
+  gcNight: { name: "Marek Nowak" },
+  centralOps: { name: "Felix Brandt", from: 9 * 60, to: 17 * 60 },
+} as const;
+
+export interface ShiftOwner {
+  /** Person who owns the work at that time. */
+  owner: string;
+  /** Team that carries the work at that time (can differ from the planned team). */
+  team: ArbioTeam;
+  /** False when the planned team is not on shift and another team carries it. */
+  onShift: boolean;
+  /** Operator-only note with the roster source; set when it matters. */
+  note?: string;
+}
+
+/** "HH:MM" -> minutes after midnight, or null when it is not a clock time. */
+function clockMinutes(hhmm: string): number | null {
+  const m = /^(\d{1,2}):(\d{2})/.exec(hhmm.trim());
+  if (!m) return null;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (h > 23 || min > 59) return null;
+  return h * 60 + min;
+}
+
+function normalizeCity(city: string | null | undefined): CaseCity | null {
+  if (!city) return null;
+  const lower = city.trim().toLowerCase();
+  if (lower === "berlin") return "Berlin";
+  if (lower === "wien" || lower === "vienna") return "Wien";
+  return null;
+}
+
+/**
+ * Who owns a team's work at a Berlin HH:MM on the Saturday roster. Pure and
+ * data-import free (facts mirrored above). Used by the live store for ticket
+ * owners and by the predefined case for the team speaker of events.
+ * - Guest Communication: Lena 07:00 to 15:00, Tomás 15:00 to 23:00, Marek
+ *   23:00 to 07:00 (night phone).
+ * - Central Ops: Felix 09:00 to 17:00; outside these hours Guest
+ *   Communication (person on shift) carries the availability check, and the
+ *   note says so.
+ * - Property Management: the city's person on call (no hours in the data).
+ * - Guest Experience: Priya Menon, Mon to Fri only (`onShift: false`).
+ * An unreadable time falls back to the day roster.
+ */
+export function ownerForTeamAt(
+  team: ArbioTeam,
+  city: CaseCity | string | null | undefined,
+  hhmm: string
+): ShiftOwner {
+  const minutes = clockMinutes(hhmm);
+  const gcOwner = (): ShiftOwner => {
+    if (minutes === null || (minutes >= ROSTER.gcEarly.from && minutes < ROSTER.gcEarly.to)) {
+      return { owner: ROSTER.gcEarly.name, team: "Guest Communication", onShift: true };
+    }
+    if (minutes >= ROSTER.gcLate.from && minutes < ROSTER.gcLate.to) {
+      return {
+        owner: ROSTER.gcLate.name,
+        team: "Guest Communication",
+        onShift: true,
+        note: "Late shift 15:00 to 23:00 (people.json): Tomás Ribeiro speaks en, pt, es, no German.",
+      };
+    }
+    return {
+      owner: ROSTER.gcNight.name,
+      team: "Guest Communication",
+      onShift: true,
+      note: "Night phone 23:00 to 07:00, Fri to Sun (people.json): one person on call by phone, messages wait until 07:00.",
+    };
+  };
+
+  switch (team) {
+    case "Guest Communication":
+      return gcOwner();
+    case "Central Ops": {
+      if (
+        minutes === null ||
+        (minutes >= ROSTER.centralOps.from && minutes < ROSTER.centralOps.to)
+      ) {
+        return { owner: ROSTER.centralOps.name, team: "Central Ops", onShift: true };
+      }
+      const gc = gcOwner();
+      return {
+        owner: gc.owner,
+        team: "Guest Communication",
+        onShift: false,
+        note: `Central Ops (Felix Brandt) works Sat 09:00 to 17:00 and no other Central Ops person is named in people.json. Outside these hours Guest Communication (${gc.owner}) carries the availability check.`,
+      };
+    }
+    case "Property Management": {
+      const staff = staffFor(normalizeCity(city));
+      return {
+        owner: staff.pmOnCall,
+        team: "Property Management",
+        onShift: true,
+        note: staff.pmOnCallNote,
+      };
+    }
+    case "Guest Experience":
+    default:
+      return {
+        owner: CENTRAL.guestExperience,
+        team: "Guest Experience",
+        onShift: false,
+        note: "Guest Experience works Mon to Fri only (people.json). On the weekend Guest Communication decides within its limits; above them the decision waits until Monday.",
+      };
+  }
 }
 
 const COMPENSATION_RULE = "HOW_WE_WORK Rules that hold for most cases (Compensation)";
@@ -412,11 +586,64 @@ export const PLAYBOOK_DIRECTORY = {
 // ---------------------------------------------------------------------------
 
 /**
+ * Words that contain a safety keyword but are not a danger report: a beeping
+ * smoke detector (S06, HOW_WE_WORK 7), fire safety notes, and the "no
+ * danger" answer of the building emergency check.
+ */
+const SAFETY_NOISE_RE =
+  /\b(smoke|fire)[\s-]+(detectors?|alarms?|extinguishers?|safety|blankets?|exits?|brigade)\b|\brauchmelder\w*|\bno (immediate )?danger\b|\bnobody is in danger\b|\bkeine (akute )?gefahr\b|\bniemand ist in gefahr\b/giu;
+/** The guest says someone is in danger (wizard answer "Yes, immediate danger"). */
+const DANGER_PHRASE_RE = /\b(immediate danger|in danger|akute gefahr|in gefahr)\b/iu;
+/** HOW_WE_WORK 6 (cannot get in): urgent, but not the section 11 emergency plan. */
+const ACCESS_SAFETY_KEYWORDS: readonly string[] = [
+  "locked out",
+  "cannot get in",
+  "can't get in",
+  "can not get in",
+  "door does not open",
+  "door doesn't open",
+  "ausgesperrt",
+  "komme nicht rein",
+  "kommen nicht rein",
+  "eingesperrt",
+];
+/** Police alone (a noise complaint, S10) is urgent but not a danger plan. */
+const POLICE_KEYWORDS: readonly string[] = ["police", "polizei"];
+
+export type SafetySignal = "danger" | "access" | "other";
+
+/**
+ * Safety signal in GUEST text (never pass assistant replies: they ask "is
+ * anyone in danger"). Uses the chat guard of lib/keyword-match.ts
+ * (`classifyGuardReason` = SAFETY_KEYWORDS plus the gas co-occurrence check):
+ * - "danger": gas smell, smoke, fire, sparks, electric shock, carbon
+ *   monoxide, injury, leaks and water from the ceiling, "immediate danger".
+ *   Gets the HOW_WE_WORK 11 emergency plan.
+ * - "access": locked out (HOW_WE_WORK 6). Urgent, no section 11 plan.
+ * - "other": police only. Urgent, no plan change.
+ */
+export function detectSafetySignal(text: string): SafetySignal | null {
+  if (!text || !text.trim()) return null;
+  const cleaned = normalizeForMatch(text).replace(SAFETY_NOISE_RE, " ");
+  if (DANGER_PHRASE_RE.test(cleaned)) return "danger";
+  if (classifyGuardReason(cleaned) !== "safety") return null;
+  let rest = cleaned;
+  for (const kw of [...ACCESS_SAFETY_KEYWORDS, ...POLICE_KEYWORDS]) {
+    rest = rest.replace(new RegExp(keywordToRegExp(kw).source, "gu"), " ");
+  }
+  if (classifyGuardReason(rest) === "safety") return "danger";
+  if (containsAnyKeyword(cleaned, ACCESS_SAFETY_KEYWORDS)) return "access";
+  return "other";
+}
+
+/**
  * Picks the playbook for a case. Order of precedence:
  * 1. Explicit mapping for the known situations S01 to S14.
- * 2. Keyword fallback for unknown case ids, with guards for topics that look
+ * 2. A danger signal (`detectSafetySignal`) gives the HOW_WE_WORK 11
+ *    emergency plan, before every other keyword.
+ * 3. Keyword fallback for unknown case ids, with guards for topics that look
  *    similar but need a different plan (noise, compensation for a past stay).
- * 3. `general_triage`, never a specific plan that might be wrong.
+ * 4. `general_triage`, never a specific plan that might be wrong.
  *
  * `unitName` is optional for backward compatibility; when it is given, the
  * heating plan is only chosen for flats that have their own boiler.
@@ -432,6 +659,9 @@ export function detectPatternForCase(
 
   const text = `${title} ${whatIsGoingOn}`.toLowerCase();
   const has = (...words: string[]) => words.some((w) => text.includes(w));
+
+  // Safety first: someone may be in danger (HOW_WE_WORK 11.1).
+  if (detectSafetySignal(text) === "danger") return "safety_emergency";
 
   // Guards first: these mention heating or the building but are not repairs.
   if (has("noise", "police", "polizei", "lärm", "party", "complaint from the building")) {
@@ -479,6 +709,20 @@ interface BlueprintContext {
   city: CaseCity | null;
   staff: LocalStaff;
   known: KnownSituation | undefined;
+  /** Lowercased title and description (what the guest reported). */
+  text: string;
+  /** First name of the Guest Communication person who writes the intro. */
+  speaker: string;
+}
+
+export interface BlueprintOptions {
+  /**
+   * First name of the Guest Communication person who signs the intro
+   * ("this is <speaker> from the Arbio team"). Use the shift person from
+   * `ownerForTeamAt("Guest Communication", city, hhmm)`; defaults to the
+   * early shift (Lena, 07:00 to 15:00), which covers the case snapshots.
+   */
+  speakerFirstName?: string;
 }
 
 export function createPatternBlueprint(
@@ -486,7 +730,8 @@ export function createPatternBlueprint(
   title: string,
   whatIsGoingOn: string,
   guestFirstName: string,
-  unitName: string
+  unitName: string,
+  options: BlueprintOptions = {}
 ): PatternBlueprint {
   const id = caseId.toUpperCase();
   const known = KNOWN_SITUATIONS[id];
@@ -499,6 +744,8 @@ export function createPatternBlueprint(
     city,
     staff: staffFor(city),
     known,
+    text: `${title} ${whatIsGoingOn}`.toLowerCase(),
+    speaker: options.speakerFirstName?.trim() || "Lena",
   };
 
   switch (patternId) {
@@ -512,6 +759,8 @@ export function createPatternBlueprint(
       return relocationBlueprint(ctx);
     case "appliance_or_fixture_issue":
       return applianceBlueprint(ctx);
+    case "safety_emergency":
+      return safetyBlueprint(ctx);
     default:
       return triageBlueprint(ctx);
   }
@@ -549,8 +798,8 @@ function heatingBlueprint(ctx: BlueprintContext): PatternBlueprint {
     : "";
 
   const humanIntroMessage = isS01
-    ? `Hi ${guestFirstName}, this is Lena from the Arbio team. I am very sorry the heating stopped again, especially with your little one in the apartment. Because the reset did not hold, I cannot fix the boiler remotely. A heating technician is being arranged, and our local on-call colleague is looking at what else we can do for the bedroom under the roof. You can follow each step on your status card below.`
-    : `Hi ${guestFirstName}, this is Lena from the Arbio team. I am sorry the heating is not working. Because I cannot fix the boiler remotely, a heating technician is being arranged and our local on-call colleague is looking at what we can do in the meantime. You can follow each step on your status card below.`;
+    ? `Hi ${guestFirstName}, this is ${ctx.speaker} from the Arbio team. Thank you for the details, and I am very sorry the heating stopped, especially with your little one in the apartment. I cannot fix the boiler remotely, so a heating technician is being arranged, and our local on-call colleague is looking at what else we can do for warmth. You can follow each step on your status card below.`
+    : `Hi ${guestFirstName}, this is ${ctx.speaker} from the Arbio team. I am sorry the heating is not working. Because I cannot fix the boiler remotely, a heating technician is being arranged and our local on-call colleague is looking at what we can do in the meantime. You can follow each step on your status card below.`;
 
   const initialTickets: ParallelTicket[] = [
     {
@@ -646,17 +895,25 @@ function heatingBlueprint(ctx: BlueprintContext): PatternBlueprint {
     },
   ];
 
+  // "Cause found" only when the cause is established: S01 (F.28 came back
+  // after the one reset), or a guest who reported F.28 / F.29, which the unit
+  // note explains ("Error F.28 = no ignition"). "The heating does not work"
+  // alone is not a cause.
+  const errorCodeReported = /\bf\.?\s?2[89]\b/i.test(ctx.text);
+  const causeKnown = isS01 || errorCodeReported;
+
   const initialProgress: PatternBlueprint["initialProgress"] = {
     patternId: "heating_unit_failure",
     patternLabel,
-    currentStep: 1,
+    currentStep: causeKnown ? 1 : 0,
     causeFoundTime: isS01 ? "TODAY 09:04" : undefined,
     nowCardEyebrow: "What you can do right now",
     nowCardBody: isLoft31
-      ? "The electric heater from the hallway cupboard can go into the room where you need warmth most. Our local on-call colleague is checking what else we can do for the bedroom under the roof."
+      ? "The electric heater from the hallway cupboard can go into the room where you need warmth most. Our local on-call colleague is checking what else we can do for warmth."
       : "Our local on-call colleague is checking what we can do for warmth until the repair.",
-    guestStatusLine:
-      "The heating unit needs a technician on site. Warmth and the repair are being worked on in parallel.",
+    guestStatusLine: causeKnown
+      ? "The heating unit needs a technician on site. Warmth and the repair are being worked on in parallel."
+      : "We are checking your heating with you. Warmth and the repair are being worked on in parallel.",
     guestActiveSteps: [
       {
         id: "gs-bridge",
@@ -692,6 +949,7 @@ function heatingBlueprint(ctx: BlueprintContext): PatternBlueprint {
           description:
             "Haustechnik Kowalczyk can come today at 16:00 with the weekend surcharge (180 EUR call out plus hours), or Monday at 08:00 at the normal rate. Booking today can go over 300 EUR, so the owner call comes first (Lindenhof property note, HOW_WE_WORK 7.5). The guest only hears the time.",
           teamMessage: `Hi ${guestFirstName}, a heating technician can come today at 16:00. We are confirming the visit now and will tell you as soon as it is booked. Nobody will enter the apartment without your go-ahead.`,
+          teamMessageAuthor: ownerForTeamAt("Guest Communication", "Berlin", "11:40").owner,
         },
         {
           id: "ev-s01-1210",
@@ -708,9 +966,15 @@ function heatingBlueprint(ctx: BlueprintContext): PatternBlueprint {
           timeShort: "16:45",
           kind: "plan_pivot",
           label: "16:45 · If the technician came: part only on Monday",
+          // SITUATIONS.md: "If the technician came today". The data has no
+          // separate "technician came" step, so this needs the 11:40 offer.
+          requiresEventIds: ["ev-s01-1140"],
+          requiresNote:
+            "Conditional: only if the technician came today. Apply the 11:40 technician offer first.",
           description:
             "Only if the technician came today (SITUATIONS.md: \"If the technician came today\"). Technician note: the ignition electrode is broken this time, the part arrives on Monday, no safe temporary fix. The repair is blocked until Monday. Central Ops checks availability in 10.3 order (no free Berlin unit tonight per reservations); Guest Communication holds before anything is said to the guest (10.4) and offers one option (10.5). Felix Brandt's shift ends at 17:00, so Guest Communication carries the search after that.",
           teamMessage: `Hi ${guestFirstName}, the technician has checked the boiler. A part is broken and only arrives on Monday, and there is no safe temporary fix. We do not want you to wait in the cold until then, so we are checking another place to stay for tonight right now. I will come back to you with one concrete option as soon as it is held for you.`,
+          teamMessageAuthor: ownerForTeamAt("Guest Communication", "Berlin", "16:45").owner,
         },
         {
           id: "ev-s01-1710",
@@ -718,9 +982,15 @@ function heatingBlueprint(ctx: BlueprintContext): PatternBlueprint {
           timeShort: "17:10",
           kind: "human_takeover",
           label: "17:10 · Guest asks to move or get money back",
+          // The guest's 17:10 message ("So we will be cold until Monday??")
+          // reacts to the 16:45 news.
+          requiresEventIds: ["ev-s01-1645"],
+          requiresNote: "Answers the guest's reaction to the 16:45 news. Apply 16:45 first.",
+          answersGuestMessageAt: "17:10",
           description:
             "Guest Communication answers: one held option or, if no flat is free, free cancellation of the unused nights (HOW_WE_WORK 10, What often goes wrong). Compensation after the fix or move: Guest Communication within its limits, above them Guest Experience on Monday.",
           teamMessage: `Hi ${guestFirstName}, I understand, and I am sorry. We are checking another place to stay for tonight and will offer you one concrete option as soon as it is held for you. If we cannot find a suitable place, you can cancel the remaining nights free of charge. We will also look at a fair compensation once you are warm again.`,
+          teamMessageAuthor: ownerForTeamAt("Guest Communication", "Berlin", "17:10").owner,
         },
       ]
     : [];
@@ -875,6 +1145,7 @@ function buildingBlueprint(ctx: BlueprintContext): PatternBlueprint {
           description:
             "Sophie Wendt on site: the boiler room in the basement is locked. A notice in the staircase says there is work on the central heating today (no end time on the notice). The end time comes from the forwarded HV Brandl email: 08:00 to about 16:00.",
           teamMessage: `Hi ${guestFirstName}, our colleague checked on site: there is maintenance work on the building's central heating today. The building management announced the work until about 16:00. We will keep following up and update you.`,
+          teamMessageAuthor: ownerForTeamAt("Guest Communication", "Berlin", "11:00").owner,
         },
         {
           id: "ev-bldg-1610",
@@ -882,9 +1153,11 @@ function buildingBlueprint(ctx: BlueprintContext): PatternBlueprint {
           timeShort: "16:10",
           kind: "plan_pivot",
           label: "16:10 · Guest reports new notice: heating only on Monday",
+          answersGuestMessageAt: "16:10",
           description:
             "Guest reports a new staircase notice: heating only back on Monday. She leaves tomorrow. Call the HV Brandl emergency line again (11.4, 11.5). Compensation only once the restore time is clear: Guest Communication within limits, above them Guest Experience on Monday.",
           teamMessage: `Hi ${guestFirstName}, thank you for telling us, and I am sorry. We are checking the new notice with the building management's emergency line now and will update you within 30 minutes. Once we know how long this lasts, we will look at a fair solution for the inconvenience.`,
+          teamMessageAuthor: ownerForTeamAt("Guest Communication", "Berlin", "16:10").owner,
         },
         {
           id: "ev-bldg-1630",
@@ -903,7 +1176,7 @@ function buildingBlueprint(ctx: BlueprintContext): PatternBlueprint {
     patternLabel,
     scope: "building",
     severity: ctx.known?.severity ?? "high",
-    humanIntroMessage: `Hi ${guestFirstName}, this is Lena from the Arbio team. Thank you for flagging the cold water and the radiators. This looks like the building's central system rather than just your apartment, so we cannot reset it from here. We are checking it with the building management and will update you at least every 30 minutes.`,
+    humanIntroMessage: `Hi ${guestFirstName}, this is ${ctx.speaker} from the Arbio team. Thank you for flagging the cold water. This looks like the building's central system rather than just your apartment, so we cannot reset it from here. We are checking it with the building management and will update you at least every 30 minutes.`,
     initialTickets,
     initialProgress,
     operationalEvents,
@@ -1007,6 +1280,7 @@ function connectivityBlueprint(ctx: BlueprintContext): PatternBlueprint {
           description:
             "The provider's status page shows a fiber outage in 12047 Berlin Neukölln, expected fix 13:00. Not a router fault.",
           teamMessage: `Hi ${guestFirstName}, we found the cause: your internet provider reports a fiber outage in your area, with an expected fix at 13:00. This is the provider's estimate, and we will keep watching it for you.`,
+          teamMessageAuthor: ownerForTeamAt("Guest Communication", "Berlin", "10:50").owner,
         },
         {
           id: "ev-wifi-1315",
@@ -1014,9 +1288,11 @@ function connectivityBlueprint(ctx: BlueprintContext): PatternBlueprint {
           timeShort: "13:15",
           kind: "resolution",
           label: "13:15 · Guest reports the internet is back",
+          answersGuestMessageAt: "13:15",
           description:
             "Guest writes that the internet is back. Ask for confirmation before closing; compensation within the limits follows (8.5).",
           teamMessage: `Hi ${guestFirstName}, thank you for letting us know it is back. Please tap Confirm resolved on your status card if everything works for you.`,
+          teamMessageAuthor: ownerForTeamAt("Guest Communication", "Berlin", "13:15").owner,
         },
       ]
     : [];
@@ -1027,8 +1303,8 @@ function connectivityBlueprint(ctx: BlueprintContext): PatternBlueprint {
     scope: "unit",
     severity: ctx.known?.severity ?? "high",
     humanIntroMessage: isS09
-      ? `Hi ${guestFirstName}, this is Lena from the Arbio team. I am sorry the connection dropped before your call, and that the router tip did not match your apartment. We are checking the line and a backup connection in parallel, and you can follow each step below.`
-      : `Hi ${guestFirstName}, this is Lena from the Arbio team. I am sorry the internet is not working. We are checking the line and a backup connection in parallel, and you can follow each step below.`,
+      ? `Hi ${guestFirstName}, this is ${ctx.speaker} from the Arbio team. I am sorry the connection dropped before your call. We are checking the line and a backup connection in parallel, and you can follow each step below.`
+      : `Hi ${guestFirstName}, this is ${ctx.speaker} from the Arbio team. I am sorry the internet is not working. We are checking the line and a backup connection in parallel, and you can follow each step below.`,
     initialTickets,
     initialProgress,
     operationalEvents,
@@ -1133,7 +1409,7 @@ function relocationBlueprint(ctx: BlueprintContext): PatternBlueprint {
     patternLabel,
     scope: "reservation",
     severity: ctx.known?.severity ?? "high",
-    humanIntroMessage: `Hi ${guestFirstName}, this is Lena from the Arbio team. Thank you for telling us right away, and I am sorry. I cannot solve this remotely, so our team is checking your apartment and another place to stay in parallel. We will only offer you an option once it is held for you. You can follow each update below.`,
+    humanIntroMessage: `Hi ${guestFirstName}, this is ${ctx.speaker} from the Arbio team. Thank you for telling us right away, and I am sorry. I cannot solve this remotely, so our team is checking your apartment and another place to stay in parallel. We will only offer you an option once it is held for you. You can follow each update below.`,
     initialTickets,
     initialProgress: {
       patternId: "health_or_relocation",
@@ -1248,7 +1524,7 @@ function applianceBlueprint(ctx: BlueprintContext): PatternBlueprint {
     patternLabel,
     scope: "unit",
     severity: ctx.known?.severity ?? "high",
-    humanIntroMessage: `Hi ${guestFirstName}, this is Lena from the Arbio team. Thank you for the details. I have passed the repair to our local team, and I will come back to you with a confirmed time for any visit. Nobody will enter the apartment without your go-ahead.`,
+    humanIntroMessage: `Hi ${guestFirstName}, this is ${ctx.speaker} from the Arbio team. Thank you for the details. I have passed the repair to our local team, and I will come back to you with a confirmed time for any visit. Nobody will enter the apartment without your go-ahead.`,
     initialTickets,
     initialProgress: {
       patternId: "appliance_or_fixture_issue",
@@ -1274,6 +1550,168 @@ function applianceBlueprint(ctx: BlueprintContext): PatternBlueprint {
         {
           id: "gs-app-confirm",
           label: "Resolved and confirmed with you",
+          state: "upcoming",
+        },
+      ],
+      awaitingGuestConfirmation: false,
+      updateCount: 1,
+    },
+    operationalEvents: [],
+  };
+}
+
+/**
+ * Emergency numbers from the house rules (data/properties.json
+ * houseRules.fireSafetyInstructions): Lindenhof "Call 112. Fire extinguisher
+ * on every landing of the front building." (prp-0efd576848a5), Kanalblick
+ * "Call 112. Emergency exits are marked green." (prp-2907a8a99479),
+ * Hofgarten Residenz "Fire brigade 122, ambulance 144, euro emergency 112."
+ * (prp-2a58d584daf5), Stadtbahnbogen "112" (prp-6ba760f356ae).
+ */
+function emergencyNumberNote(unitName: string): string {
+  const lower = unitName.toLowerCase();
+  if (lower.includes("hofgarten")) {
+    return "House rules (Hofgarten Residenz): fire brigade 122, ambulance 144, euro emergency 112.";
+  }
+  if (lower.includes("lindenhof")) {
+    return "House rules (Lindenhof): call 112. Fire extinguisher on every landing of the front building.";
+  }
+  if (lower.includes("kanalblick")) {
+    return "House rules (Kanalblick): call 112. Emergency exits are marked green.";
+  }
+  if (lower.includes("stadtbahn")) return "House rules (Stadtbahnbogen): 112.";
+  return "Emergency number 112 (house rules of every building in the data).";
+}
+
+/**
+ * Someone may be in danger (gas smell, smoke, fire, sparks, water from the
+ * ceiling). HOW_WE_WORK 11 is the only written emergency process, so the plan
+ * follows it step by step: danger first (11.1), building or only this flat
+ * (11.2), first message within 5 minutes (11.3), building management and
+ * updates at least every 30 minutes (11.4), call again after 15 minutes and
+ * the Property Management lead decides after 60 minutes (11.5), handover at
+ * the end of the night shift (11.6). No gas-specific advice: the data has
+ * none. City-based staff only.
+ */
+function safetyBlueprint(ctx: BlueprintContext): PatternBlueprint {
+  const { guestFirstName, unitName, staff } = ctx;
+  const patternLabel = "Emergency Plan";
+  const emergencyNote = emergencyNumberNote(unitName);
+  const isLindenhof = unitName.toLowerCase().includes("lindenhof");
+  // Knowledge "Lindenhof: heating and hot water" and building notes.
+  const buildingFact = isLindenhof
+    ? " Lindenhof: the front building (flats 11 and 21) has central gas heating run by HV Brandl (emergency line, weekend: 030 23125 299); in the back building (flats 02 and 31) every flat has its own gas boiler (Lindenhof: heating and hot water)."
+    : "";
+
+  const initialTickets: ParallelTicket[] = [
+    {
+      id: "tkt-safety-danger",
+      track: "bridge",
+      team: "Guest Communication",
+      owner: CENTRAL.guestCommunication,
+      title: "Ask whether anyone is in danger",
+      detail: `Guest Communication first asks whether anyone is in danger. If yes, the guest calls the emergency services and Guest Communication calls the Property Management lead on duty (11.1). ${emergencyNote}`,
+      status: "in_progress",
+      dueLabel: "AT ONCE",
+      rule: "HOW_WE_WORK 11.1",
+      internalNote: CENTRAL.guestCommunicationNote,
+      guestMilestoneEffect: "Checking that everyone is safe",
+      guestAction: "If anyone is in danger, call 112 now.",
+    },
+    {
+      id: "tkt-safety-pm-lead",
+      track: "repair",
+      team: "Property Management",
+      owner: staff.pmOnCall,
+      title: "Call the Property Management lead on duty",
+      detail:
+        "If anyone is in danger, Guest Communication calls the Property Management lead on duty (11.1). No plan within 60 minutes: the Property Management lead decides about spending money or a move (11.5). Nobody from Arbio or the cleaning partner touches heating, hot water, the lift or the building's wiring (HOW_WE_WORK 11, What often goes wrong).",
+      status: "in_progress",
+      dueLabel: "AT ONCE",
+      rule: "HOW_WE_WORK 11.1, 11.5",
+      internalNote: staff.pmOnCallNote,
+      guestMilestoneEffect: "Local on-call colleague informed",
+    },
+    {
+      id: "tkt-safety-scope",
+      track: "internal",
+      guestVisible: false,
+      team: "Guest Communication",
+      owner: CENTRAL.guestCommunication,
+      title: "Building or only this flat",
+      detail: `Within a few minutes work out whether it is the building (neighbours affected, water from the ceiling, lift, house door) or only this flat. Only this flat goes the normal repair way (template 7) (11.2).${buildingFact}`,
+      status: "in_progress",
+      dueLabel: "FEW MINUTES",
+      rule: "HOW_WE_WORK 11.2",
+      guestMilestoneEffect: "Internal check (hidden from guest)",
+    },
+    {
+      id: "tkt-safety-building-mgmt",
+      track: "internal",
+      guestVisible: false,
+      team: "Guest Communication",
+      owner: CENTRAL.guestCommunication,
+      title: "Call the building management emergency line",
+      detail:
+        "If it is the building: call the emergency line of the building management and log every call (11.4). No answer or no plan within 15 minutes: call again. No plan within 60 minutes: the Property Management lead decides about spending money or a move (11.5).",
+      status: "queued",
+      dueLabel: "IF BUILDING",
+      rule: "HOW_WE_WORK 11.4, 11.5",
+      internalNote: `The contact details of the building management are often missing (HOW_WE_WORK 11, What often goes wrong).${buildingFact}`,
+      guestMilestoneEffect: "Internal follow-up only (hidden from guest)",
+    },
+    {
+      id: "tkt-safety-updates",
+      track: "comms",
+      guestVisible: false,
+      team: "Guest Communication",
+      owner: CENTRAL.guestCommunication,
+      title: "First message within 5 minutes, updates at least every 30 minutes",
+      detail:
+        "Open a case and send the guest a first message within 5 minutes saying what happens next (11.3). Help where possible, log every call and update the guest at least every 30 minutes (11.4). At the end of the night shift mark the case as solved, contained or open and hand it over; in the morning the local team confirms that it owns the case (11.6).",
+      status: "in_progress",
+      dueLabel: "WITHIN 5 MIN",
+      dueOffsetMin: 5,
+      rule: "HOW_WE_WORK 11.3, 11.4, 11.6",
+      internalNote: CENTRAL.guestCommunicationNote,
+      guestMilestoneEffect: "Updates at least every 30 minutes",
+    },
+  ];
+
+  return {
+    patternId: "safety_emergency",
+    patternLabel,
+    scope: "unit",
+    severity: "urgent",
+    humanIntroMessage: `Hi ${guestFirstName}, this is the Arbio team. If anyone is in danger, please call 112 now. We have your message as urgent and will update you here at least every 30 minutes.`,
+    operatorSummary:
+      "Safety report (HOW_WE_WORK 11): danger check and emergency services first, Property Management lead on duty (11.1), building or only this flat (11.2), first message within 5 minutes (11.3), updates at least every 30 minutes (11.4).",
+    initialTickets,
+    initialProgress: {
+      patternId: "safety_emergency",
+      patternLabel,
+      currentStep: 0,
+      nowCardEyebrow: "What you can do right now",
+      nowCardBody:
+        "If anyone is in danger, call 112 now. Our team has your message as urgent and will update you here.",
+      guestStatusLine:
+        "Your message is with our team as urgent. We will update you here at least every 30 minutes.",
+      guestActiveSteps: [
+        {
+          id: "gs-safety-danger",
+          label: "Checking that everyone is safe",
+          state: "active",
+          timeWindow: "CHECKING NOW",
+        },
+        {
+          id: "gs-safety-local",
+          label: "Local on-call colleague informed",
+          state: "active",
+          timeWindow: "CHECKING NOW",
+        },
+        {
+          id: "gs-safety-confirm",
+          label: "Safe again and confirmed with you",
           state: "upcoming",
         },
       ],
@@ -1326,7 +1764,7 @@ function triageBlueprint(ctx: BlueprintContext): PatternBlueprint {
     patternLabel,
     scope: "reservation",
     severity: known?.severity ?? "medium",
-    humanIntroMessage: `Hi ${guestFirstName}, this is Lena from the Arbio team. Thank you for your message. I have passed it to the right team and will come back to you with a clear next step. You can follow the status below.`,
+    humanIntroMessage: `Hi ${guestFirstName}, this is ${ctx.speaker} from the Arbio team. Thank you for your message. I have passed it to the right team and will come back to you with a clear next step. You can follow the status below.`,
     initialTickets,
     initialProgress: {
       patternId: "general_triage",

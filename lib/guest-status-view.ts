@@ -59,6 +59,12 @@ export interface GuestStatusView {
   actions: GuestActionButton[];
   /** Night hint from data/people.json (Guest Communication team availability). */
   nightNote?: string;
+  /**
+   * True for a safety emergency (gas smell, smoke, fire, water from the
+   * ceiling; pattern `safety_emergency`, HOW_WE_WORK 11). The card shows the
+   * emergency flow and "call 112 if anyone is in danger" first.
+   */
+  safety?: boolean;
   stickyText: string;
   /** Operator-only flags surfaced in /company so the team sees delays */
   isLate: boolean;
@@ -87,6 +93,9 @@ export interface GuestViewCaseInput {
  * Guest Communication roster), never the server or browser time zone.
  */
 const GUEST_TIME_ZONE = "Europe/Berlin";
+
+/** HOW_WE_WORK 11.1; 112 is in the fire safety rules of every building (properties.json). */
+const SAFETY_RIGHT_NOW = "If anyone is in danger, call 112 now.";
 
 function formatClockHHMM(ms: number): string {
   try {
@@ -154,6 +163,7 @@ function isTicketGuestVisible(ticket: GuestViewTicket): boolean {
 }
 
 interface DomainLabels {
+  safety?: boolean;
   step3Label: string;
   step4Label: string;
   activeBadge: string;
@@ -167,6 +177,18 @@ function resolveDomainLabels(
   patternLabel = ""
 ): DomainLabels {
   const lower = patternLabel.toLowerCase();
+  // Safety first: a gas smell in a wifi session must not keep the wifi labels.
+  if (patternId === "safety_emergency" || (!patternId && lower.includes("emergency plan"))) {
+    return {
+      safety: true,
+      step3Label: "Help on the way",
+      step4Label: "Safe again",
+      activeBadge: "Urgent",
+      tonightHeadline: "If anyone is in danger, call 112 now. Our team is on it.",
+      fixedHeadline: "Our team reports that everything is safe again.",
+      confirmYesLabel: "Yes, all safe",
+    };
+  }
   if (
     patternId === "heating_unit_failure" ||
     patternId === "building_utility_outage" ||
@@ -176,7 +198,7 @@ function resolveDomainLabels(
     return {
       step3Label: "Help on the way",
       step4Label: "Heating repaired",
-      activeBadge: "Help on the way",
+      activeBadge: "On the way",
       tonightHeadline: "We are working on your heating.",
       fixedHeadline: "Our team reports your heating works again.",
       confirmYesLabel: "Yes, it's warm",
@@ -188,9 +210,9 @@ function resolveDomainLabels(
     lower.includes("wi-fi")
   ) {
     return {
-      step3Label: "Connection on the way",
+      step3Label: "Help on the way",
       step4Label: "Wi-Fi restored",
-      activeBadge: "Help on the way",
+      activeBadge: "On the way",
       tonightHeadline: "We are working on your connection.",
       fixedHeadline: "Our team reports your Wi-Fi works again.",
       confirmYesLabel: "Yes, it works",
@@ -204,7 +226,7 @@ function resolveDomainLabels(
     return {
       step3Label: "Help on the way",
       step4Label: "Repair done",
-      activeBadge: "Help on the way",
+      activeBadge: "On the way",
       tonightHeadline: "We are arranging the repair.",
       fixedHeadline: "Our team reports the repair is done.",
       confirmYesLabel: "Yes, it works",
@@ -214,7 +236,7 @@ function resolveDomainLabels(
     return {
       step3Label: "Help on the way",
       step4Label: "Access restored",
-      activeBadge: "Help on the way",
+      activeBadge: "On the way",
       tonightHeadline: "We are working on your access.",
       fixedHeadline: "Our team reports your door access works again.",
       confirmYesLabel: "Yes, I'm inside",
@@ -223,7 +245,7 @@ function resolveDomainLabels(
   return {
     step3Label: "Help on the way",
     step4Label: "Issue resolved",
-    activeBadge: "Help on the way",
+    activeBadge: "On the way",
     tonightHeadline: "We are taking care of your request.",
     fixedHeadline: "Our team reports this is resolved.",
     confirmYesLabel: "Yes, all good",
@@ -263,11 +285,17 @@ export function toGuestStatusView(
   const isUpdateOverdue =
     !input.guestConfirmedAt && !input.repairedAt && nextUpdateTargetMs <= nowMs;
   const nextUpdateClock = formatClockHHMM(nextUpdateTargetMs);
+  // A safety emergency follows HOW_WE_WORK 11 ("at night or on a weekend"),
+  // so its 30 minute cadence also holds at night while the night phone is
+  // staffed (people.json, Fri to Sun nights).
+  const isSafety = Boolean(domain.safety);
+  const cadenceHoldsNow = isSafety
+    ? !isNightShift(nowMs) || isNightLineStaffed(nowMs)
+    : !isNightShift(nowMs) && !isNightShift(nextUpdateTargetMs);
   const showUpdateClock =
-    input.patternId === "building_utility_outage" &&
+    (input.patternId === "building_utility_outage" || isSafety) &&
     !isUpdateOverdue &&
-    !isNightShift(nowMs) &&
-    !isNightShift(nextUpdateTargetMs);
+    cadenceHoldsNow;
   const nextUpdateLabel = showUpdateClock ? `NEXT UPDATE ${nextUpdateClock}` : "UPDATES HERE";
   const nextUpdateProse = showUpdateClock ? `by ${nextUpdateClock}` : "here";
 
@@ -374,15 +402,19 @@ export function toGuestStatusView(
   if (!input.dispatchApproved) {
     return {
       step: 2,
-      badge: { text: "Team notified", tone: "active" },
+      badge: { text: isSafety ? "Urgent" : "Team notified", tone: "active" },
       nextUpdateLabel,
       headline:
         input.outcomeHeadline ||
-        (showUpdateClock
-          ? `We are on it. You will hear from us ${nextUpdateProse}.`
-          : "We are on it. We will update you here."),
-      subline:
-        "Our team has your request and will share the next step as soon as it is confirmed.",
+        (isSafety
+          ? "If anyone is in danger, call 112 now."
+          : showUpdateClock
+            ? `We are on it. You will hear from us ${nextUpdateProse}.`
+            : "We are on it. We will update you here."),
+      subline: isSafety
+        ? `Our team has your message as urgent. You will hear from us ${nextUpdateProse}.`
+        : "Our team has your request and will share the next step as soon as it is confirmed.",
+      rightNow: isSafety ? SAFETY_RIGHT_NOW : undefined,
       timeline: [
         { label: "Reported", state: "done", right: reportedClock },
         causeRow("active"),
@@ -392,7 +424,12 @@ export function toGuestStatusView(
       ],
       actions: activeStepActions,
       nightNote,
-      stickyText: showUpdateClock ? `Team notified · update ${nextUpdateProse}` : "Team notified · updates here",
+      safety: isSafety || undefined,
+      stickyText: isSafety
+        ? "Urgent · call 112 if anyone is in danger"
+        : showUpdateClock
+          ? `Team notified · update ${nextUpdateProse}`
+          : "Team notified · updates here",
       isLate: false,
       isUpdateOverdue,
     };
@@ -432,7 +469,10 @@ export function toGuestStatusView(
     input.customSubline?.trim() || [bridgeSentence, repairSentence].filter(Boolean).join(" ").trim();
 
   const rightNowTicket = visibleTickets.find((t) => Boolean(t.guestAction) && t.status !== "done");
-  const rightNow = input.customRightNow?.trim() || rightNowTicket?.guestAction;
+  const rightNow =
+    input.customRightNow?.trim() ||
+    rightNowTicket?.guestAction ||
+    (isSafety ? SAFETY_RIGHT_NOW : undefined);
 
   // Plan B only once it is held (done) and Guest Communication approved its text.
   const planB =
@@ -467,6 +507,7 @@ export function toGuestStatusView(
     planB,
     actions: activeStepActions,
     nightNote,
+    safety: isSafety || undefined,
     stickyText: showUpdateClock
       ? `${domain.activeBadge} · update ${nextUpdateClock}`
       : `${domain.activeBadge} · updates here`,
@@ -492,8 +533,14 @@ export function fromLegacyProgressState(
   _nowMs: number = Date.now()
 ): GuestStatusView {
   const domain = resolveDomainLabels(progress.patternId, progress.patternLabel);
-  const causeFound = progress.currentStep >= 1;
-  const causeRight = progress.causeFoundTime ?? (causeFound ? progress.reportedTime : "BEING CHECKED");
+  // "Cause found" is done only when a cause time was recorded (the playbook
+  // or an event established it). Moving to step 2 or later alone (dispatch,
+  // a triage plan) does not mean a cause is known, so no time is invented.
+  const causeFound = Boolean(progress.causeFoundTime);
+  const causeRight = progress.causeFoundTime ?? "BEING CHECKED";
+  const closedCauseRow: GuestTimelineRow = causeFound
+    ? { label: "Cause found", state: "done", right: causeRight }
+    : { label: "Cause found", state: "done", right: "" };
 
   if (progress.currentStep >= 4) {
     return {
@@ -504,7 +551,7 @@ export function fromLegacyProgressState(
       subline: "Thank you for confirming that everything works.",
       timeline: [
         { label: "Reported", state: "done", right: progress.reportedTime },
-        { label: "Cause found", state: "done", right: causeRight },
+        closedCauseRow,
         { label: domain.step3Label, state: "done", right: progress.helpOnTheWayTime ?? "DONE" },
         { label: domain.step4Label, state: "done", right: progress.fixedTime ?? "DONE" },
         { label: "Confirmed by you", state: "done", right: progress.confirmedTime ?? "DONE" },
@@ -525,7 +572,7 @@ export function fromLegacyProgressState(
       subline: progress.guestStatusLine,
       timeline: [
         { label: "Reported", state: "done", right: progress.reportedTime },
-        { label: "Cause found", state: "done", right: causeRight },
+        closedCauseRow,
         { label: domain.step3Label, state: "done", right: progress.helpOnTheWayTime ?? "DONE" },
         { label: domain.step4Label, state: "done", right: progress.fixedTime ?? "DONE" },
         { label: "Confirmed by you", state: "active", right: "AWAITING YOU" },
@@ -562,6 +609,7 @@ export function fromLegacyProgressState(
       { label: "Request a call", kind: "primary", intent: "request_call" },
       { label: "Ask a question", kind: "secondary", intent: "ask" },
     ],
+    safety: domain.safety || undefined,
     stickyText: `${domain.activeBadge} · updates here`,
     isLate: false,
     isUpdateOverdue: false,

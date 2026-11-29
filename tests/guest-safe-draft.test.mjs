@@ -6,13 +6,28 @@ import ts from "typescript";
 
 const ROOT = process.cwd();
 
-async function loadTsModule(relativePath) {
-  const source = fs.readFileSync(path.join(ROOT, relativePath), "utf8");
+/**
+ * Transpiles a lib module and, recursively, its "@/lib/..." imports (for
+ * example lib/playbooks.ts -> lib/keyword-match.ts) into data: URLs.
+ * Type-only imports are erased by the transpiler.
+ */
+const moduleUrlCache = new Map();
+function tsModuleUrl(relativePath) {
+  if (moduleUrlCache.has(relativePath)) return moduleUrlCache.get(relativePath);
+  let source = fs.readFileSync(path.join(ROOT, relativePath), "utf8");
+  source = source.replace(/from\s+["']@\/lib\/([^"']+)["']/g, (_m, sub) => {
+    return `from "${tsModuleUrl(`lib/${sub}.ts`)}"`;
+  });
   const { outputText } = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   });
-  const encoded = Buffer.from(outputText, "utf8").toString("base64");
-  return import(`data:text/javascript;base64,${encoded}`);
+  const url = `data:text/javascript;base64,${Buffer.from(outputText, "utf8").toString("base64")}`;
+  moduleUrlCache.set(relativePath, url);
+  return url;
+}
+
+async function loadTsModule(relativePath) {
+  return import(tsModuleUrl(relativePath));
 }
 
 function readJson(name) {

@@ -102,18 +102,49 @@ interface ChatApiResponse {
   handoverSummary?: string;
   followUpQuestions?: DiagnosticQuestion[];
   provider?: "gemini" | "grounded-fallback";
+  /** Guest-friendly source labels (optional; preferred over `sources`). */
+  guestSources?: string[];
+  /** True when the reply is a danger / 112 reply (optional). */
+  safety?: boolean;
   error?: string;
 }
 
+/**
+ * Chat times use the clock of the apartment (Europe/Berlin), the same clock as the
+ * status card, whatever time zone the phone of the guest uses.
+ */
 function nowTimeLabel(): string {
   try {
     return new Intl.DateTimeFormat("en-GB", {
       hour: "2-digit",
       minute: "2-digit",
+      hour12: false,
+      timeZone: "Europe/Berlin",
     }).format(new Date());
   } catch {
     return "NOW";
   }
+}
+
+/** Assistant message from a chat API reply (sources, language, safety). */
+function assistantMessageFrom(
+  id: string,
+  data: ChatApiResponse
+): DemoChatMessage {
+  return {
+    id,
+    role: "assistant",
+    text: data.reply,
+    sources: data.sources,
+    guestSources: Array.isArray(data.guestSources)
+      ? data.guestSources
+      : undefined,
+    language: data.language === "de" || data.language === "en" ? data.language : undefined,
+    safety: data.safety === true ? true : undefined,
+    handover: data.handover,
+    wizardCompletedSummary: data.wizardCompletedSummary ?? null,
+    timestamp: nowTimeLabel(),
+  };
 }
 
 async function downscaleImageToDataUrl(file: File): Promise<PendingImage> {
@@ -187,15 +218,16 @@ function deriveHistoryEntry(
         : null
       : null;
 
-  const rawTitle =
-    liveStatus?.caseSnapshot?.patternLabel &&
-    (liveStatus.handedOver || liveStatus.dispatchApproved)
-      ? liveStatus.caseSnapshot.patternLabel
-      : firstUserMsg
-        ? firstUserMsg.length > 38
-          ? `${firstUserMsg.slice(0, 38)}...`
-          : firstUserMsg
-        : "New support request";
+  // The first guest message names the request. Internal plan names
+  // (patternLabel, e.g. a triage plan) are never shown to guests.
+  const firstLine = firstUserMsg?.replace(/\s+/g, " ").trim() ?? "";
+  const rawTitle = firstLine
+    ? firstLine.length > 38
+      ? `${firstLine.slice(0, 38).trimEnd()}...`
+      : firstLine
+    : liveStatus?.handedOver
+      ? "Support request"
+      : "New support request";
 
   const preview = guestView
     ? guestView.headline
@@ -379,6 +411,9 @@ export function DemoChatApp({
   >(undefined);
   const [pendingHandover, setPendingHandover] =
     useState<PendingHandoverPrompt | null>(null);
+  // HIDE on the question sheet: persisted with the session so a reload keeps
+  // it hidden. While hidden the composer stays available for free text.
+  const [questionsMinimized, setQuestionsMinimized] = useState(false);
   const [escalatingHandover, setEscalatingHandover] = useState(false);
 
   // 1. Hydrate session from localStorage on mount so reload preserves messages, status, Q&A sheet, and handover prompt
@@ -395,6 +430,7 @@ export function DemoChatApp({
           diagnosticConfidence?: number;
           diagnosticThreshold?: number;
           pendingHandover?: PendingHandoverPrompt | null;
+          questionsMinimized?: boolean;
         };
         if (Array.isArray(parsed.messages)) {
           setMessages(parsed.messages);
@@ -423,6 +459,9 @@ export function DemoChatApp({
         if (parsed.pendingHandover) {
           setPendingHandover(parsed.pendingHandover);
         }
+        if (parsed.questionsMinimized === true) {
+          setQuestionsMinimized(true);
+        }
       }
       window.localStorage.setItem("arbio:last-guest-session", sessionId);
     } catch {
@@ -446,6 +485,7 @@ export function DemoChatApp({
         diagnosticConfidence,
         diagnosticThreshold,
         pendingHandover,
+        questionsMinimized,
         updatedAt,
       };
       try {
@@ -491,6 +531,7 @@ export function DemoChatApp({
     diagnosticConfidence,
     diagnosticThreshold,
     pendingHandover,
+    questionsMinimized,
   ]);
 
   const activeDebugCase =
@@ -1059,6 +1100,7 @@ export function DemoChatApp({
     setWizardHistory([]);
     setWizardPendingOptionId(null);
     setActiveQuestions([]);
+    setQuestionsMinimized(false);
     setPendingHandover(null);
     setIsLoading(true);
 
@@ -1097,15 +1139,10 @@ export function DemoChatApp({
         throw new Error(data.error || "CHAT_REQUEST_FAILED");
       }
 
-      const assistantMsg: DemoChatMessage = {
-        id: `assistant-${Date.now()}`,
-        role: "assistant",
-        text: data.reply,
-        sources: data.sources,
-        handover: data.handover,
-        wizardCompletedSummary: data.wizardCompletedSummary ?? null,
-        timestamp: nowTimeLabel(),
-      };
+      const assistantMsg = assistantMessageFrom(
+        `assistant-${Date.now()}`,
+        data
+      );
 
       setMessages((prev) => [
         ...prev.map((m) =>
@@ -1151,6 +1188,8 @@ export function DemoChatApp({
 
       if (data.followUpQuestions && data.followUpQuestions.length > 0) {
         setActiveQuestions(data.followUpQuestions);
+        // New questions open the sheet again.
+        setQuestionsMinimized(false);
       } else {
         setActiveQuestions([]);
       }
@@ -1371,15 +1410,7 @@ export function DemoChatApp({
 
       setMessages((prev) => [
         ...prev,
-        {
-          id: `assistant-wiz-${Date.now()}`,
-          role: "assistant",
-          text: data.reply,
-          sources: data.sources,
-          handover: data.handover,
-          wizardCompletedSummary: data.wizardCompletedSummary ?? null,
-          timestamp: nowTimeLabel(),
-        },
+        assistantMessageFrom(`assistant-wiz-${Date.now()}`, data),
       ]);
       if (data.liveCase) {
         const lc = data.liveCase;
@@ -1786,7 +1817,7 @@ export function DemoChatApp({
             <button
               type="button"
               onClick={handleNewRequest}
-              className="min-h-11 shrink-0 rounded-[var(--radius-pill)] bg-bg-secondary px-3.5 font-mono text-label-s uppercase text-fg transition-colors duration-[var(--duration)] hover:bg-bg-soft"
+              className="min-h-11 shrink-0 rounded-[var(--radius-pill)] bg-bg-secondary px-3.5 font-mono text-label-s uppercase text-fg transition-colors duration-[var(--duration)] hover:bg-bg-soft lg:hidden"
             >
               + NEW REQUEST
             </button>
@@ -1910,12 +1941,20 @@ export function DemoChatApp({
             confidence={diagnosticConfidence}
             confidenceThreshold={diagnosticThreshold}
             disabled={isLoading}
+            minimized={questionsMinimized}
+            onMinimizedChange={setQuestionsMinimized}
             onSubmitAnswers={(formatted) =>
               void handleSubmitSheetAnswers(formatted)
             }
-            onDismiss={() => setActiveQuestions([])}
+            onDismiss={() => {
+              setActiveQuestions([]);
+              setQuestionsMinimized(false);
+            }}
           />
-        ) : (
+        ) : null}
+        {/* The composer is always there unless the open question sheet
+            takes its place (the sheet has its own free-text field). */}
+        {activeQuestions.length > 0 && !questionsMinimized ? null : (
           <Composer
             value={inputText}
             onChange={setInputText}

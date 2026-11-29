@@ -39,12 +39,22 @@ import {
   shouldReplanExistingCase,
 } from "@/lib/case-replanner";
 import {
+  accessCodeRequestReply,
   advanceWizard,
+  answerEquipmentQuestion,
   detectLanguage,
+  findWizardInHistory,
   getWizardOptionLabel,
+  isAccessCodeRequestOnly,
+  looksLikeProblemReport,
+  looksLikeQuestion,
   matchWizardForMessage,
+  toGuestSourceLabels,
+  wizardFreeTextReply,
+  wizardTitle,
   type WizardLanguage,
 } from "@/lib/demo-wizards";
+import { bestQuotableLine, isAcknowledgementOnly } from "@/lib/keyword-match";
 
 export const runtime = "nodejs";
 
@@ -358,6 +368,37 @@ function assessMessageSpecificity(
 }
 
 
+/** Equipment answer for the bound unit (lib/demo-wizards answerEquipmentQuestion). */
+function answerEquipmentForUnit(
+  message: string,
+  language: WizardLanguage,
+  unit: ResolvedUnit
+): GuardedReply | null {
+  return answerEquipmentQuestion(message, language, {
+    unitName: unit.profile.name,
+    equipment: unit.equipmentAndAmenities ?? [],
+    routerLocation: unit.profile.wifiDetails?.routerLocation ?? null,
+  });
+}
+
+/**
+ * The one line of a unit-scoped, guest-safe knowledge entry that clearly
+ * answers the question (lib/keyword-match bestQuotableLine), or null.
+ */
+function bestKnowledgeLine(
+  message: string,
+  unit: ResolvedUnit,
+  knowledge: KnowledgeEntry[]
+): { text: string; title: string } | null {
+  const entries = selectUnitScopedKnowledge(unit, knowledge)
+    .filter(isVerbatimGuestSafe)
+    .map((entry) => ({
+      title: entry.latestRevision.title,
+      body: entry.latestRevision.bodyMarkdown,
+    }));
+  return bestQuotableLine(message, entries);
+}
+
 function runGroundedFallback(
   message: string,
   language: WizardLanguage,
@@ -435,6 +476,12 @@ function runGroundedFallback(
     };
   }
 
+  // A plain code question without a lock-out ("What is the door code?")
+  // gets the neutral "no codes in this chat" handover (HOW_WE_WORK 6.1).
+  if (isAccessCodeRequestOnly(message)) {
+    return accessCodeRequestReply(language);
+  }
+
   // Door / access problems and code requests: never disclose codes to an
   // unverified chat; the team opens remotely or gives the backup code
   // after checking the booking (HOW_WE_WORK 6.1, 6.2).
@@ -457,6 +504,11 @@ function runGroundedFallback(
       handover: true,
     };
   }
+
+  // Equipment and amenity questions: answered from this unit's
+  // equipmentAndAmenities only, otherwise the team checks.
+  const equipmentAnswer = answerEquipmentForUnit(message, language, unit);
+  if (equipmentAnswer) return equipmentAnswer;
 
   // Wifi: give the network name only, never the password (HOW_WE_WORK 8.1:
   // the team re-sends name and password).
@@ -582,37 +634,17 @@ function runGroundedFallback(
     };
   }
 
-  // Generic keyword match, limited to this unit's knowledge entries that
-  // contain no access secret and no internal name, so they can be quoted.
-  // English only: the entries are written in English, and pasting a
-  // truncated English entry into a German reply reads badly, so German
-  // guests get the short handover instead.
-  const words = lower.split(/[^a-zäöüß0-9]+/).filter((w) => w.length >= 4);
-  if (!de && words.length > 0) {
-    let bestEntry: KnowledgeEntry | null = null;
-    let bestScore = 0;
-    for (const entry of selectUnitScopedKnowledge(unit, knowledge)) {
-      if (!isVerbatimGuestSafe(entry)) continue;
-      const haystack = `${entry.latestRevision.title} ${entry.latestRevision.bodyMarkdown}`.toLowerCase();
-      const score = words.reduce((acc, w) => acc + (haystack.includes(w) ? 1 : 0), 0);
-      if (score > bestScore) {
-        bestScore = score;
-        bestEntry = entry;
-      }
-    }
-    if (bestEntry && bestScore >= 2) {
-      const cleanSummary = bestEntry.latestRevision.bodyMarkdown
-        .replace(/^#+\s*/gm, "")
-        .replace(/\*\*/g, "")
-        .trim()
-        .slice(0, 360);
-      return {
-        reply: de
-          ? `Hier sind die passenden Infos aus unserem Eintrag "${bestEntry.latestRevision.title}": ${cleanSummary}`
-          : `Here is the relevant information from our entry "${bestEntry.latestRevision.title}": ${cleanSummary}`,
-        sources: [bestEntry.latestRevision.title],
-        handover: false,
-      };
+  // Generic match against this unit's knowledge entries that contain no
+  // access secret and no internal name. Only a complete, short line of an
+  // entry is quoted (never a cut excerpt), and only when it is clearly about
+  // the question: its own label ("Gate:", "Quiet hours:") names a content
+  // word of the question, or it contains at least two of them. Stopwords
+  // ("there", "apartment", ...) never count. English only: the entries are
+  // written in English, so German guests get the short handover instead.
+  if (!de) {
+    const line = bestKnowledgeLine(message, unit, knowledge);
+    if (line) {
+      return { reply: line.text, sources: [line.title], handover: false };
     }
   }
 
@@ -807,6 +839,83 @@ function recordTurn(params: {
   }
 }
 
+/**
+ * `safety: true` for danger replies (112 first, HOW_WE_WORK 11.1), so the
+ * guest UI can show them as a safety message: a reply that cites
+ * HOW_WE_WORK 11.1, or any reply to a message with a danger signal.
+ */
+function safetyField(sources: string[], message: string): { safety?: true } {
+  return sources.includes("HOW_WE_WORK 11.1") || (message !== "" && DANGER_SIGNAL_RE.test(message))
+    ? { safety: true }
+    : {};
+}
+
+/** True when a verified assistant/team line already carried the handover sentence. */
+function historyHasHandover(history: ChatHistoryItem[]): boolean {
+  return history.some(
+    (m) =>
+      m.role !== "user" &&
+      (m.text.includes(ARBIO_HANDOVER_EN) ||
+        m.text.includes(ARBIO_HANDOVER_DE) ||
+        /passed this (on )?to our team|an unser team weitergegeben/i.test(m.text))
+  );
+}
+
+/**
+ * Replies that are decided before the replanner, the wizards and the model:
+ * - thanks / acknowledgements: a short neutral reply, never a new handover
+ *   (after a handover the team already has the case);
+ * - a plain access code question: the neutral "no codes in this chat"
+ *   handover, not the lock-out wording;
+ * - an equipment question: answered from the unit's equipmentAndAmenities;
+ * - an English question that one whole guest-safe knowledge line answers.
+ * Danger signals never take this path (they keep 112 first).
+ */
+function directGuestReply(
+  message: string,
+  language: WizardLanguage,
+  unit: ResolvedUnit,
+  history: ChatHistoryItem[],
+  existingCase: LiveCaseState | null,
+  knowledge: KnowledgeEntry[]
+): GuardedReply | null {
+  if (DANGER_SIGNAL_RE.test(message)) return null;
+  const de = language === "de";
+  if (isAcknowledgementOnly(message)) {
+    const handedOver =
+      Boolean(existingCase?.handover && !existingCase.resolved) || historyHasHandover(history);
+    return {
+      reply: handedOver
+        ? de
+          ? "Danke für deine Geduld. Unser Team hat deine Nachricht und meldet sich hier bei dir."
+          : "Thank you for your patience. Our team has your message and will get back to you here."
+        : de
+          ? "Gern. Sag mir Bescheid, wenn ich dir noch bei etwas helfen kann."
+          : "You are welcome. Let me know if there is anything else I can help with.",
+      sources: [SRC_AUTO_REPLY],
+      handover: false,
+    };
+  }
+  if (isAccessCodeRequestOnly(message)) {
+    return accessCodeRequestReply(language);
+  }
+  const equipment = answerEquipmentForUnit(message, language, unit);
+  if (equipment) return equipment;
+  // A plain question that one whole line of a guest-safe entry answers
+  // ("Where is the gate?"), also inside a case the team already handles.
+  if (
+    !de &&
+    message.length <= 120 &&
+    looksLikeQuestion(message) &&
+    !looksLikeProblemReport(message) &&
+    !matchWizardForMessage(message, language)
+  ) {
+    const line = bestKnowledgeLine(message, unit, knowledge);
+    if (line) return { reply: line.text, sources: [line.title], handover: false };
+  }
+  return null;
+}
+
 const DANGER_SIGNAL_RE =
   /(gas smell|smell gas|smells of gas|gasgeruch|riecht nach gas|fire|feuer|brennt|smoke|rauch(?!melder)|water leak|wasserleck|flood|überschwemmung|injury|injured|verletzt|police|polizei|danger|gefahr)/i;
 
@@ -910,6 +1019,8 @@ export async function POST(request: Request) {
         reply: guarded.reply,
         language: wizardAnswer.language,
         sources: guarded.sources,
+        guestSources: toGuestSourceLabels(guarded.sources),
+        ...safetyField(guarded.sources, trimmedMessage),
         handover: guarded.handover,
         dispatchApproved: recorded.dispatchApproved,
         liveCase: recorded.liveCase,
@@ -929,6 +1040,48 @@ export async function POST(request: Request) {
     }
 
     const detectedLang = detectLanguage(trimmedMessage);
+    const existingCase = sessionId ? getLiveCase(sessionId) : null;
+
+    // 2a. Deterministic answers that need neither the replanner, a wizard
+    //     nor the model: thanks / acknowledgements (no new handover), plain
+    //     access code questions (neutral "no codes" handover) and equipment
+    //     questions answered from this unit's data.
+    if (trimmedMessage && !hasImage) {
+      const direct = directGuestReply(
+        trimmedMessage,
+        detectedLang,
+        sampleUnit,
+        messages,
+        existingCase,
+        loadAllAiEligibleKnowledge()
+      );
+      if (direct) {
+        const guarded = guardReply(direct, detectedLang);
+        const recorded = recordTurn({
+          sessionId,
+          unitName,
+          userText: trimmedMessage,
+          hasImage,
+          imageDataUrl,
+          result: guarded,
+        });
+        return NextResponse.json({
+          reply: guarded.reply,
+          language: detectedLang,
+          sources: guarded.sources,
+          guestSources: toGuestSourceLabels(guarded.sources),
+          ...safetyField(guarded.sources, trimmedMessage),
+          handover: guarded.handover,
+          dispatchApproved: recorded.dispatchApproved,
+          liveCase: recorded.liveCase,
+          wizard: null,
+          wizardCompletedSummary: null,
+          followUpQuestions: [],
+          askHandoverConfirmation: false,
+          provider: "grounded-fallback" as const,
+        });
+      }
+    }
 
     // 2. Follow-up in a case the team already handles: the deterministic
     //    replanner (lib/case-replanner.ts) updates status, due label and
@@ -936,7 +1089,6 @@ export async function POST(request: Request) {
     //    text it prepares is stored as a draft for team approval in
     //    /company and is never sent from here. The guest gets the guarded
     //    handover reply.
-    const existingCase = sessionId ? getLiveCase(sessionId) : null;
     if (
       sessionId &&
       existingCase &&
@@ -967,6 +1119,8 @@ export async function POST(request: Request) {
           reply: guarded.reply,
           language: detectedLang,
           sources: guarded.sources,
+          guestSources: toGuestSourceLabels(guarded.sources),
+          ...safetyField(guarded.sources, trimmedMessage),
           handover: guarded.handover,
           dispatchApproved: Boolean(updated?.dispatchApproved ?? existingCase.dispatchApproved),
           liveCase: toGuestSafeLiveCase(updated ?? existingCase),
@@ -994,6 +1148,56 @@ export async function POST(request: Request) {
     const specificity = assessMessageSpecificity(trimmedMessage, messages);
     if (trimmedMessage && specificity.confidence < WIZARD_CONFIDENCE_THRESHOLD) {
       const wizardMatch = matchWizardForMessage(trimmedMessage, detectedLang);
+
+      // 3a. Free text while a wizard is open, or the same topic again right
+      //     after it: never restart the same wizard. The guest's words are
+      //     kept in the case (recordTurn) and the team takes over.
+      const wizardContext = findWizardInHistory(messages);
+      const matchedId = wizardMatch?.wizard.wizardId ?? null;
+      const answeringOpenWizard =
+        wizardContext.activeWizardId !== null &&
+        (matchedId === wizardContext.activeWizardId ||
+          (matchedId === null && !looksLikeQuestion(trimmedMessage)));
+      // Stay requests are a menu of different requests, so asking for
+      // another one after an answered request may open it again.
+      const repeatingRecentWizard =
+        wizardContext.recentWizardId !== null &&
+        wizardContext.recentWizardId !== "stay_requests" &&
+        matchedId === wizardContext.recentWizardId;
+      if (answeringOpenWizard || repeatingRecentWizard) {
+        const wizardId = (answeringOpenWizard
+          ? wizardContext.activeWizardId
+          : wizardContext.recentWizardId) as string;
+        const guarded = guardReply(wizardFreeTextReply(wizardId, detectedLang), detectedLang);
+        const handoverSummary = guardHandoverSummary(
+          `${wizardTitle(wizardId) ?? "Wizard"}: guest wrote "${trimmedMessage.slice(0, 160)}"`
+        );
+        const recorded = recordTurn({
+          sessionId,
+          unitName,
+          userText: trimmedMessage,
+          hasImage,
+          imageDataUrl,
+          result: guarded,
+        });
+        return NextResponse.json({
+          reply: guarded.reply,
+          language: detectedLang,
+          sources: guarded.sources,
+          guestSources: toGuestSourceLabels(guarded.sources),
+          ...safetyField(guarded.sources, trimmedMessage),
+          handover: guarded.handover,
+          dispatchApproved: recorded.dispatchApproved,
+          liveCase: recorded.liveCase,
+          ...(handoverSummary ? { handoverSummary } : {}),
+          wizard: null,
+          wizardCompletedSummary: null,
+          followUpQuestions: [],
+          askHandoverConfirmation: false,
+          provider: "grounded-fallback" as const,
+        });
+      }
+
       if (wizardMatch) {
         // Log the opening turn so the first guest message shows up in /company.
         // Locked out and building emergencies notify the team right away
@@ -1021,6 +1225,8 @@ export async function POST(request: Request) {
           reply: opening.reply,
           language: detectedLang,
           sources: opening.sources,
+          guestSources: toGuestSourceLabels(opening.sources),
+          ...safetyField(opening.sources, trimmedMessage),
           handover: opening.handover,
           dispatchApproved: recorded.dispatchApproved,
           liveCase: recorded.liveCase,
@@ -1136,6 +1342,8 @@ export async function POST(request: Request) {
             reply: guarded.reply,
             language: answerLang,
             sources: guarded.sources,
+            guestSources: toGuestSourceLabels(guarded.sources),
+            ...safetyField(guarded.sources, trimmedMessage),
             handover: guarded.handover,
             dispatchApproved: recorded.dispatchApproved,
             liveCase: recorded.liveCase,
@@ -1189,6 +1397,8 @@ export async function POST(request: Request) {
       reply: fallback.reply,
       language: detectedLang,
       sources: fallback.sources,
+      guestSources: toGuestSourceLabels(fallback.sources),
+      ...safetyField(fallback.sources, trimmedMessage),
       handover: fallback.handover,
       dispatchApproved: recorded.dispatchApproved,
       liveCase: recorded.liveCase,

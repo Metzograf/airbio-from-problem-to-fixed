@@ -455,3 +455,117 @@ export function isGuestSafeFreeText(text: string): boolean {
 export function isConfirmedWindowLabel(text: string): boolean {
   return /^(Today|Tomorrow|Mon|Tue|Wed|Thu|Fri|Sat|Sun) ([01]\d|2[0-3]):[0-5]\d$/.test(text.trim());
 }
+
+// ---------------------------------------------------------------------------
+// Past times in guest drafts
+// ---------------------------------------------------------------------------
+
+/**
+ * Rule (FIX2 brief): a guest draft may only contain a clock time when that
+ * time is still in the future on the case clock. Live mode passes the real
+ * Berlin time (`nowHHMM()` in lib/live-demo-store.ts), predefined mode the
+ * simulated case time. A scenario event replayed at night ("a technician can
+ * come today at 16:00" at 23:40) must not reach the guest with a time that is
+ * already over.
+ *
+ * Only same-day times are compared. A time next to another day word
+ * ("Monday at 08:00", "tomorrow 09:00") counts as future, because the case
+ * clock has no date to compare it with.
+ */
+const SAME_DAY_WORD = /\b(today|tonight|heute|this (afternoon|evening|morning))\b/i;
+const OTHER_DAY_WORD =
+  /\b(tomorrow|morgen|monday|montag|tuesday|dienstag|wednesday|mittwoch|thursday|donnerstag|friday|freitag|saturday|samstag|sunday|sonntag|mon|tue|wed|thu|fri|sat|sun)\b/i;
+/** HH:MM (also HH.MM followed by "Uhr") and "HH Uhr". */
+const DRAFT_TIME_GLOBAL = /\b([01]?\d|2[0-3])(?::([0-5]\d)|\.([0-5]\d)(?=\s*uhr)|(?=\s*uhr\b))/gi;
+
+function toMinutes(hhmm: string): number | null {
+  const m = /^\s*([01]?\d|2[0-3])[:.]([0-5]\d)\s*$/.exec(hhmm);
+  return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+}
+
+/** True when `hhmm` (same day) is not after `nowHHMM`. Unreadable input counts as not past. */
+export function isClockTimePast(hhmm: string, nowHHMM: string): boolean {
+  const t = toMinutes(hhmm);
+  const now = toMinutes(nowHHMM);
+  if (t === null || now === null) return false;
+  return t <= now;
+}
+
+interface FoundTime {
+  hhmm: string;
+  past: boolean;
+}
+
+function timesIn(sentence: string, nowHHMM: string): FoundTime[] {
+  const found: FoundTime[] = [];
+  for (const m of sentence.matchAll(DRAFT_TIME_GLOBAL)) {
+    const hh = m[1].padStart(2, "0");
+    const mm = m[2] ?? m[3] ?? "00";
+    const hhmm = `${hh}:${mm}`;
+    const index = m.index ?? 0;
+    // The day word that belongs to this time sits right before or after it.
+    const around = sentence.slice(Math.max(0, index - 28), index + m[0].length + 14);
+    const otherDay = OTHER_DAY_WORD.test(around) && !SAME_DAY_WORD.test(around);
+    found.push({ hhmm, past: !otherDay && isClockTimePast(hhmm, nowHHMM) });
+  }
+  return found;
+}
+
+export interface PastTimeCheck {
+  /** The draft with every sentence that holds a past time replaced. */
+  text: string;
+  /** True when something was replaced. */
+  changed: boolean;
+  /** The past times that were taken out (HH:MM), for the operator hint. */
+  removedTimes: string[];
+}
+
+const GREETING_RE = /^((?:hi|hallo|hello|hey|liebe|lieber|dear)\s+[^,.!?]{1,40},\s*)/i;
+const GERMAN_HINT_RE = /\b(du|dir|dich|wir|und|ist|nicht|bitte|sobald)\b/i;
+
+/**
+ * Replaces each sentence of a guest draft that holds a past clock time with
+ * one neutral sentence ("we will share the time with you as soon as it is
+ * confirmed"), keeping a leading greeting. Sentences with future times or
+ * no time stay as they are. Sentence-level on purpose: cutting only the time
+ * out of "can come today at 16:00" leaves a broken or misleading sentence.
+ */
+export function stripPastTimes(text: string, nowHHMM: string): PastTimeCheck {
+  const source = text ?? "";
+  if (!source.trim() || toMinutes(nowHHMM) === null) {
+    return { text: source, changed: false, removedTimes: [] };
+  }
+  const german = GERMAN_HINT_RE.test(source);
+  const neutral = german
+    ? "wir sagen dir die Uhrzeit, sobald sie bestätigt ist."
+    : "we will share the time with you as soon as it is confirmed.";
+  const sentences = source.split(/(?<=[.?!])\s+/);
+  const removedTimes: string[] = [];
+  let neutralUsed = false;
+  const out: string[] = [];
+  for (const sentence of sentences) {
+    const past = timesIn(sentence, nowHHMM).filter((t) => t.past);
+    if (past.length === 0) {
+      out.push(sentence);
+      continue;
+    }
+    removedTimes.push(...past.map((t) => t.hhmm));
+    if (neutralUsed) continue;
+    neutralUsed = true;
+    const greeting = GREETING_RE.exec(sentence)?.[1] ?? "";
+    out.push(greeting ? `${greeting}${neutral}` : neutral.charAt(0).toUpperCase() + neutral.slice(1));
+  }
+  if (removedTimes.length === 0) return { text: source, changed: false, removedTimes };
+  return { text: out.join(" ").trim(), changed: true, removedTimes: [...new Set(removedTimes)] };
+}
+
+/**
+ * True when a progress or draft time window ("TODAY 16:00 · OFFERED",
+ * "16:00 · OFFERED", "TODAY ABOUT 16:00") names a same-day time that is not
+ * in the future. Windows for another day ("MON 08:00", "PART MON") are not past.
+ */
+export function isPastTimeWindow(label: string | undefined, nowHHMM: string): boolean {
+  if (!label) return false;
+  const times = timesIn(label, nowHHMM);
+  return times.length > 0 && times.some((t) => t.past);
+}

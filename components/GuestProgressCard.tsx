@@ -28,6 +28,11 @@ export interface GuestProgressCardProps {
   onAskQuestion?: () => void;
   onRequestCall?: () => void;
   compact?: boolean;
+  /**
+   * Hide the HIDE / DETAILS toggle of the card when a surrounding header
+   * (the guest status bar) already controls `collapsed`.
+   */
+  hideToggle?: boolean;
 }
 
 export function GuestProgressCard({
@@ -42,6 +47,7 @@ export function GuestProgressCard({
   onAskQuestion,
   onRequestCall,
   compact = false,
+  hideToggle = false,
 }: GuestProgressCardProps) {
   if (!view && progress) {
     return (
@@ -63,6 +69,7 @@ export function GuestProgressCard({
       onNotYet={onNotYet}
       onAskQuestion={onAskQuestion}
       onRequestCall={onRequestCall}
+      hideToggle={hideToggle}
     />
   );
 }
@@ -77,6 +84,7 @@ function StatusViewCard({
   onNotYet,
   onAskQuestion,
   onRequestCall,
+  hideToggle = false,
 }: Omit<GuestProgressCardProps, "view" | "progress" | "compact"> & {
   view: GuestStatusView | null;
 }) {
@@ -106,7 +114,7 @@ function StatusViewCard({
   if (!resolvedView) return null;
 
   const isDone = resolvedView.step === 5;
-  const canCollapse = !isDone;
+  const canCollapse = !isDone && !hideToggle;
   const showDetails = !isDone && !isCollapsed;
   // Never hide the Step 4 confirmation buttons (confirm / "Not yet") even when collapsed
   const showActions =
@@ -114,16 +122,30 @@ function StatusViewCard({
     resolvedView.actions.length > 0 &&
     (!isCollapsed || resolvedView.step === 4);
   const badgeTone = resolvedView.badge.tone;
+  const isSafety = Boolean(resolvedView.safety);
+  // Do not repeat the headline in the RIGHT NOW box (the safety flow can use
+  // the same 112 sentence for both).
+  const sameText = (x?: string, y?: string) =>
+    (x ?? "").replace(/[.\s]+$/g, "").toLowerCase() ===
+    (y ?? "").replace(/[.\s]+$/g, "").toLowerCase();
+  const rightNowText =
+    resolvedView.rightNow && !sameText(resolvedView.rightNow, resolvedView.headline)
+      ? resolvedView.rightNow
+      : undefined;
 
-  const badgeClasses =
-    badgeTone === "active"
+  const badgeClasses = isSafety
+    ? "bg-[var(--status-urgent-bg)] text-[var(--status-urgent-fg)]"
+    : badgeTone === "active"
       ? "bg-brand text-[var(--text-on-brand)]"
       : badgeTone === "late"
         ? "bg-[var(--status-high-bg)] text-[var(--status-high-fg)]"
         : "bg-bg text-fg";
 
-  const badgeDotClasses =
-    badgeTone === "late" ? "bg-[var(--status-high-fg)]" : "bg-inverse";
+  const badgeDotClasses = isSafety
+    ? "bg-[var(--status-urgent-fg)]"
+    : badgeTone === "late"
+      ? "bg-[var(--status-high-fg)]"
+      : "bg-inverse";
 
   const handleActionClick = (action: GuestActionButton) => {
     if (action.intent === "confirm") {
@@ -203,13 +225,27 @@ function StatusViewCard({
         {resolvedView.subline}
       </p>
 
-      {/* 4. Right Now Box (Lime — only when expanded, guest has an immediate action, and step < 4) */}
-      {showDetails && resolvedView.rightNow ? (
-        <div className="rounded-[var(--radius-xl)] bg-brand p-4 text-[var(--text-on-brand)]">
-          <span className="block font-mono text-label-s uppercase">
+      {/* 4. Right Now Box (Lime — only when expanded, guest has an immediate action, and step < 4).
+          Safety flow: urgent tone, and it stays visible when collapsed so the
+          112 line is never hidden. */}
+      {rightNowText && !isDone && (showDetails || isSafety) ? (
+        <div
+          className={[
+            "rounded-[var(--radius-xl)] p-4",
+            isSafety
+              ? "bg-[var(--status-urgent-bg)] text-fg"
+              : "bg-brand text-[var(--text-on-brand)]",
+          ].join(" ")}
+        >
+          <span
+            className={[
+              "block font-mono text-label-s uppercase",
+              isSafety ? "text-[var(--status-urgent-fg)]" : "",
+            ].join(" ")}
+          >
             RIGHT NOW
           </span>
-          <p className="mt-1.5 text-sm leading-5">{resolvedView.rightNow}</p>
+          <p className="mt-1.5 text-sm leading-5">{rightNowText}</p>
         </div>
       ) : null}
 
@@ -254,13 +290,13 @@ function StatusViewCard({
                 </div>
 
                 <div
-                  className={`flex min-w-0 flex-1 items-baseline justify-between gap-2 ${
+                  className={`flex min-w-0 flex-1 flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 ${
                     isLast ? "pb-0" : "pb-3"
                   }`}
                 >
                   <span
                     className={[
-                      "text-sm leading-5",
+                      "min-w-0 text-sm leading-5",
                       isRowActive
                         ? "font-medium text-fg"
                         : "font-normal text-fg-subtle",
@@ -272,7 +308,7 @@ function StatusViewCard({
                   {row.right ? (
                     <span
                       className={[
-                        "shrink-0 font-mono text-label-s uppercase tabular-nums",
+                        "ml-auto font-mono text-label-s uppercase tabular-nums",
                         isRowLate
                           ? "text-[var(--status-high-fg)]"
                           : "text-fg-muted",
@@ -292,6 +328,13 @@ function StatusViewCard({
       {showDetails && resolvedView.planB ? (
         <p className="text-[13px] leading-[18px] text-fg-muted">
           {resolvedView.planB}
+        </p>
+      ) : null}
+
+      {/* 6b. Night hint (Guest Communication availability, data/people.json) */}
+      {showDetails && resolvedView.nightNote ? (
+        <p className="border-t border-divider pt-3 text-[13px] leading-[18px] text-fg-subtle">
+          {resolvedView.nightNote}
         </p>
       ) : null}
 
@@ -449,7 +492,7 @@ function LegacyGuestProgressCard({
           {progress.guestActiveSteps.map((step) => (
             <li
               key={step.id}
-              className="flex items-start justify-between gap-2 text-xs leading-4"
+              className="flex flex-wrap items-start justify-between gap-x-2 gap-y-0.5 text-xs leading-4"
             >
               <div className="flex items-start gap-2 min-w-0">
                 <span
@@ -474,7 +517,7 @@ function LegacyGuestProgressCard({
                 </span>
               </div>
               {step.timeWindow ? (
-                <span className="font-mono text-label-s uppercase tabular-nums text-[var(--text-muted)] shrink-0">
+                <span className="ml-auto pl-4 font-mono text-label-s uppercase tabular-nums text-[var(--text-muted)]">
                   {step.previousTimeWindow ? (
                     <span className="line-through mr-1">
                       {step.previousTimeWindow}

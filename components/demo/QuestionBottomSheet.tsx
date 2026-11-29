@@ -23,6 +23,13 @@ interface QuestionBottomSheetProps {
   disabled?: boolean;
   onSubmitAnswers: (formattedText: string) => void;
   onDismiss: () => void;
+  /**
+   * Controlled HIDE state. When given, the parent keeps (and persists) it,
+   * so a hidden sheet stays hidden across reloads and the composer stays
+   * available below the hidden bar.
+   */
+  minimized?: boolean;
+  onMinimizedChange?: (minimized: boolean) => void;
 }
 
 export function QuestionBottomSheet({
@@ -30,9 +37,22 @@ export function QuestionBottomSheet({
   disabled = false,
   onSubmitAnswers,
   onDismiss,
+  minimized: controlledMinimized,
+  onMinimizedChange,
 }: QuestionBottomSheetProps) {
   const [stepIdx, setStepIdx] = useState(0);
-  const [minimized, setMinimized] = useState(false);
+  const [uncontrolledMinimized, setUncontrolledMinimized] = useState(false);
+  const minimized =
+    typeof controlledMinimized === "boolean"
+      ? controlledMinimized
+      : uncontrolledMinimized;
+  const setMinimized = (next: boolean) => {
+    if (onMinimizedChange) {
+      onMinimizedChange(next);
+    } else {
+      setUncontrolledMinimized(next);
+    }
+  };
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [freeText, setFreeText] = useState("");
 
@@ -91,11 +111,12 @@ export function QuestionBottomSheet({
 
   if (minimized) {
     return (
-      <div className="shrink-0 border-t border-divider bg-bg-secondary px-4 pt-2.5 pb-[max(0.875rem,env(safe-area-inset-bottom))]">
+      <div className="shrink-0 border-t border-divider bg-bg-secondary px-4 py-2">
         <div className="mx-auto flex w-full max-w-xl items-center justify-between gap-2">
           <button
             type="button"
             onClick={() => setMinimized(false)}
+            aria-label="Show follow-up questions"
             className="flex min-h-11 flex-1 items-center gap-2 rounded-[var(--radius-xl)] bg-bg px-3.5 text-left transition-colors hover:bg-bg-soft"
           >
             <span
@@ -109,7 +130,7 @@ export function QuestionBottomSheet({
           <button
             type="button"
             onClick={onDismiss}
-            className="min-h-11 shrink-0 rounded-[var(--radius-pill)] px-3 font-mono text-label-s uppercase text-fg-muted hover:text-fg"
+            className="min-h-11 min-w-11 shrink-0 rounded-[var(--radius-pill)] px-3 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-tint hover:text-fg"
           >
             SKIP
           </button>
@@ -142,14 +163,14 @@ export function QuestionBottomSheet({
               <button
                 type="button"
                 onClick={() => setMinimized(true)}
-                className="min-h-9 rounded-[var(--radius-pill)] px-2.5 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-tint hover:text-fg"
+                className="min-h-11 min-w-11 rounded-[var(--radius-pill)] px-3 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-tint hover:text-fg"
               >
                 HIDE
               </button>
               <button
                 type="button"
                 onClick={onDismiss}
-                className="min-h-9 rounded-[var(--radius-pill)] px-2.5 font-mono text-label-s uppercase text-fg-muted hover:bg-bg-tint hover:text-fg"
+                className="min-h-11 min-w-11 rounded-[var(--radius-pill)] px-3 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-tint hover:text-fg"
               >
                 SKIP
               </button>
@@ -225,7 +246,7 @@ export function QuestionBottomSheet({
             </button>
           ) : null}
 
-          <div className="flex min-h-11 flex-1 items-center gap-1.5 rounded-[var(--radius-2xl)] border border-[var(--divider-medium)] bg-bg px-3 py-1 focus-within:border-[var(--divider-strong)]">
+          <div className="flex min-h-11 flex-1 items-center gap-1.5 rounded-[var(--radius-2xl)] border border-[var(--divider-medium)] bg-bg py-0.5 pl-3 pr-0.5 focus-within:border-[var(--divider-strong)]">
             <input
               type="text"
               value={freeText}
@@ -245,7 +266,7 @@ export function QuestionBottomSheet({
               type="button"
               disabled={disabled || !freeText.trim()}
               onClick={() => commitAnswer(freeText)}
-              className="min-h-9 shrink-0 rounded-[var(--radius-pill)] bg-inverse px-3.5 font-mono text-label-s uppercase text-fg-inverse transition-opacity disabled:cursor-not-allowed disabled:opacity-35"
+              className="min-h-11 min-w-11 shrink-0 rounded-[var(--radius-pill)] bg-inverse px-3.5 font-mono text-label-s uppercase text-fg-inverse transition-opacity disabled:cursor-not-allowed disabled:opacity-35"
             >
               {isLast ? "SEND" : "NEXT"}
             </button>

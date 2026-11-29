@@ -1,6 +1,7 @@
 import {
   PLAYBOOK_DIRECTORY,
   createPatternBlueprint,
+  detectSafetySignal,
   isGuestVisibleTicket,
   type OperationalEvent,
   type ParallelTicket,
@@ -32,6 +33,8 @@ import type {
  */
 
 export type FollowUpKind =
+  /** Someone may be in danger (gas smell, smoke, fire, water from the ceiling): HOW_WE_WORK 11. */
+  | "safety_danger"
   | "health_concern"
   | "move_or_refund"
   | "problem_back"
@@ -64,6 +67,7 @@ const QUESTION_RE =
 export function classifyFollowUp(message: string, tickets: ParallelTicket[] = []): FollowUpKind {
   const text = message.trim();
   if (!text) return "other";
+  if (detectSafetySignal(text) === "danger") return "safety_danger";
   if (HEALTH_RE.test(text)) return "health_concern";
   if (MOVE_OR_REFUND_RE.test(text)) return "move_or_refund";
   if (PROBLEM_BACK_RE.test(text)) return "problem_back";
@@ -91,7 +95,7 @@ export function shouldReplanExistingCase(
   if (!trimmed) return false;
 
   if (existingCase.resolved) {
-    return PROBLEM_BACK_RE.test(trimmed) || HEALTH_RE.test(trimmed) || /\b(cold|kalt|leak|gas|smoke|fire|locked out|ausgesperrt|broken|defekt|emergency|notfall|help|hilfe)\b/i.test(trimmed);
+    return detectSafetySignal(trimmed) === "danger" || PROBLEM_BACK_RE.test(trimmed) || HEALTH_RE.test(trimmed) || /\b(cold|kalt|leak|gas|smoke|fire|locked out|ausgesperrt|broken|defekt|emergency|notfall|help|hilfe)\b/i.test(trimmed);
   }
   if (existingCase.planActivated || existingCase.handover) return true;
 
@@ -150,6 +154,13 @@ function clockHHMM(): string {
 }
 
 function acknowledgement(kind: FollowUpKind, language: "en" | "de"): string {
+  // HOW_WE_WORK 11.1: danger first. 112 is the emergency number in the fire
+  // safety rules of every building (data/properties.json).
+  if (kind === "safety_danger") {
+    return language === "de"
+      ? "Wenn jemand in Gefahr ist, ruf bitte sofort die 112 an. Ich habe das sofort als dringend an unser Team weitergegeben. Wir melden uns hier bei dir."
+      : "If anyone is in danger, please call 112 now. I have passed this to our team right away as urgent. We will update you here.";
+  }
   if (language === "de") {
     if (kind === "health_concern") {
       return "Danke, dass du uns Bescheid gibst, und es tut mir leid. Ich habe das sofort als dringend an unser Team weitergegeben. Wir melden uns hier bei dir, sobald der nächste Schritt bestätigt ist.";
@@ -211,6 +222,7 @@ export function replanTicketsForFollowUp(params: {
   let planUpdatedReason = `Guest follow-up at ${time}: ${quoted}. No plan change.`;
   let sources: string[] = ["HOW_WE_WORK Rules that hold for most cases (Hand over to a team, not a person)"];
   let reopen = false;
+  let escalateToSafety = false;
   let guestDraft: CaseReplanPayload["guestDraft"];
 
   const startIfDispatched = (t: ParallelTicket) => {
@@ -229,6 +241,17 @@ export function replanTicketsForFollowUp(params: {
   };
 
   switch (kind) {
+    case "safety_danger": {
+      // The store switches the case to the emergency plan (HOW_WE_WORK 11);
+      // the old plan's tickets are paused there, not replanned here.
+      severity = "urgent";
+      escalateToSafety = existingCase.patternId !== "safety_emergency";
+      reopen = existingCase.resolved;
+      sources = ["HOW_WE_WORK 11.1", "HOW_WE_WORK 11.3"];
+      planUpdatedReason = `Guest reports a possible danger at ${time} (${quoted}); severity urgent${escalateToSafety ? ", plan switched to the emergency plan" : ""} (HOW_WE_WORK 11.1).`;
+      break;
+    }
+
     case "health_concern": {
       severity = "urgent";
       sources = ["HOW_WE_WORK 10.2", "HOW_WE_WORK 10.3", "HOW_WE_WORK 10.4", "HOW_WE_WORK 10.5"];
@@ -325,6 +348,7 @@ export function replanTicketsForFollowUp(params: {
     // Only Guest Communication marks a fix; a guest "yes" never closes a case.
     markReadyToConfirm: false,
     reopen,
+    escalateToSafety: escalateToSafety || undefined,
     guestDraft,
     provider: "deterministic",
     followUpKind: kind,

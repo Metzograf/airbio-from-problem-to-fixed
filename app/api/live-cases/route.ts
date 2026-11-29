@@ -13,6 +13,8 @@ import {
   getLiveCase,
   getLiveCaseBySessionId,
   listLiveCaseSummaries,
+  missingRequiredEvents,
+  refreshLiveShiftOwners,
   reopenLiveGuestResolution,
   replaceLiveTickets,
   resetLiveCase,
@@ -78,6 +80,9 @@ const TicketFullSchema = z.object({
   guestAction: z.string().max(MAX_SHORT).optional(),
   isPlanB: z.boolean().optional(),
   planBText: z.string().max(MAX_SHORT).optional(),
+  // Roster fields (lib/playbooks.ts ownerForTeamAt), kept through a replace.
+  shiftOwned: z.boolean().optional(),
+  plannedTeam: TeamSchema.optional(),
 });
 
 const OptionalCaseKey = z.string().min(1).max(MAX_ID).optional();
@@ -184,11 +189,18 @@ function operatorPayload(liveCase: LiveCaseState | null) {
   return {
     cases: listLiveCaseSummaries(),
     liveCase,
+    // `missingEventIds` lists required events not applied yet: the event is
+    // refused (409) until they are. `requiresNote` says why.
     availableEvents: liveCase
       ? listDataBackedEvents(liveCase).map((e) => ({
           id: e.id,
           timeShort: e.timeShort,
           label: e.label,
+          requiresEventIds: e.requiresEventIds,
+          requiresNote: e.requiresNote,
+          answersGuestMessageAt: e.answersGuestMessageAt,
+          applied: Boolean(liveCase.appliedEventIds?.includes(e.id)),
+          missingEventIds: missingRequiredEvents(liveCase, e),
         }))
       : [],
   };
@@ -203,6 +215,8 @@ export async function GET(request: Request) {
     if (!isAuthorizedOperatorRequest(request)) {
       return NextResponse.json({ error: "Operator authorization required." }, { status: 403 });
     }
+    // Owners follow the roster between writes too (15:00, 17:00, 23:00).
+    refreshLiveShiftOwners();
     return NextResponse.json(operatorPayload(getLiveCase(sessionId)));
   }
 
@@ -363,6 +377,19 @@ export async function POST(request: Request) {
           return NextResponse.json(
             { error: "No data-backed event with this id for this case.", ...operatorPayload(liveCase) },
             { status: 404 }
+          );
+        }
+        const missing = missingRequiredEvents(liveCase, event);
+        if (missing.length > 0) {
+          const all = listDataBackedEvents(liveCase);
+          const names = missing.map((id) => all.find((e) => e.id === id)?.label ?? id);
+          return NextResponse.json(
+            {
+              error: `Apply ${names.join(", ")} first. ${event.requiresNote ?? ""}`.trim(),
+              missingEventIds: missing,
+              ...operatorPayload(liveCase),
+            },
+            { status: 409 }
           );
         }
         return NextResponse.json(operatorPayload(applyLiveOperationalEvent(liveCase.sessionId, event)));
