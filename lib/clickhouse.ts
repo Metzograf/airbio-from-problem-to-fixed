@@ -122,7 +122,7 @@ export async function insertClickHouseRows(
   }
 
   const targetTable = options?.table ?? config.table;
-  if (!isValidClickHouseIdentifier(targetTable)) {
+  if (!isValidClickHouseIdentifier(config.database) || !isValidClickHouseIdentifier(targetTable)) {
     return { ok: false, inserted: 0, error: "INVALID_TABLE_NAME" };
   }
 
@@ -130,9 +130,11 @@ export async function insertClickHouseRows(
   endpoint.searchParams.set("database", config.database);
   endpoint.searchParams.set("async_insert", "1");
   endpoint.searchParams.set("wait_for_async_insert", "0");
+  endpoint.searchParams.set("param_db", config.database);
+  endpoint.searchParams.set("param_table", targetTable);
   endpoint.searchParams.set(
     "query",
-    `INSERT INTO ${config.database}.${targetTable} FORMAT JSONEachRow`
+    "INSERT INTO {db:Identifier}.{table:Identifier} FORMAT JSONEachRow"
   );
 
   const body = rows.map((row) => JSON.stringify(row)).join("\n") + "\n";
@@ -177,6 +179,7 @@ export async function queryClickHouse<T = Record<string, unknown>>(
     config?: ClickHouseConfig | null;
     fetchImpl?: typeof fetch;
     timeoutMs?: number;
+    queryParams?: Record<string, string | number>;
   }
 ): Promise<ClickHouseQueryResult<T>> {
   const config = options?.config !== undefined ? options.config : getClickHouseConfig();
@@ -184,14 +187,25 @@ export async function queryClickHouse<T = Record<string, unknown>>(
     return { ok: true, skipped: true, rows: [] };
   }
 
+  if (!isValidClickHouseIdentifier(config.database)) {
+    return { ok: false, rows: [], error: "INVALID_DATABASE_NAME" };
+  }
+
   const trimmed = sql.trim().replace(/;+\s*$/, "");
-  const queryWithFormat = /\bFORMAT\s+JSON\b/i.test(trimmed)
-    ? trimmed
-    : `${trimmed} FORMAT JSON`;
 
   const endpoint = new URL(config.url + "/");
   endpoint.searchParams.set("database", config.database);
   endpoint.searchParams.set("readonly", "1");
+  endpoint.searchParams.set("default_format", "JSON");
+
+  if (options?.queryParams) {
+    for (const [key, value] of Object.entries(options.queryParams)) {
+      if (!isValidClickHouseIdentifier(key)) {
+        return { ok: false, rows: [], error: "INVALID_QUERY_PARAM" };
+      }
+      endpoint.searchParams.set(`param_${key}`, String(value));
+    }
+  }
 
   const fetchFn = options?.fetchImpl ?? fetch;
   const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -203,7 +217,7 @@ export async function queryClickHouse<T = Record<string, unknown>>(
         ...buildAuthHeaders(config),
         "Content-Type": "text/plain; charset=utf-8",
       },
-      body: queryWithFormat,
+      body: trimmed,
       signal: AbortSignal.timeout(timeoutMs),
     });
 
@@ -225,6 +239,41 @@ export async function queryClickHouse<T = Record<string, unknown>>(
   }
 }
 
+const CHAT_EVENTS_TABLE_DDL_TEMPLATE = [
+  "CREATE TABLE IF NOT EXISTS __DATABASE__.__TABLE__ (",
+  "  event_id String,",
+  "  event_time DateTime64(3, 'UTC'),",
+  "  event_name LowCardinality(String),",
+  "  event_source LowCardinality(String),",
+  "  session_id String,",
+  "  channel LowCardinality(String),",
+  "  unit_id LowCardinality(String),",
+  "  language LowCardinality(String),",
+  "  input_method LowCardinality(String),",
+  "  provider LowCardinality(String),",
+  "  turn_index UInt16,",
+  "  latency_ms UInt32,",
+  "  message_chars UInt32,",
+  "  reply_chars UInt32,",
+  "  has_image UInt8,",
+  "  handover UInt8,",
+  "  safety UInt8,",
+  "  has_wizard UInt8,",
+  "  follow_up_count UInt8,",
+  "  has_credentials UInt8,",
+  "  status_code UInt16,",
+  "  wizard_id LowCardinality(String),",
+  "  wizard_step LowCardinality(String),",
+  "  error_code LowCardinality(String),",
+  "  viewport_width UInt16,",
+  "  is_mobile UInt8,",
+  "  metadata String",
+  ") ENGINE = MergeTree()",
+  "PARTITION BY toYYYYMM(event_time)",
+  "ORDER BY (channel, event_name, event_time, session_id)",
+  "TTL toDateTime(event_time) + INTERVAL 180 DAY",
+].join("\n");
+
 /**
  * Returns the DDL statement for the chat usability events table.
  */
@@ -236,36 +285,8 @@ export function buildChatEventsTableDdl(
     throw new Error("Invalid ClickHouse database or table identifier.");
   }
 
-  return `CREATE TABLE IF NOT EXISTS ${database}.${table} (
-  event_id String,
-  event_time DateTime64(3, 'UTC'),
-  event_name LowCardinality(String),
-  event_source LowCardinality(String),
-  session_id String,
-  channel LowCardinality(String),
-  unit_id LowCardinality(String),
-  language LowCardinality(String),
-  input_method LowCardinality(String),
-  provider LowCardinality(String),
-  turn_index UInt16,
-  latency_ms UInt32,
-  message_chars UInt32,
-  reply_chars UInt32,
-  has_image UInt8,
-  handover UInt8,
-  safety UInt8,
-  has_wizard UInt8,
-  follow_up_count UInt8,
-  has_credentials UInt8,
-  status_code UInt16,
-  wizard_id LowCardinality(String),
-  wizard_step LowCardinality(String),
-  error_code LowCardinality(String),
-  viewport_width UInt16,
-  is_mobile UInt8,
-  metadata String
-) ENGINE = MergeTree()
-PARTITION BY toYYYYMM(event_time)
-ORDER BY (channel, event_name, event_time, session_id)
-TTL toDateTime(event_time) + INTERVAL 180 DAY`;
+  return CHAT_EVENTS_TABLE_DDL_TEMPLATE.replace("__DATABASE__", database).replace(
+    "__TABLE__",
+    table
+  );
 }

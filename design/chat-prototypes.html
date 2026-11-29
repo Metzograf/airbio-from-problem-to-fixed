@@ -300,26 +300,59 @@ const WIZ = {
 
 const BRIEF = {
   a: { name: 'Capsule', line: 'One capsule that changes shape instead of adding rows above it.',
-    from: ['<b>ChatGPT, Claude:</b> pill composer, dictation that lands in the field for review', '<b>Telegram:</b> mic and send share one button and morph into each other', '<b>iMessage:</b> the bubble leaves the field and travels into the thread'],
+    from: [
+      ['ChatGPT, Claude:', ' pill composer, dictation that lands in the field for review'],
+      ['Telegram:', ' mic and send share one button and morph into each other'],
+      ['iMessage:', ' the bubble leaves the field and travels into the thread'],
+    ],
     try: ['Tap a suggestion and watch it fly into the thread', 'Answer the two follow-up questions with the chips', 'Tap the mic, then confirm. The transcript lands in the field', 'Tap plus to attach a photo, then type a few lines'],
     cost: 'Closest to the current build, so lowest risk. Chips drop the option hints and long labels wrap.' },
   b: { name: 'Messenger', line: 'Behaves like the messenger a guest already has in their pocket.',
-    from: ['<b>WhatsApp:</b> hold to record, slide left to cancel, slide up to lock', '<b>Telegram:</b> a reply keyboard takes the place of the keyboard', '<b>iMessage:</b> drawer under the composer, Sent and Read under the last message'],
+    from: [
+      ['WhatsApp:', ' hold to record, slide left to cancel, slide up to lock'],
+      ['Telegram:', ' a reply keyboard takes the place of the keyboard'],
+      ['iMessage:', ' drawer under the composer, Sent and Read under the last message'],
+    ],
     try: ['Send "The heating does not work"', 'Answer from the reply keyboard, or tap Type instead', 'Hold the mic, slide left to cancel or up to lock', 'Tap plus to open the photo drawer'],
     cost: 'Most familiar, least explaining. Read receipts need backend support, and a voice message sends without review.' },
   c: { name: 'Concierge', line: 'The composer becomes the question, and answers read like a page.',
-    from: ['<b>Claude, ChatGPT:</b> unbubbled streaming answers and a two-row composer island', '<b>Claude Code:</b> the question moves into the composer with numbered options', '<b>Perplexity:</b> the source sits under the answer', '<b>Linear:</b> number keys answer without the mouse'],
+    from: [
+      ['Claude, ChatGPT:', ' unbubbled streaming answers and a two-row composer island'],
+      ['Claude Code:', ' the question moves into the composer with numbered options'],
+      ['Perplexity:', ' the source sits under the answer'],
+      ['Linear:', ' number keys answer without the mouse'],
+    ],
     try: ['Pick a starting point from the list', 'Press 1 to 4 on a keyboard, or tap an option', 'Tap the mic and watch the transcript write itself', 'Drop or paste a photo onto the composer'],
     cost: 'Calmest and best on desktop. Tallest composer on a phone, and less familiar than bubbles.' },
 };
 
-const $ = (s, r = document) => r.querySelector(s);
-const el = (tag, cls, html) => { const n = document.createElement(tag); if (cls) n.className = cls; if (html != null) n.innerHTML = html; return n; };
-const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const qs = (s, r = document) => r.querySelector(s);
+const svgParser = new DOMParser();
+const svgIcon = (name) => document.importNode(svgParser.parseFromString(I[name], 'image/svg+xml').documentElement, true);
+const el = (tag, cls, ...children) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  for (const c of children) {
+    if (c == null || c === false) continue;
+    n.appendChild(typeof c === 'string' || typeof c === 'number' ? document.createTextNode(String(c)) : c);
+  }
+  return n;
+};
+const elAttrs = (tag, cls, attrs, ...children) => {
+  const n = el(tag, cls, ...children);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === true) n.setAttribute(k, '');
+      else if (v !== false && v != null) n.setAttribute(k, String(v));
+    }
+  }
+  return n;
+};
+const isSafeImageUrl = (src) => typeof src === 'string' && /^data:image\/(png|jpe?g|gif|webp|avif);base64,[A-Za-z0-9+/=]+$/i.test(src);
 const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const coarse = matchMedia('(pointer: coarse)').matches;
 const clock = () => new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
-const phone = $('#phone');
+const phone = qs('#phone');
 let slow = false, run = 0, V = 'a';
 const S = () => (slow ? 3.5 : 1);
 const wait = (ms) => new Promise((r) => setTimeout(r, ms * S()));
@@ -329,64 +362,101 @@ const anim = (n, kf, ms, easing = 'cubic-bezier(.2,.8,.2,1)') => (reduced ? null
 let screen, thread, inner, comp, input, action, rail, tray, ask, file, latest;
 let wiz, busy, img, rec, pinned, hold, lockedAt, trayMode;
 
-const composers = {
-  a: `<div class="fold rail"><div></div></div>
-    <div class="comp">
-      <div class="preview" hidden></div>
-      <div class="row">
-        <button class="ib" data-plus aria-label="Add photo">${I.plus}</button>
-        <div class="field"><textarea id="msg-a" data-input rows="1" placeholder="Message Arbio" aria-label="Message"></textarea>
-          <div class="recui" aria-hidden="true"><span class="timer">0:00</span><div class="wave"></div></div></div>
-        <button class="ib morph" data-action data-state="mic" aria-label="Voice input">${I.mic}${I.send}${I.check}</button>
-      </div>
-    </div>`,
-  b: `<div class="comp">
-      <button class="ib" data-plus aria-label="Add photo">${I.plus}</button>
-      <div class="field"><div class="preview" hidden></div>
-        <textarea id="msg-b" data-input rows="1" placeholder="Message" aria-label="Message"></textarea>
-        <div class="recline"><i class="dot"></i><span class="timer">0:00</span><span class="slide mono">Slide to cancel</span><button class="cancel mono" hidden>Cancel</button></div></div>
-      <button class="ib morph" data-action data-state="mic" aria-label="Hold to record">${I.mic}${I.send}${I.check}</button>
-    </div>
-    <div class="fold tray"><div></div></div>`,
-  c: `<div class="comp">
-      <div class="cstrip mono" hidden><i class="dot"></i><span>Team notified</span></div>
-      <div class="fold ask"><div></div></div>
-      <div class="write">
-        <div class="preview" hidden></div>
-        <textarea id="msg-c" data-input rows="1" placeholder="Describe what is happening" aria-label="Message"></textarea>
-        <div class="tools">
-          <button class="ib" data-plus aria-label="Add photo">${I.photo}</button>
-          <button class="ib" data-mic aria-label="Voice input">${I.mic}</button>
-          <div class="wave" aria-hidden="true"></div><span class="timer">0:00</span>
-          <span class="hint mono">Enter to send</span>
-          <button class="ib morph" data-action data-state="send" aria-label="Send message" disabled>${I.send}${I.check}</button>
-        </div>
-      </div>
-    </div>`,
-};
+function buildComposer(v) {
+  if (v === 'a') {
+    return [
+      el('div', 'fold rail', el('div')),
+      el('div', 'comp',
+        elAttrs('div', 'preview', { hidden: true }),
+        el('div', 'row',
+          elAttrs('button', 'ib', { 'data-plus': true, 'aria-label': 'Add photo' }, svgIcon('plus')),
+          el('div', 'field',
+            elAttrs('textarea', null, { id: 'msg-a', 'data-input': true, rows: '1', placeholder: 'Message Arbio', 'aria-label': 'Message' }),
+            elAttrs('div', 'recui', { 'aria-hidden': 'true' }, el('span', 'timer', '0:00'), el('div', 'wave')),
+          ),
+          elAttrs('button', 'ib morph', { 'data-action': true, 'data-state': 'mic', 'aria-label': 'Voice input' }, svgIcon('mic'), svgIcon('send'), svgIcon('check')),
+        ),
+      ),
+    ];
+  }
+  if (v === 'b') {
+    return [
+      el('div', 'comp',
+        elAttrs('button', 'ib', { 'data-plus': true, 'aria-label': 'Add photo' }, svgIcon('plus')),
+        el('div', 'field',
+          elAttrs('div', 'preview', { hidden: true }),
+          elAttrs('textarea', null, { id: 'msg-b', 'data-input': true, rows: '1', placeholder: 'Message', 'aria-label': 'Message' }),
+          el('div', 'recline',
+            el('i', 'dot'),
+            el('span', 'timer', '0:00'),
+            el('span', 'slide mono', 'Slide to cancel'),
+            elAttrs('button', 'cancel mono', { hidden: true }, 'Cancel'),
+          ),
+        ),
+        elAttrs('button', 'ib morph', { 'data-action': true, 'data-state': 'mic', 'aria-label': 'Hold to record' }, svgIcon('mic'), svgIcon('send'), svgIcon('check')),
+      ),
+      el('div', 'fold tray', el('div')),
+    ];
+  }
+  return [
+    el('div', 'comp',
+      elAttrs('div', 'cstrip mono', { hidden: true }, el('i', 'dot'), el('span', null, 'Team notified')),
+      el('div', 'fold ask', el('div')),
+      el('div', 'write',
+        elAttrs('div', 'preview', { hidden: true }),
+        elAttrs('textarea', null, { id: 'msg-c', 'data-input': true, rows: '1', placeholder: 'Describe what is happening', 'aria-label': 'Message' }),
+        el('div', 'tools',
+          elAttrs('button', 'ib', { 'data-plus': true, 'aria-label': 'Add photo' }, svgIcon('photo')),
+          elAttrs('button', 'ib', { 'data-mic': true, 'aria-label': 'Voice input' }, svgIcon('mic')),
+          elAttrs('div', 'wave', { 'aria-hidden': 'true' }),
+          el('span', 'timer', '0:00'),
+          el('span', 'hint mono', 'Enter to send'),
+          elAttrs('button', 'ib morph', { 'data-action': true, 'data-state': 'send', 'aria-label': 'Send message', disabled: true }, svgIcon('send'), svgIcon('check')),
+        ),
+      ),
+    ),
+  ];
+}
 
-const empties = {
-  a: '<h2>How can we help?</h2><p>Write a message, share a photo, or speak in English or German.</p>',
-  b: '<h2>How can we help?</h2><p>Write, send a photo, or hold the mic to speak.</p>',
-  c: `<h2>How can we help?</h2><p>Write a message, share a photo, or speak in English or German.</p>
-      <div class="starts">${STARTS.map((s, i) => `<button data-start style="animation-delay:${i * 70}ms"><span>${s}</span>${I.up}</button>`).join('')}</div>`,
-};
+function buildEmpty(v) {
+  if (v === 'b') {
+    return [el('h2', null, 'How can we help?'), el('p', null, 'Write, send a photo, or hold the mic to speak.')];
+  }
+  const nodes = [el('h2', null, 'How can we help?'), el('p', null, 'Write a message, share a photo, or speak in English or German.')];
+  if (v === 'c') {
+    nodes.push(el('div', 'starts', ...STARTS.map((s, i) => {
+      const btn = elAttrs('button', null, { 'data-start': true }, el('span', null, s), svgIcon('up'));
+      btn.style.animationDelay = `${i * 70}ms`;
+      return btn;
+    })));
+  }
+  return nodes;
+}
 
 function mount(v) {
   run++; V = v; wiz = null; busy = false; img = null; pinned = true; hold = null; trayMode = null;
   if (rec) { clearInterval(rec.iv); rec = null; }
-  phone.innerHTML = `<div class="screen v-${v}" style="--s:${S()}">
-    <header class="bar">${I.logo}<span class="mono">Lindenhof Loft 31</span></header>
-    <div class="strip mono" hidden><i class="dot"></i><span>Team notified</span></div>
-    <div class="tw"><div class="thread" role="log" aria-live="polite" aria-label="Conversation"><div class="inner"><div class="empty">${empties[v]}</div></div></div>
-      <button class="latest mono" hidden>Latest</button></div>
-    <div class="dock">${composers[v]}</div>
-    <input type="file" accept="image/*" class="sr" id="file-${v}" aria-label="Upload photo" tabindex="-1">
-  </div>`;
-  screen = phone.firstElementChild; thread = $('.thread', screen); inner = $('.inner', screen);
-  comp = $('.comp', screen); input = $('[data-input]', screen); action = $('[data-action]', screen);
-  rail = $('.rail', screen); tray = $('.tray', screen); ask = $('.ask', screen); file = $('input[type=file]', screen); latest = $('.latest', screen);
-  screen.querySelectorAll('.wave').forEach((w) => { w.innerHTML = '<i></i>'.repeat(v === 'a' ? 44 : 30); });
+  const scr = el('div', `screen v-${v}`,
+    el('header', 'bar', svgIcon('logo'), el('span', 'mono', 'Lindenhof Loft 31')),
+    elAttrs('div', 'strip mono', { hidden: true }, el('i', 'dot'), el('span', null, 'Team notified')),
+    el('div', 'tw',
+      elAttrs('div', 'thread', { role: 'log', 'aria-live': 'polite', 'aria-label': 'Conversation' },
+        el('div', 'inner', el('div', 'empty', ...buildEmpty(v))),
+      ),
+      elAttrs('button', 'latest mono', { hidden: true }, 'Latest'),
+    ),
+    el('div', 'dock', ...buildComposer(v)),
+    elAttrs('input', 'sr', { type: 'file', accept: 'image/*', id: `file-${v}`, 'aria-label': 'Upload photo', tabindex: '-1' }),
+  );
+  scr.style.setProperty('--s', S());
+  phone.replaceChildren(scr);
+  screen = phone.firstElementChild; thread = qs('.thread', screen); inner = qs('.inner', screen);
+  comp = qs('.comp', screen); input = qs('[data-input]', screen); action = qs('[data-action]', screen);
+  rail = qs('.rail', screen); tray = qs('.tray', screen); ask = qs('.ask', screen); file = qs('input[type=file]', screen); latest = qs('.latest', screen);
+  screen.querySelectorAll('.wave').forEach((w) => {
+    const count = v === 'a' ? 44 : 30;
+    w.replaceChildren(...Array.from({ length: count }, () => el('i')));
+  });
   bind();
   if (v === 'a') showStarters();
   renderBrief();
@@ -395,11 +465,14 @@ function mount(v) {
 
 function renderBrief() {
   const b = BRIEF[V];
-  $('#brief').innerHTML = `<div><span class="mono">Prototype ${V}</span><h2>${b.name}</h2></div><p>${b.line}</p>
-    <section><span class="mono">Borrowed from</span><ul>${b.from.map((x) => `<li>${x}</li>`).join('')}</ul></section>
-    <section><span class="mono">Try this</span><ol>${b.try.map((x) => `<li>${x}</li>`).join('')}</ol></section>
-    <section><span class="mono">Trade-off</span><p>${b.cost}</p></section>
-    <section><span class="mono">Prototype limits</span><p>Replies follow one scripted heating case from the repository. The microphone is simulated and always transcribes the same sentence. Photos stay in the browser.</p></section>`;
+  qs('#brief').replaceChildren(
+    el('div', null, el('span', 'mono', `Prototype ${V}`), el('h2', null, b.name)),
+    el('p', null, b.line),
+    el('section', null, el('span', 'mono', 'Borrowed from'), el('ul', null, ...b.from.map(([lead, rest]) => el('li', null, el('b', null, lead), rest)))),
+    el('section', null, el('span', 'mono', 'Try this'), el('ol', null, ...b.try.map((x) => el('li', null, x)))),
+    el('section', null, el('span', 'mono', 'Trade-off'), el('p', null, b.cost)),
+    el('section', null, el('span', 'mono', 'Prototype limits'), el('p', null, 'Replies follow one scripted heating case from the repository. The microphone is simulated and always transcribes the same sentence. Photos stay in the browser.')),
+  );
 }
 
 /* ── Thread ──────────────────────────────────────────────── */
@@ -407,7 +480,7 @@ const nearBottom = () => thread.scrollHeight - thread.scrollTop - thread.clientH
 const toBottom = () => { thread.scrollTop = thread.scrollHeight; };
 
 function addMsg(m, a = {}) {
-  $('.empty', inner)?.remove();
+  qs('.empty', inner)?.remove();
   const stick = a.force || pinned;
   const ref = inner.lastElementChild;
   const y0 = ref ? ref.getBoundingClientRect().top : 0;
@@ -415,20 +488,34 @@ function addMsg(m, a = {}) {
   const row = el('div', `msg ${m.role}${m.cls ? ' ' + m.cls : ''}`);
   row.dataset.role = m.role;
   if (m.role === 'note') {
-    row.className = 'note'; row.innerHTML = `<span class="mono">Prototype</span><span>${esc(m.text)}</span>`;
+    row.className = 'note';
+    row.replaceChildren(el('span', 'mono', 'Prototype'), el('span', null, m.text));
   } else if (m.role === 'user') {
-    row.innerHTML = `<div class="bub u">${m.img ? `<img src="${m.img}" alt="Attached photo">` : ''}${m.text ? esc(m.text) : ''}</div>
-      <span class="meta mono">${m.voice ? 'Voice · ' : ''}${clock()}${V === 'b' ? ' · <span class="st">Sent</span>' : ''}</span>`;
+    const bub = el('div', 'bub u');
+    if (isSafeImageUrl(m.img)) {
+      bub.appendChild(elAttrs('img', null, { src: m.img, alt: 'Attached photo' }));
+    }
+    if (m.text) bub.appendChild(document.createTextNode(m.text));
+    const meta = el('span', 'meta mono', `${m.voice ? 'Voice · ' : ''}${clock()}`);
+    if (V === 'b') {
+      meta.appendChild(document.createTextNode(' · '));
+      meta.appendChild(el('span', 'st', 'Sent'));
+    }
+    row.replaceChildren(bub, meta);
   } else {
-    row.innerHTML = `${V === 'c' && !m.cls ? '<span class="who mono"><i class="dot"></i>Arbio</span>' : ''}
-      <div class="bub b"><span class="body">${m.text ? esc(m.text) : ''}</span><div class="extra"></div></div>
-      <span class="meta mono">Arbio · ${clock()}</span>`;
+    const parts = [];
+    if (V === 'c' && !m.cls) parts.push(el('span', 'who mono', el('i', 'dot'), 'Arbio'));
+    parts.push(
+      el('div', 'bub b', el('span', 'body', m.text || ''), el('div', 'extra')),
+      el('span', 'meta mono', `Arbio · ${clock()}`),
+    );
+    row.replaceChildren(...parts);
   }
-  inner.append(row);
+  inner.appendChild(row);
   if (stick) {
     toBottom(); pinned = true;
     const d = ref ? y0 - ref.getBoundingClientRect().top : 0;
-    const bub = $('.bub', row);
+    const bub = qs('.bub', row);
     const flyFrom = a.from && V !== 'b' && bub && !reduced ? bub.getBoundingClientRect() : null;
     if (d > 0) anim(inner, [{ transform: `translateY(${d}px)` }, { transform: 'none' }], 340);
     if (flyFrom) fly(bub, flyFrom, a.from);
@@ -444,7 +531,7 @@ function fly(bub, to, from) {
   const g = bub.cloneNode(true);
   g.classList.add('ghost');
   Object.assign(g.style, { left: to.left - sr.left + 'px', top: to.top - sr.top + 'px', width: to.width + 'px' });
-  screen.append(g); bub.style.visibility = 'hidden';
+  screen.appendChild(g); bub.style.visibility = 'hidden';
   const dx = from.left - to.left, dy = from.top - to.top;
   const an = g.animate([{ transform: `translate(${dx}px,${dy}px)`, opacity: .35 }, { opacity: 1, offset: .5 }, { transform: 'none', opacity: 1 }],
     { duration: 440 * S(), easing: 'cubic-bezier(.2,.9,.25,1)' });
@@ -455,22 +542,26 @@ async function say(text, o = {}) {
   const t = run; busy = true; refresh();
   screen.querySelectorAll('.st').forEach((s) => { s.textContent = 'Read'; });
   const row = addMsg({ role: 'bot' });
-  const body = $('.body', row);
-  body.innerHTML = V === 'c' ? `<span class="act mono">${o.sources ? 'Checking property manual' : 'Writing'}</span>` : '<span class="dots"><i></i><i></i><i></i></span>';
+  const body = qs('.body', row);
+  body.replaceChildren(
+    V === 'c'
+      ? el('span', 'act mono', o.sources ? 'Checking property manual' : 'Writing')
+      : el('span', 'dots', el('i'), el('i'), el('i')),
+  );
   await wait(o.think ?? 1000); if (t !== run) return;
-  body.innerHTML = '';
+  body.replaceChildren();
   if (V === 'b') {
     body.textContent = text;
-    anim($('.bub', row), [{ transform: 'scale(.9)', opacity: .4 }, { transform: 'none', opacity: 1 }], 260, 'cubic-bezier(.34,1.45,.64,1)');
+    anim(qs('.bub', row), [{ transform: 'scale(.9)', opacity: .4 }, { transform: 'none', opacity: 1 }], 260, 'cubic-bezier(.34,1.45,.64,1)');
   } else {
     for (const w of text.split(' ')) {
-      const s = el('span', 'w'); s.textContent = w + ' '; body.append(s);
+      const s = el('span', 'w', w + ' '); body.appendChild(s);
       await wait(V === 'c' ? 34 : 26); if (t !== run) return;
     }
   }
-  const extra = $('.extra', row);
-  if (o.handed) extra.append(el('span', 'tag on mono', 'Team notified'));
-  (o.sources || []).slice(0, V === 'c' ? 1 : 2).forEach((s) => extra.append(el('span', 'tag mono', esc(s))));
+  const extra = qs('.extra', row);
+  if (o.handed) extra.appendChild(el('span', 'tag on mono', 'Team notified'));
+  (o.sources || []).slice(0, V === 'c' ? 1 : 2).forEach((s) => extra.appendChild(el('span', 'tag mono', s)));
   busy = false; refresh();
 }
 
@@ -504,22 +595,45 @@ async function openWizard(id) {
   if (V !== 'c') { await say(wiz.q, { think: 600 }); if (t !== run) return; }
   const head = `Heating check · ${wiz.step}/2`;
   if (V === 'a') {
-    rail.firstElementChild.innerHTML = `<div class="rh mono"><span>${head}</span><button data-skip>Skip</button></div>
-      <div class="chips">${wiz.opts.map((o, i) => `<button class="chip" data-opt="${i}" title="${o.hint}" style="animation-delay:${i * 60}ms">${o.label}</button>`).join('')}</div>`;
+    rail.firstElementChild.replaceChildren(
+      el('div', 'rh mono', el('span', null, head), elAttrs('button', null, { 'data-skip': true }, 'Skip')),
+      el('div', 'chips', ...wiz.opts.map((o, i) => {
+        const btn = elAttrs('button', 'chip', { 'data-opt': i, title: o.hint }, o.label);
+        btn.style.animationDelay = `${i * 60}ms`;
+        return btn;
+      })),
+    );
     rail.classList.add('open');
   } else if (V === 'b') showKeys();
   else {
-    ask.firstElementChild.innerHTML = `<div class="ask-in"><div class="ah mono"><span>${head}</span><button data-skip>Skip</button></div>
-      <p class="aq">${wiz.q}</p>
-      ${wiz.opts.map((o, i) => `<button class="opt" data-opt="${i}" style="animation-delay:${80 + i * 60}ms"><kbd>${i + 1}</kbd><span><b>${o.label}</b><small>${o.hint}</small></span></button>`).join('')}</div>`;
+    ask.firstElementChild.replaceChildren(
+      el('div', 'ask-in',
+        el('div', 'ah mono', el('span', null, head), elAttrs('button', null, { 'data-skip': true }, 'Skip')),
+        el('p', 'aq', wiz.q),
+        ...wiz.opts.map((o, i) => {
+          const btn = elAttrs('button', 'opt', { 'data-opt': i }, el('kbd', null, i + 1), el('span', null, el('b', null, o.label), el('small', null, o.hint)));
+          btn.style.animationDelay = `${80 + i * 60}ms`;
+          return btn;
+        }),
+      ),
+    );
     ask.classList.add('open'); input.placeholder = 'Or type your answer';
   }
 }
 
 function showKeys() {
   trayMode = 'keys'; comp.classList.remove('open');
-  tray.firstElementChild.innerHTML = `<div class="th mono"><span>Heating check · ${wiz.step}/2</span><span><button data-type>Type instead</button> <button data-skip>Skip</button></span></div>
-    <div class="keys">${wiz.opts.map((o, i) => `<button class="key" data-opt="${i}" style="animation-delay:${i * 50}ms"><b>${o.label}</b><small>${o.hint}</small></button>`).join('')}</div>`;
+  tray.firstElementChild.replaceChildren(
+    el('div', 'th mono',
+      el('span', null, `Heating check · ${wiz.step}/2`),
+      el('span', null, elAttrs('button', null, { 'data-type': true }, 'Type instead'), ' ', elAttrs('button', null, { 'data-skip': true }, 'Skip')),
+    ),
+    el('div', 'keys', ...wiz.opts.map((o, i) => {
+      const btn = elAttrs('button', 'key', { 'data-opt': i }, el('b', null, o.label), el('small', null, o.hint));
+      btn.style.animationDelay = `${i * 50}ms`;
+      return btn;
+    })),
+  );
   tray.classList.add('open');
 }
 
@@ -536,12 +650,18 @@ async function choose(i, btn) {
   send(o.label, { from: { left: r.left + 12, top: r.top + 8 }, silent: true });
   busy = true; await wait(420); if (t !== run) return; busy = false;
   await say(o.reply, { handed: o.handed, sources: o.handed ? null : [SRC[0]] }); if (t !== run) return;
-  if (o.handed) { $(V === 'c' ? '.cstrip' : '.strip', screen).hidden = false; }
+  if (o.handed) { qs(V === 'c' ? '.cstrip' : '.strip', screen).hidden = false; }
   if (o.next) openWizard(o.next);
 }
 
 function showStarters() {
-  rail.firstElementChild.innerHTML = `<div class="chips">${STARTS.map((s, i) => `<button class="chip" data-start style="animation-delay:${150 + i * 70}ms">${s}</button>`).join('')}</div>`;
+  rail.firstElementChild.replaceChildren(
+    el('div', 'chips', ...STARTS.map((s, i) => {
+      const btn = elAttrs('button', 'chip', { 'data-start': true }, s);
+      btn.style.animationDelay = `${150 + i * 70}ms`;
+      return btn;
+    })),
+  );
   rail.classList.add('open');
 }
 const closeStarters = () => { if (V === 'a' && !wiz) rail.classList.remove('open'); };
@@ -559,7 +679,7 @@ function updateMulti() {
   const narrow = comp.clientWidth - 10 - 88 - 4 - 8;
   const on = !rec && (v.includes('\n') || textWidth(v) > narrow - 2);
   if (on === comp.classList.contains('multi')) return;
-  const parts = [$('[data-plus]', comp), $('.field', comp), action];
+  const parts = [qs('[data-plus]', comp), qs('.field', comp), action];
   const before = parts.map((n) => n.getBoundingClientRect());
   comp.classList.toggle('multi', on);
   parts.forEach((n, i) => {
@@ -589,9 +709,17 @@ function refresh() {
 }
 
 function setImg(src) {
-  img = src; const p = $('.preview', screen);
-  p.hidden = !src;
-  p.innerHTML = src ? `<img src="${src}" alt="Selected photo"><button aria-label="Remove photo" data-rm>${I.plus}</button>` : '';
+  const safeSrc = isSafeImageUrl(src) ? src : null;
+  img = safeSrc; const p = qs('.preview', screen);
+  p.hidden = !safeSrc;
+  if (safeSrc) {
+    p.replaceChildren(
+      elAttrs('img', null, { src: safeSrc, alt: 'Selected photo' }),
+      elAttrs('button', null, { 'aria-label': 'Remove photo', 'data-rm': true }, svgIcon('plus')),
+    );
+  } else {
+    p.replaceChildren();
+  }
   refresh();
 }
 function readFile(f) {
@@ -603,18 +731,28 @@ function pick(camera) { camera ? file.setAttribute('capture', 'environment') : f
 function toggleAttach() {
   if (V === 'c') return pick(false);
   if (V === 'a') {
-    const open = $('.menu', comp);
+    const open = qs('.menu', comp);
     if (open) { open.remove(); comp.classList.remove('open'); return; }
-    comp.append(el('div', 'menu mono', `<button data-pick="lib">${I.photo}Photo library</button><button data-pick="cam">${I.cam}Take photo</button>`));
+    comp.appendChild(el('div', 'menu mono',
+      elAttrs('button', null, { 'data-pick': 'lib' }, svgIcon('photo'), 'Photo library'),
+      elAttrs('button', null, { 'data-pick': 'cam' }, svgIcon('cam'), 'Take photo'),
+    ));
     comp.classList.add('open'); return;
   }
   if (trayMode === 'attach') { comp.classList.remove('open'); wiz ? showKeys() : (tray.classList.remove('open'), trayMode = null); return; }
   trayMode = 'attach'; comp.classList.add('open');
-  tray.firstElementChild.innerHTML = `<div class="keys"><button class="key" data-pick="lib">${I.photo}<b>Photo library</b></button><button class="key" data-pick="cam" style="animation-delay:50ms">${I.cam}<b>Camera</b></button></div>`;
+  const camBtn = elAttrs('button', 'key', { 'data-pick': 'cam' }, svgIcon('cam'), el('b', null, 'Camera'));
+  camBtn.style.animationDelay = '50ms';
+  tray.firstElementChild.replaceChildren(
+    el('div', 'keys',
+      elAttrs('button', 'key', { 'data-pick': 'lib' }, svgIcon('photo'), el('b', null, 'Photo library')),
+      camBtn,
+    ),
+  );
   tray.classList.add('open');
 }
 function closeAttach() {
-  $('.menu', comp)?.remove(); comp.classList.remove('open');
+  qs('.menu', comp)?.remove(); comp.classList.remove('open');
   if (V === 'b' && trayMode === 'attach') { wiz ? showKeys() : (tray.classList.remove('open'), trayMode = null); }
 }
 
@@ -622,16 +760,16 @@ function closeAttach() {
 function startRec(locked) {
   if (rec || busy) return;
   closeAttach();
-  const bars = [...$('.wave', comp)?.children || []];
+  const bars = [...qs('.wave', comp)?.children || []];
   const levels = bars.map(() => .12);
   rec = { t0: Date.now(), n: 0, before: input.value, words: VOICE.split(' ') };
   comp.classList.add('rec'); comp.classList.toggle('locked', !!locked);
   if (V !== 'b') action.dataset.state = 'check';
   if (V === 'c') { action.disabled = false; input.value = ''; }
   if (V === 'b') {
-    $('.slide', comp).hidden = !!locked; $('.cancel', comp).hidden = !locked;
+    qs('.slide', comp).hidden = !!locked; qs('.cancel', comp).hidden = !locked;
     if (locked) action.dataset.state = 'send';
-    else screen.append(el('div', 'lockhint', `${I.up}<span class="mono">Lock</span>`));
+    else screen.appendChild(el('div', 'lockhint', svgIcon('up'), el('span', 'mono', 'Lock')));
   }
   const tick = () => {
     const secs = Math.floor((Date.now() - rec.t0) / 1000);
@@ -648,7 +786,7 @@ async function stopRec(ok) {
   const t = run, r = rec, secs = Math.floor((Date.now() - r.t0) / 1000);
   clearInterval(r.iv); rec = null; hold = null;
   comp.classList.remove('rec', 'locked'); comp.style.removeProperty('--dx'); comp.style.removeProperty('--dxp');
-  $('.lockhint', screen)?.remove();
+  qs('.lockhint', screen)?.remove();
   screen.querySelectorAll('.wave i').forEach((b) => { b.style.transform = ''; });
   if (V === 'a' && ok) {
     comp.classList.add('trans'); action.dataset.state = 'mic';
@@ -662,8 +800,8 @@ async function stopRec(ok) {
 }
 
 function tip(text) {
-  $('.tip', screen)?.remove();
-  const n = el('div', 'tip mono', text); screen.append(n); setTimeout(() => n.remove(), 1600);
+  qs('.tip', screen)?.remove();
+  const n = el('div', 'tip mono', text); screen.appendChild(n); setTimeout(() => n.remove(), 1600);
 }
 
 function bind() {
@@ -680,7 +818,7 @@ function bind() {
   file.addEventListener('change', () => { readFile(file.files[0]); file.value = ''; closeAttach(); });
 
   /* Keep the text field focused when a composer button is pressed, so the keyboard stays up. */
-  $('.dock', screen).addEventListener('mousedown', (e) => { if (e.target.closest('button')) e.preventDefault(); });
+  qs('.dock', screen).addEventListener('mousedown', (e) => { if (e.target.closest('button')) e.preventDefault(); });
 
   screen.addEventListener('click', (e) => {
     const b = e.target.closest('button'); if (!b) return;
@@ -715,7 +853,7 @@ function bind() {
       if (dy < -56) {
         hold.locked = true; comp.classList.add('locked'); action.dataset.state = 'send';
         comp.style.removeProperty('--dx'); comp.style.removeProperty('--dxp');
-        $('.lockhint', screen)?.remove(); $('.slide', comp).hidden = true; $('.cancel', comp).hidden = false;
+        qs('.lockhint', screen)?.remove(); qs('.slide', comp).hidden = true; qs('.cancel', comp).hidden = false;
       }
     });
     const up = () => {
@@ -728,7 +866,7 @@ function bind() {
   }
 
   if (V === 'c') {
-    const w = $('.write', screen);
+    const w = qs('.write', screen);
     w.addEventListener('dragover', (e) => { e.preventDefault(); w.classList.add('over'); });
     w.addEventListener('dragleave', () => w.classList.remove('over'));
     w.addEventListener('drop', (e) => { e.preventDefault(); w.classList.remove('over'); readFile(e.dataTransfer.files[0]); });
@@ -750,8 +888,8 @@ document.querySelectorAll('.seg button').forEach((b) => b.addEventListener('clic
   if (location.hash.slice(1) === name) mount(b.dataset.v); else location.hash = name;
 }));
 addEventListener('hashchange', go);
-$('#restart').addEventListener('click', () => mount(V));
-$('#slow').addEventListener('click', (e) => {
+qs('#restart').addEventListener('click', () => mount(V));
+qs('#slow').addEventListener('click', (e) => {
   slow = !slow; e.currentTarget.setAttribute('aria-pressed', slow);
   screen.style.setProperty('--s', S());
 });
