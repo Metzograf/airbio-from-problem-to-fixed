@@ -11,7 +11,7 @@ import {
   type ParallelTicket,
   type TicketStatus,
 } from "@/lib/playbooks";
-import { formatGuestSafeDraft } from "@/lib/guest-safe-draft";
+import { formatGuestSafeDraft, stripPastTimes } from "@/lib/guest-safe-draft";
 
 export interface HandoverEvent {
   caseId: string;
@@ -470,11 +470,17 @@ export function submitDepartmentReply(
   const ticket = existing.tickets.find((t) => t.id === ticketId);
   if (!ticket || !internalReply.trim()) return;
 
-  const { draft, targetStep, targetTimeWindow } = formatGuestSafeDraft(
+  const formatted = formatGuestSafeDraft(
     ticket.team,
     internalReply.trim(),
     ticket
   );
+  const { targetStep, targetTimeWindow } = formatted;
+  // A guest draft may only name a clock time that is still ahead of the
+  // case's simulated clock.
+  const draft = timeShort
+    ? stripPastTimes(formatted.draft, timeShort).text
+    : formatted.draft;
 
   const updatedTickets = existing.tickets.map((t) =>
     t.id === ticketId
@@ -658,7 +664,9 @@ export function dispatchOperationalEvent(
               role: "team",
               senderLabel: teamMessage?.senderLabel ?? "Arbio team",
               body,
-              timeIso: event.at,
+              // Sent when the event is replayed: its scripted time, or the
+              // clock if that is already later.
+              timeIso: laterIso(existing.clockIso, event.at) ?? event.at,
               source: "operational_event",
               eventId: event.id,
             },

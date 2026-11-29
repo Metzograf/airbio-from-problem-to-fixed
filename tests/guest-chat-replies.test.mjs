@@ -263,3 +263,54 @@ test("Source labels: guests get short labels, internal sources stay hidden, API 
     assert.match(body, /\n\s+sources: \w+\.sources,/);
   }
 });
+
+test("Danger signals: 112 first and safety flag, also for 'I can smell some gas' (route, no model)", async (t) => {
+  const jitiPath = path.join(ROOT, "node_modules", "jiti");
+  if (!fs.existsSync(jitiPath)) {
+    t.skip("jiti not installed");
+    return;
+  }
+  const { createRequire } = await import("node:module");
+  const require = createRequire(import.meta.url);
+  const { createJiti } = require(jitiPath);
+  const jiti = createJiti(import.meta.url, { alias: { "@": ROOT } });
+  const previous = process.env.USE_FIXTURE;
+  process.env.USE_FIXTURE = "1";
+  try {
+    const route = await jiti.import(path.join(ROOT, "app/api/demo/chat/route.ts"));
+    const { randomUUID } = await import("node:crypto");
+    const post = async (message) => {
+      const res = await route.POST(
+        new Request("http://localhost/api/demo/chat", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ sessionId: `s-${randomUUID()}`, messages: [], message }),
+        })
+      );
+      return res.json();
+    };
+
+    for (const message of ["I can smell some gas", "There is water dripping from the ceiling"]) {
+      const data = await post(message);
+      assert.ok(data.reply.startsWith("If anyone is in danger, please call 112 now."), `${message}: ${data.reply}`);
+      assert.equal(data.safety, true, message);
+      assert.equal(data.handover, true, message);
+    }
+    const de = await post("Ich rieche Gas in der Küche");
+    assert.ok(de.reply.startsWith("Wenn jemand in Gefahr ist, ruf bitte sofort die 112 an."), de.reply);
+    assert.equal(de.safety, true);
+
+    // Not danger: the smoke detector keeps its wizard, a lock-out gets no 112 line.
+    const beep = await post("The smoke detector is beeping");
+    assert.equal(beep.wizard?.wizardId, "building_emergency");
+    const locked = await post("I am locked out");
+    assert.ok(!locked.reply.includes("112"), locked.reply);
+    assert.notEqual(locked.safety, true);
+    const hair = await post("Is there a hairdryer in the apartment?");
+    assert.notEqual(hair.safety, true);
+    assert.deepEqual(hair.guestSources, []);
+  } finally {
+    if (previous === undefined) delete process.env.USE_FIXTURE;
+    else process.env.USE_FIXTURE = previous;
+  }
+});

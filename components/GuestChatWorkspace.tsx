@@ -46,6 +46,7 @@ import {
   SuggestionChip,
 } from "@/components/ui";
 import { GuestProgressCard } from "@/components/GuestProgressCard";
+import { stripPastTimes } from "@/lib/guest-safe-draft";
 
 type FeedItem =
   | {
@@ -167,46 +168,11 @@ function isScenarioText(text: string): boolean {
 }
 
 /**
- * The scripted handover intro and the first card text must not mention
- * facts the guest has not written yet. Each guard removes one clause from
- * the playbook text (lib/playbooks.ts) until a guest message contains it.
- */
-const INTRO_FACT_GUARDS: Array<{ clause: RegExp; guestSaid: RegExp }> = [
-  // S01: "The bedroom is under the roof" arrives at 09:11.
-  { clause: /\s+for the bedroom under the roof/g, guestSaid: /roof|bedroom/i },
-  // S04: "The radiators are cold too" arrives at 09:10.
-  { clause: /\s+and the radiators/g, guestSaid: /radiator/i },
-  // S09: the guest names the FRITZ Box instead of the Vodafone Station at 09:20.
-  {
-    clause: /,\s*and that the router tip did not match your apartment/g,
-    guestSaid: /fritz/i,
-  },
-];
-
-function guardUnwrittenFacts(text: string, guestTexts: string[]): string {
-  let next = text;
-  for (const guard of INTRO_FACT_GUARDS) {
-    if (!guestTexts.some((t) => guard.guestSaid.test(t))) {
-      next = next.replace(guard.clause, "");
-    }
-  }
-  return next;
-}
-
-/**
  * Guest Communication person on shift at a simulated time (people.json via
  * ownerForTeamAt in lib/playbooks.ts): Lena before 15:00, Tomás 15:00–23:00.
  */
 function guestCommSpeakerAt(city: CaseCity | null, hhmm: string): string {
   return ownerForTeamAt("Guest Communication", city, hhmm).owner || TEAM_SENDER;
-}
-
-/** The intro names Lena; another shift person speaks with their own name. */
-function introForSpeaker(intro: string, speaker: string): string {
-  if (speaker === TEAM_SENDER) return intro;
-  const firstName = speaker.trim().split(/\s+/)[0];
-  if (!firstName || firstName === "Lena") return intro;
-  return intro.replace(/\bLena\b/g, firstName);
 }
 
 function toConversationMessage(
@@ -367,37 +333,48 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
 
     const before = getCaseStoreState(caseId);
     const history = historyFor(before, bundle);
-    const guestTexts = history.filter((m) => m.sentBy === null).map((m) => m.body);
+
+    // The intro is signed by the shift person at the simulated time.
+    const speakerBlueprint = createPatternBlueprint(
+      bundle.caseId,
+      bundle.title,
+      bundle.whatIsGoingOn,
+      bundle.reservation.guest.firstName,
+      bundle.unit.profile.name,
+      {
+        speakerFirstName:
+          speaker === TEAM_SENDER ? undefined : speaker.split(/\s+/)[0],
+      }
+    );
 
     const intro: SimulatedMessage = {
       id: `team-intro-${Date.now()}`,
       role: "team",
-      senderLabel: speaker,
-      body: guardUnwrittenFacts(
-        introForSpeaker(blueprint.humanIntroMessage, speaker),
-        guestTexts
-      ),
+      // The Emergency Plan intro is signed "the Arbio team", without a name.
+      senderLabel:
+        speakerBlueprint.patternId === "safety_emergency" ? TEAM_SENDER : speaker,
+      body: speakerBlueprint.humanIntroMessage,
       timeIso: humanTimeIso,
       source: "handover_intro",
     };
     appendSimulatedMessage(caseId, intro);
 
     const initialProgress: GuestProgressState = {
-      ...blueprint.initialProgress,
-      nowCardBody: guardUnwrittenFacts(
-        blueprint.initialProgress.nowCardBody,
-        guestTexts
-      ),
+      ...speakerBlueprint.initialProgress,
       reportedTime: firstGuestTimeToday(history) ?? humanTimeShort,
       // A cause is only stamped when the plan knows one (S01: the reset did
       // not hold); generic plans start at "Reported" without a time.
-      causeFoundTime: blueprint.initialProgress.causeFoundTime
+      causeFoundTime: speakerBlueprint.initialProgress.causeFoundTime
         ? `TODAY ${humanTimeShort}`
         : undefined,
       lastUpdatedAt: humanTimeShort,
     };
 
-    activateParallelPlan(caseId, blueprint.initialTickets, initialProgress);
+    activateParallelPlan(
+      caseId,
+      speakerBlueprint.initialTickets,
+      initialProgress
+    );
 
     setIsPending(false);
 
@@ -602,11 +579,15 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
   function handleTriggerOperationalEvent(ev: OperationalEvent) {
     if (!storedCase.planActivated || isPending) return;
     if (eventBlockReason(ev)) return;
+    // The message goes out at the event time or, if the clock is already
+    // later, at the clock; a clock time already past is taken out.
+    const sendIso =
+      Date.parse(clockIso) > Date.parse(ev.at) ? clockIso : ev.at;
     const teamMessage = ev.teamMessage
       ? {
           senderLabel:
             ev.teamMessageAuthor ?? guestCommSpeakerAt(city, ev.timeShort),
-          body: ev.teamMessage,
+          body: stripPastTimes(ev.teamMessage, simulatedTimeLabel(sendIso)).text,
         }
       : undefined;
     dispatchOperationalEvent(caseId, ev, teamMessage);

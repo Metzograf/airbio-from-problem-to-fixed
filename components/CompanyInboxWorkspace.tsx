@@ -176,6 +176,25 @@ function categorizeCases(list: LiveCaseState[]) {
   return { newCases, inProgress, aiHandled, resolved };
 }
 
+/** Emergency plan after a safety report (HOW_WE_WORK 11). */
+function isEmergencyCase(c: LiveCaseState): boolean {
+  return c.patternId === "safety_emergency" || Boolean(c.safetyEscalatedAt);
+}
+
+/** Berlin HH:MM for an epoch ms value. */
+function berlinTimeOf(ms: number): string {
+  try {
+    return new Intl.DateTimeFormat("en-GB", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+      timeZone: "Europe/Berlin",
+    }).format(new Date(ms));
+  } catch {
+    return "";
+  }
+}
+
 /** The case an operator would pick first: top of New, then In Progress, ... */
 function topPriorityCase(list: LiveCaseState[]): LiveCaseState | null {
   const c = categorizeCases(list);
@@ -401,6 +420,12 @@ function CollapsibleCategory({
                         {item.messages.slice(-1)[0]?.timestamp ?? ""}
                       </span>
                     </div>
+                    {isEmergencyCase(item) ||
+                    safeSeverity(item.severity) === "urgent" ? (
+                      <span className="mt-0.5 block font-mono text-label-s uppercase text-[var(--status-urgent-fg)]">
+                        {isEmergencyCase(item) ? "EMERGENCY · URGENT" : "URGENT"}
+                      </span>
+                    ) : null}
                     <p className="mt-0.5 truncate text-xs text-fg-subtle">
                       {latestGuestMsg}
                     </p>
@@ -790,9 +815,7 @@ function PendingGuestDraftItem({
   onDismiss: () => void;
 }) {
   const authorTeam =
-    (draft as LivePendingGuestDraft & { authorTeam?: ArbioTeam }).authorTeam ??
-    teamForPerson(draft.author) ??
-    draft.department;
+    draft.authorTeam ?? teamForPerson(draft.author) ?? draft.department;
   const ticketTeamDiffers = draft.department !== authorTeam;
   const [text, setText] = useState(draft.guestMessageDraft);
   const [confirmDismiss, setConfirmDismiss] = useState(false);
@@ -1035,6 +1058,7 @@ export function CompanyInboxWorkspace({
   selectedSessionIdRef.current = selectedSessionId;
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
   const [directChatInput, setDirectChatInput] = useState("");
+  const directInputRef = useRef<HTMLTextAreaElement | null>(null);
   const [refinePrompt, setRefinePrompt] = useState("");
   const [refining, setRefining] = useState(false);
   const [proposal, setProposal] = useState<{
@@ -2363,6 +2387,11 @@ export function CompanyInboxWorkspace({
                 {!activeCase.handover && !activeCase.planActivated ? (
                   <Badge variant="neutral">AI HANDLED</Badge>
                 ) : null}
+                {isEmergencyCase(activeCase) ? (
+                  <Badge variant="status" status="urgent">
+                    EMERGENCY PLAN
+                  </Badge>
+                ) : null}
                 <Badge
                   variant="status"
                   status={
@@ -2428,6 +2457,43 @@ export function CompanyInboxWorkspace({
                 </div>
               ) : null}
 
+              {isEmergencyCase(activeCase) &&
+              activeCase.planActivated &&
+              !activeCase.dispatchApproved ? (
+                <div
+                  role="status"
+                  className="flex flex-col gap-2 rounded-[var(--radius-lg)] bg-[var(--status-urgent-bg)] px-3 py-2.5 text-[var(--status-urgent-fg)]"
+                >
+                  <span className="font-mono text-label-s uppercase">
+                    EMERGENCY PLAN WAITS
+                  </span>
+                  <p className="text-xs leading-4">
+                    Emergency plan waits for dispatch: its tickets start only
+                    after Approve &amp; dispatch all. Do not wait for it with
+                    the guest. Send the first message within 5 minutes as a
+                    direct team message, saying what happens next (HOW_WE_WORK
+                    11.3)
+                    {activeCase.safetyEscalatedAt
+                      ? `. Safety report at ${berlinTimeOf(activeCase.safetyEscalatedAt)}, first message due by ${berlinTimeOf(activeCase.safetyEscalatedAt + 5 * 60_000)}.`
+                      : "."}
+                  </p>
+                  {canSendToGuest ? (
+                    <div>
+                      <Button
+                        variant="tertiary"
+                        size="sm"
+                        onClick={() => {
+                          if (!chatOpen) handleToggleChatOpen();
+                          setTimeout(() => directInputRef.current?.focus(), 50);
+                        }}
+                      >
+                        Write first message
+                      </Button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
               {activeCase.appliedLearnings &&
               activeCase.appliedLearnings.length > 0 ? (
                 <div className="flex items-center justify-between gap-2 rounded-[var(--radius-lg)] bg-[var(--color-dark-60)] px-3 py-2">
@@ -2452,7 +2518,9 @@ export function CompanyInboxWorkspace({
                   {!activeCase.planActivated
                     ? "AI ASSISTANT"
                     : !activeCase.dispatchApproved
-                      ? "READY FOR APPROVAL"
+                      ? isEmergencyCase(activeCase)
+                        ? "WAITS FOR DISPATCH"
+                        : "READY FOR APPROVAL"
                       : "DISPATCHED"}
                 </span>
                 {!activeCase.planActivated ? (
@@ -2523,13 +2591,15 @@ export function CompanyInboxWorkspace({
                 </div>
                 <div className="flex flex-col gap-1.5">
                   {availableEvents.map((ev) => {
-                    // The case record (polled every 2 s) is fresher than
-                    // the event list, so the local check comes first.
+                    // Server view (applied, missingEventIds) first; the
+                    // local check covers an older payload without them.
                     const appliedIds = activeCase.appliedEventIds ?? [];
-                    const applied = appliedIds.includes(ev.id);
-                    const missing = (ev.requiresEventIds ?? []).filter(
-                      (id) => !appliedIds.includes(id)
-                    );
+                    const applied = ev.applied ?? appliedIds.includes(ev.id);
+                    const missing =
+                      ev.missingEventIds ??
+                      (ev.requiresEventIds ?? []).filter(
+                        (id) => !appliedIds.includes(id)
+                      );
                     const missingTimes = missing.map(
                       (id) =>
                         availableEvents.find((e) => e.id === id)?.timeShort ??
@@ -3423,6 +3493,7 @@ export function CompanyInboxWorkspace({
                 {canSendToGuest ? (
                   <div className="flex items-end gap-2 rounded-[var(--radius-2xl)] border border-[var(--divider-medium)] bg-bg p-1.5 pl-3 focus-within:border-[var(--divider-strong)]">
                     <textarea
+                      ref={directInputRef}
                       rows={1}
                       value={directChatInput}
                       onChange={(e) => setDirectChatInput(e.target.value)}

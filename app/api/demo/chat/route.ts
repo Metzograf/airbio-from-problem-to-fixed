@@ -55,6 +55,7 @@ import {
   type WizardLanguage,
 } from "@/lib/demo-wizards";
 import { bestQuotableLine, isAcknowledgementOnly } from "@/lib/keyword-match";
+import { detectSafetySignal } from "@/lib/playbooks";
 
 export const runtime = "nodejs";
 
@@ -335,8 +336,12 @@ function assessMessageSpecificity(
   const lower = message.toLowerCase();
   const priorAssistant = priorBotText(history);
 
-  // 1. Safety / urgent emergencies: confidence 1.0 -> never stall with a wizard
-  if (/(gas smell|smell gas|gasgeruch|fire|feuer|water leak|wasserleck|flood|injury|verletzt|police|polizei)/i.test(lower)) {
+  // 1. Safety / urgent emergencies: confidence 1.0 -> never stall with a wizard.
+  //    ("smoke detector beeping" is not a danger signal: it keeps its wizard.)
+  if (
+    /(gas smell|smell gas|gasgeruch|fire|feuer|water leak|wasserleck|flood|injury|verletzt|police|polizei)/i.test(lower) ||
+    detectSafetySignal(message) === "danger"
+  ) {
     return { confidence: 1.0, directReason: "safety_emergency" };
   }
 
@@ -412,11 +417,7 @@ function runGroundedFallback(
   const de = language === "de";
 
   // Safety first: danger signals always point to 112 and hand over (HOW_WE_WORK 11.1).
-  if (
-    /(gas smell|smell gas|smells of gas|gasgeruch|riecht nach gas|fire|feuer|brennt|smoke|rauch(?!melder)|water leak|wasserleck|flood|überschwemmung|injury|injured|verletzt|police|polizei|danger|gefahr)/i.test(
-      lower
-    )
-  ) {
+  if (isDangerMessage(message)) {
     return {
       reply: de
         ? `Wenn jemand in Gefahr ist, ruf bitte sofort die 112 an. ${ARBIO_HANDOVER_DE}`
@@ -845,7 +846,7 @@ function recordTurn(params: {
  * HOW_WE_WORK 11.1, or any reply to a message with a danger signal.
  */
 function safetyField(sources: string[], message: string): { safety?: true } {
-  return sources.includes("HOW_WE_WORK 11.1") || (message !== "" && DANGER_SIGNAL_RE.test(message))
+  return sources.includes("HOW_WE_WORK 11.1") || (message !== "" && isDangerMessage(message))
     ? { safety: true }
     : {};
 }
@@ -879,7 +880,7 @@ function directGuestReply(
   existingCase: LiveCaseState | null,
   knowledge: KnowledgeEntry[]
 ): GuardedReply | null {
-  if (DANGER_SIGNAL_RE.test(message)) return null;
+  if (isDangerMessage(message)) return null;
   const de = language === "de";
   if (isAcknowledgementOnly(message)) {
     const handedOver =
@@ -920,6 +921,18 @@ const DANGER_SIGNAL_RE =
   /(gas smell|smell gas|smells of gas|gasgeruch|riecht nach gas|fire|feuer|brennt|smoke|rauch(?!melder)|water leak|wasserleck|flood|überschwemmung|injury|injured|verletzt|police|polizei|danger|gefahr)/i;
 
 /**
+ * Danger signal in a guest message: the local phrase list, or the shared
+ * detector (lib/playbooks detectSafetySignal, built on the keyword guard in
+ * lib/keyword-match), which also catches co-occurrences such as "I can smell
+ * some gas" and other languages. A pure lock-out ("access") is not a danger
+ * signal here: it keeps the lock-out handover, not the 112 line.
+ */
+function isDangerMessage(message: string): boolean {
+  if (!message.trim()) return false;
+  return DANGER_SIGNAL_RE.test(message) || detectSafetySignal(message) === "danger";
+}
+
+/**
  * Reply to a follow-up message in a case that the team already handles: the
  * replanner's fixed acknowledgement (no times, offers or promises), or 112
  * first on a danger signal (HOW_WE_WORK 11.1).
@@ -931,7 +944,7 @@ function activeCaseFollowUpReply(
   planSources: string[]
 ): GuardedReply {
   const de = language === "de";
-  if (DANGER_SIGNAL_RE.test(message)) {
+  if (isDangerMessage(message)) {
     return {
       reply: de
         ? `Wenn jemand in Gefahr ist, ruf bitte sofort die 112 an. ${ARBIO_HANDOVER_DE}`
@@ -1245,7 +1258,9 @@ export async function POST(request: Request) {
     const knowledge = loadAllAiEligibleKnowledge();
 
     // 5. Call Gemini (multimodal text + optional image) when configured
-    if (isGeminiConfigured()) {
+    // A danger signal never goes to the model: the deterministic fallback
+    // puts the 112 line first (HOW_WE_WORK 11.1).
+    if (isGeminiConfigured() && !isDangerMessage(trimmedMessage)) {
       try {
         const modelId = resolveGeminiModel();
         let checkInTime: string | null = null;
