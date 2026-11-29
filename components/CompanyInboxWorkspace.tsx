@@ -2234,17 +2234,17 @@ export function CompanyInboxWorkspace({
             <Card
               surface="secondary"
               density="default"
-              className="flex max-w-lg flex-col items-center gap-3 py-12 text-center"
+              className="flex w-full max-w-2xl flex-col items-center gap-3 py-12 text-center"
             >
               <h1 className="font-display text-h2 font-normal text-fg">
                 Waiting for guest chats
               </h1>
-              <p className="text-sm leading-[21px] text-fg-subtle">
+              <p className="max-w-md text-sm leading-[21px] text-fg-subtle">
                 Every conversation started in /guest appears here automatically.
                 AI-resolved chats stay tucked under AI Handled; escalated cases
                 land in Inbox sorted by priority.
               </p>
-              <div className="flex items-center gap-2 pt-2">
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
                 <Link href="/stays">
                   <Button variant="highlight" size="sm">
                     Open apartments
