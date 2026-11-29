@@ -42,6 +42,8 @@ export interface DemoChatMessage {
   handover?: boolean;
   failed?: boolean;
   timestamp: string;
+  /** Set when a person on the Arbio team wrote the message. Unset means the AI assistant. */
+  author?: string;
   wizardCompletedSummary?: WizardCompletedItem[] | null;
 }
 
@@ -59,6 +61,8 @@ interface MessageThreadProps {
   wizardPendingOptionId: string | null;
   canWizardGoBack: boolean;
   isLoading: boolean;
+  /** Shows the knowledge sources under AI replies. Only for ?debug=true. */
+  showSources?: boolean;
   liveStatus?: LiveGuestStatusInfo | null;
   pendingHandover?: PendingHandoverPrompt | null;
   escalatingHandover?: boolean;
@@ -181,6 +185,7 @@ export function MessageThread({
   wizardPendingOptionId,
   canWizardGoBack,
   isLoading,
+  showSources = false,
   liveStatus,
   pendingHandover = null,
   escalatingHandover = false,
@@ -526,7 +531,8 @@ export function MessageThread({
             const isTeam = msg.role === "team";
             const isSafety = isSafetyReply(msg);
             const isLastMsg = idx === messages.length - 1;
-            const visibleSources = isUser ? [] : guestSourceLabelsFor(msg);
+            const visibleSources =
+              isUser || !showSources ? [] : guestSourceLabelsFor(msg);
 
             return (
               <div
@@ -615,13 +621,12 @@ export function MessageThread({
                     ) : null}
                   </div>
                 ) : (
-                  <span className="px-1 font-mono text-label-s uppercase tabular-nums text-fg-muted">
-                    {isUser
-                      ? msg.timestamp
-                      : isTeam
-                        ? `ARBIO TEAM · ${msg.timestamp}`
-                        : `ARBIO · ${msg.timestamp}`}
-                  </span>
+                  <MessageByline
+                    isUser={isUser}
+                    isTeam={isTeam}
+                    author={msg.author}
+                    timestamp={msg.timestamp}
+                  />
                 )}
               </div>
             );
@@ -720,5 +725,74 @@ export function MessageThread({
         </div>
       ) : null}
     </div>
+  );
+}
+
+function firstName(fullName: string): string {
+  return fullName.trim().split(/\s+/)[0] ?? fullName;
+}
+
+/** Who wrote a message: the AI assistant, or a named person on the team. */
+function MessageByline({
+  isUser,
+  isTeam,
+  author,
+  timestamp,
+}: {
+  isUser: boolean;
+  isTeam: boolean;
+  author?: string;
+  timestamp: string;
+}) {
+  if (isUser) {
+    return (
+      <span className="px-1 text-[12px] leading-4 tabular-nums text-fg-muted">
+        {timestamp}
+      </span>
+    );
+  }
+
+  if (isTeam && !author) {
+    return (
+      <span className="px-1 text-[12px] leading-4 tabular-nums text-fg-muted">
+        <span className="font-medium text-fg">Arbio team</span> · {timestamp}
+      </span>
+    );
+  }
+
+  if (author) {
+    return (
+      <span className="flex items-center gap-1.5 px-1 text-[12px] leading-4 tabular-nums">
+        <span
+          aria-hidden="true"
+          className="flex h-4 w-4 items-center justify-center rounded-full bg-inverse text-[9px] font-medium leading-none text-fg-inverse"
+        >
+          {firstName(author).charAt(0)}
+        </span>
+        <span className="font-medium text-fg">{firstName(author)}</span>
+        <span className="text-fg-muted">Arbio team · {timestamp}</span>
+      </span>
+    );
+  }
+
+  return (
+    <span className="flex items-center gap-1.5 px-1 text-[12px] leading-4 tabular-nums text-fg-muted">
+      <svg
+        width="12"
+        height="12"
+        viewBox="0 0 12 12"
+        fill="none"
+        aria-hidden="true"
+        className="text-fg-subtle"
+      >
+        <path
+          d="M6 1v2.2M6 8.8V11M1 6h2.2M8.8 6H11M2.6 2.6l1.5 1.5M7.9 7.9l1.5 1.5M2.6 9.4l1.5-1.5M7.9 4.1l1.5-1.5"
+          stroke="currentColor"
+          strokeWidth="1.2"
+          strokeLinecap="round"
+        />
+      </svg>
+      <span>Arbio AI Assistant · {timestamp}</span>
+    </span>
   );
 }
