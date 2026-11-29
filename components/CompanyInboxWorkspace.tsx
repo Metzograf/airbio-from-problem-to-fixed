@@ -25,6 +25,7 @@ import type {
   TicketStatus,
   TicketTrack,
 } from "@/lib/playbooks";
+import { ownerForTeamAt } from "@/lib/playbooks";
 import type { LearnedMemoryEntry } from "@/lib/learning-memory";
 import { toGuestStatusView } from "@/lib/guest-status-view";
 import { GuestProgressCard } from "@/components/GuestProgressCard";
@@ -86,19 +87,54 @@ const STATUS_BADGE_MAP: Record<
  * Saturday preset.
  */
 const S01_UNIT_NAME = "Lindenhof Loft 31";
-const S01_QUICK_REPLIES_BY_TEAM: Record<ArbioTeam, string[]> = {
+/**
+ * Each preset that restates a timeline event is offered only after that
+ * event was applied to the case (`requiresEventId`, ids from lib/playbooks.ts
+ * S01 events), so a preset never reveals what happens later. Presets without
+ * it restate facts known from the start (heater in the unit, no free Berlin
+ * unit for the night of 28.11. in reservations).
+ */
+interface QuickReplyPreset {
+  text: string;
+  requiresEventId?: string;
+}
+
+const S01_QUICK_REPLIES_BY_TEAM: Record<ArbioTeam, QuickReplyPreset[]> = {
   "Property Management": [
-    "Electric heater from the hallway cupboard handed over (one heater in the flat).",
-    "Haustechnik Kowalczyk can come today at 16:00 with the weekend surcharge (180 EUR call-out plus hours), or Monday 08:00.",
-    "Ignition electrode broken, part arrives Monday. No safe temporary fix.",
-    "Owner out of office until Monday. Owner wants a call before any repair over 300 EUR.",
+    {
+      text: "Electric heater from the hallway cupboard handed over (one heater in the flat).",
+    },
+    {
+      text: "Haustechnik Kowalczyk can come today at 16:00 with the weekend surcharge (180 EUR call-out plus hours), or Monday 08:00.",
+      requiresEventId: "ev-s01-1140",
+    },
+    {
+      text: "Ignition electrode broken, part arrives Monday. No safe temporary fix.",
+      requiresEventId: "ev-s01-1645",
+    },
+    {
+      text: "Owner out of office until Monday. Owner wants a call before any repair over 300 EUR.",
+      requiresEventId: "ev-s01-1210",
+    },
   ],
-  "Central Ops": ["Availability check: no free Berlin unit for tonight."],
+  "Central Ops": [{ text: "Availability check: no free Berlin unit for tonight." }],
   "Guest Communication": [
-    "Visit announced to the guest. Nobody enters if the guest says no (HOW_WE_WORK 7.4).",
+    {
+      // A visit exists only once the technician offered one (11:40).
+      text: "Visit announced to the guest. Nobody enters if the guest says no (HOW_WE_WORK 7.4).",
+      requiresEventId: "ev-s01-1140",
+    },
   ],
   "Guest Experience": [],
 };
+
+function s01PresetsFor(team: ArbioTeam, appliedEventIds: string[]): string[] {
+  return (S01_QUICK_REPLIES_BY_TEAM[team] ?? [])
+    .filter(
+      (p) => !p.requiresEventId || appliedEventIds.includes(p.requiresEventId)
+    )
+    .map((p) => p.text);
+}
 
 /** Unknown or missing severity sorts with "unclear", never above a known one. */
 function severityRank(severity: CaseSeverity | undefined): number {
@@ -158,7 +194,12 @@ type CaseEventOption = {
   timeShort: string;
   label: string;
   requiresEventIds?: string[];
+  /** Operator reason shown while required events are missing. */
+  requiresNote?: string;
   answersGuestMessageAt?: string;
+  /** Server view: already applied / required ids not applied yet. */
+  applied?: boolean;
+  missingEventIds?: string[];
 };
 
 /**
@@ -202,7 +243,7 @@ function teamInitials(team: ArbioTeam | undefined): string {
  * the summary of the plan itself. `planSummary` is used when the store has it.
  */
 function operatorPlanSummary(c: LiveCaseState): string {
-  const explicit = (c as LiveCaseState & { planSummary?: string }).planSummary;
+  const explicit = c.planSummary;
   if (explicit && explicit.trim()) return explicit.trim();
 
   if (!c.planActivated && !c.handover) {
@@ -374,12 +415,27 @@ function CollapsibleCategory({
   );
 }
 
-const DEFAULT_OWNER_BY_TEAM: Record<ArbioTeam, string> = {
-  "Guest Communication": "Lena Hartmann",
-  "Property Management": "Sophie Wendt",
-  "Central Ops": "Felix Brandt",
-  "Guest Experience": "Priya Menon (Mon–Fri)",
-};
+/** Current wall-clock HH:MM in Europe/Berlin (the live roster clock). */
+function berlinHHMM(date: Date = new Date()): string {
+  try {
+    return new Intl.DateTimeFormat("en-GB", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+      timeZone: "Europe/Berlin",
+    }).format(date);
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Owner for a new or moved ticket: the person on shift now, from the
+ * Saturday roster in lib/playbooks.ts `ownerForTeamAt` (people.json).
+ */
+function shiftOwnerFor(team: ArbioTeam, city: string | undefined): string {
+  return ownerForTeamAt(team, city ?? null, berlinHHMM()).owner;
+}
 
 const ALL_TEAMS: ArbioTeam[] = [
   "Guest Communication",
@@ -390,6 +446,7 @@ const ALL_TEAMS: ArbioTeam[] = [
 
 function CollapsibleSubTicket({
   ticket,
+  cityName,
   dispatchApproved,
   presets,
   onSetStatus,
@@ -398,6 +455,8 @@ function CollapsibleSubTicket({
   onDeleteTicket,
 }: {
   ticket: ParallelTicket;
+  /** City of the case, for the on-call owner when the team changes. */
+  cityName?: string;
   dispatchApproved: boolean;
   presets: string[];
   onSetStatus: (status: TicketStatus) => void;
@@ -495,7 +554,7 @@ function CollapsibleSubTicket({
                   onChange={(e) => {
                     const nextTeam = e.target.value as ArbioTeam;
                     setEditTeam(nextTeam);
-                    setEditOwner(DEFAULT_OWNER_BY_TEAM[nextTeam]);
+                    setEditOwner(shiftOwnerFor(nextTeam, cityName));
                   }}
                   className="h-9 rounded-[var(--radius-lg)] border border-divider bg-bg px-2.5 text-xs text-fg focus:border-[var(--divider-strong)] focus:outline-none"
                 >
@@ -566,7 +625,7 @@ function CollapsibleSubTicket({
                         detail: editDetail.trim(),
                         track: editTrack,
                         team: editTeam,
-                        owner: editOwner.trim() || DEFAULT_OWNER_BY_TEAM[editTeam],
+                        owner: editOwner.trim() || shiftOwnerFor(editTeam, cityName),
                         dueLabel: editDue.trim() || "TODAY",
                       });
                       setEditing(false);
@@ -2464,6 +2523,8 @@ export function CompanyInboxWorkspace({
                 </div>
                 <div className="flex flex-col gap-1.5">
                   {availableEvents.map((ev) => {
+                    // The case record (polled every 2 s) is fresher than
+                    // the event list, so the local check comes first.
                     const appliedIds = activeCase.appliedEventIds ?? [];
                     const applied = appliedIds.includes(ev.id);
                     const missing = (ev.requiresEventIds ?? []).filter(
@@ -2476,7 +2537,8 @@ export function CompanyInboxWorkspace({
                     );
                     const blockedReason =
                       missing.length > 0
-                        ? `Apply ${missingTimes.join(" and ")} first. This event depends on it.`
+                        ? (ev.requiresNote?.trim() ||
+                          `Apply ${missingTimes.join(" and ")} first.`)
                         : null;
                     const disabled = busy || applied || Boolean(blockedReason);
                     return (
@@ -3150,7 +3212,7 @@ export function CompanyInboxWorkspace({
                               detail: newDetail.trim(),
                               track: newTrack,
                               team: newTeam,
-                              owner: DEFAULT_OWNER_BY_TEAM[newTeam],
+                              owner: shiftOwnerFor(newTeam, activeCase.cityName),
                               dueLabel: newDue.trim() || "TODAY",
                             },
                           });
@@ -3169,10 +3231,14 @@ export function CompanyInboxWorkspace({
                   <CollapsibleSubTicket
                     key={ticket.id}
                     ticket={ticket}
+                    cityName={activeCase.cityName}
                     dispatchApproved={activeCase.dispatchApproved}
                     presets={
                       activeCase.unitName === S01_UNIT_NAME
-                        ? (S01_QUICK_REPLIES_BY_TEAM[ticket.team] ?? [])
+                        ? s01PresetsFor(
+                            ticket.team,
+                            activeCase.appliedEventIds ?? []
+                          )
                         : []
                     }
                     onSetStatus={(status) =>
