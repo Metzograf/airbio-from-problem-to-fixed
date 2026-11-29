@@ -78,6 +78,32 @@ body {
 .composer-shimmer { animation: composer-shimmer 1.1s ease-in-out infinite; }
 .status-dot-breathe { animation: status-dot-breathe 2.1s ease-in-out infinite; }
 
+/* Taste-skill micro-interaction layer (Arbio brand: flat, no drop shadows) */
+@keyframes case-enter {
+  from { opacity: 0; transform: translateY(6px); }
+}
+.case-enter {
+  animation: case-enter 220ms cubic-bezier(.22, 1, .36, 1) backwards;
+}
+
+.arbio-btn {
+  transition:
+    background-color 150ms cubic-bezier(.2, .8, .2, 1),
+    border-color 150ms cubic-bezier(.2, .8, .2, 1),
+    color 150ms cubic-bezier(.2, .8, .2, 1),
+    opacity 150ms cubic-bezier(.2, .8, .2, 1),
+    transform 150ms cubic-bezier(.2, .8, .2, 1);
+}
+@media (hover: hover) and (pointer: fine) {
+  .arbio-btn:not(:disabled):hover {
+    transform: translateY(-1px);
+  }
+}
+.arbio-btn:not(:disabled):active {
+  transform: translateY(1px) scale(0.985);
+  transition-duration: 90ms;
+}
+
 /* Single-line pill rail: scrolls sideways, hides its scrollbar, fades at the edges. */
 .composer-pills {
   scrollbar-width: none;
@@ -87,5 +113,6 @@ body {
 .composer-pills::-webkit-scrollbar { display: none; }
 
 @media (prefers-reduced-motion: reduce) {
-  .composer-rise, .composer-pop, .composer-fade, .composer-shimmer, .status-dot-breathe { animation: none; }
+  .composer-rise, .composer-pop, .composer-fade, .composer-shimmer, .status-dot-breathe, .case-enter { animation: none; }
+  .arbio-btn:not(:disabled):hover, .arbio-btn:not(:disabled):active { transform: none; }
 }
