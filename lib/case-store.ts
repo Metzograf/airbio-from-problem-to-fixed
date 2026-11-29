@@ -2,6 +2,7 @@
 
 import { useSyncExternalStore } from "react";
 import type { CaseInterpretation, HandoverReason } from "@/lib/schemas";
+import type { AccessCredentialItem } from "@/lib/guest-credentials";
 import {
   applyOperationalEvent,
   syncGuestProgressFromTicketUpdate,
@@ -77,6 +78,8 @@ export interface SimulatedMessage {
   /** Simulated time, ISO 8601 with the Europe/Berlin offset (+01:00 in November). */
   timeIso: string;
   source: SimulatedMessageSource;
+  /** Verified guest credentials (Wi-Fi password, lock codes) rendered as custom cards. */
+  credentials?: AccessCredentialItem[];
   /** Scripted guest message (chip) this message was sent from. */
   chipId?: string;
   /** Operational event that posted this message. */

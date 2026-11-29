@@ -7,6 +7,7 @@ import {
   OPERATOR_SESSION_MAX_AGE_S,
   verifyRawOperatorSecret,
 } from "@/lib/operator-auth";
+import { checkRateLimit, rateLimitResponse } from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -16,12 +17,21 @@ const UnlockSchema = z.object({
 });
 
 /**
- * Exchanges the operator secret for a signed, expiring session token.
+ * Exchanges the operator secret for a signed, expiring HttpOnly session cookie.
  * - "configured": the secret must match ARBIO_OPERATOR_TOKEN (constant time).
  * - "dev-open": any non-empty secret unlocks (local demo only, logged).
  * - "unavailable" (production without ARBIO_OPERATOR_TOKEN): 503, fail closed.
  */
 export async function POST(request: Request) {
+  const rl = checkRateLimit(request, {
+    key: "operator-session",
+    limit: 15,
+    windowMs: 5 * 60 * 1000,
+  });
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   const mode = getOperatorAuthMode();
   if (mode === "unavailable") {
     return NextResponse.json(
@@ -64,7 +74,6 @@ export async function POST(request: Request) {
   const sessionToken = issueServerOperatorToken();
   const response = NextResponse.json({
     ok: true,
-    operatorToken: sessionToken,
     expiresInSeconds: OPERATOR_SESSION_MAX_AGE_S,
   });
   response.cookies.set(OPERATOR_SESSION_COOKIE, sessionToken, {
@@ -73,6 +82,19 @@ export async function POST(request: Request) {
     secure: process.env.NODE_ENV === "production",
     path: "/",
     maxAge: OPERATOR_SESSION_MAX_AGE_S,
+  });
+  return response;
+}
+
+/** Clears the HttpOnly operator session cookie. */
+export async function DELETE() {
+  const response = NextResponse.json({ ok: true });
+  response.cookies.set(OPERATOR_SESSION_COOKIE, "", {
+    httpOnly: true,
+    sameSite: "strict",
+    secure: process.env.NODE_ENV === "production",
+    path: "/",
+    maxAge: 0,
   });
   return response;
 }

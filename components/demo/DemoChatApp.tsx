@@ -48,6 +48,7 @@ import {
   createGuestSessionId,
   isGuestSessionId,
 } from "@/components/demo/guest-session-id";
+import type { AccessCredentialItem } from "@/lib/guest-credentials";
 
 /** Starter pills on an empty thread. Each one matches a guided check in lib/demo-wizards.ts. */
 const STARTER_PROMPTS = [
@@ -119,6 +120,8 @@ interface ChatApiResponse {
   guestSources?: string[];
   /** True when the reply is a danger / 112 reply (optional). */
   safety?: boolean;
+  /** Verified guest credentials (Wi-Fi password, lock codes) rendered as custom cards. */
+  credentials?: AccessCredentialItem[];
   error?: string;
 }
 
@@ -154,6 +157,10 @@ function assistantMessageFrom(
       : undefined,
     language: data.language === "de" || data.language === "en" ? data.language : undefined,
     safety: data.safety === true ? true : undefined,
+    credentials:
+      Array.isArray(data.credentials) && data.credentials.length > 0
+        ? data.credentials
+        : undefined,
     handover: data.handover,
     wizardCompletedSummary: data.wizardCompletedSummary ?? null,
     timestamp: nowTimeLabel(),

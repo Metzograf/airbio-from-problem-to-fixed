@@ -1,3 +1,11 @@
+export {
+  AccessCredentialCard,
+  AccessCredentialList,
+} from "./AccessCredentialCard";
+export type {
+  AccessCredentialCardProps,
+  AccessCredentialListProps,
+} from "./AccessCredentialCard";
 export { Badge } from "./Badge";
 export type { BadgeProps, BadgeVariant, StatusTone } from "./Badge";
 export { Button, buttonClasses } from "./Button";

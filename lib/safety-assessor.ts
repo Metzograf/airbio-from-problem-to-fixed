@@ -24,7 +24,7 @@ import { z } from "zod";
 import { classifySafetyTier, type SafetyTier } from "@/lib/keyword-match";
 import { getFastGeminiProviderOptions, resolveSafetyModel } from "@/lib/gemini-model";
 import { registerSafetyVerdict, type SafetyVerdict } from "@/lib/safety-verdicts";
-import { wrapUntrusted } from "@/lib/untrusted-text";
+import { toSafeSingleLine, wrapUntrusted } from "@/lib/untrusted-text";
 
 /** Thresholds on the model's probability that someone is in danger now. */
 export const SAFETY_THRESHOLDS = {
@@ -154,7 +154,7 @@ export async function assessGuestSafety(params: {
     const modelId = resolveSafetyModel();
     const recent = (params.recent ?? [])
       .slice(-4)
-      .map((m) => `${m.role === "user" ? "Guest" : "Arbio"}: ${m.text.replace(/\s+/g, " ").slice(0, 300)}`)
+      .map((m) => `${m.role === "user" ? "Guest" : "Arbio"}: ${toSafeSingleLine(m.text, 300)}`)
       .join("\n");
     const { object } = await generateObject({
       model: google(modelId),
@@ -164,7 +164,7 @@ export async function assessGuestSafety(params: {
       prompt: [
         params.unitFacts ? `APARTMENT: ${params.unitFacts}` : "",
         recent ? wrapUntrusted("recent_chat", recent) : "",
-        wrapUntrusted("message", message.slice(0, 1000)),
+        wrapUntrusted("message", toSafeSingleLine(message, 1000)),
       ]
         .filter(Boolean)
         .join("\n\n"),

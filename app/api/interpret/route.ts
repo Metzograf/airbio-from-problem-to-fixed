@@ -30,6 +30,7 @@ import {
   type InterpretUnavailableReason,
   type InterpretUnavailableResponse,
 } from "@/lib/schemas";
+import { checkRateLimit, rateLimitResponse } from "@/lib/rate-limit";
 
 /** Default case when the request names none. S01 has the hand-checked fixture. */
 const FIXTURE_CASE_ID = "S01";
@@ -55,15 +56,13 @@ const MODEL_TIMEOUT_MS = 30_000;
 const MAX_BODY_CHARS = 8000;
 
 /** Data-message shape (data/conversations.json, predefined /guest?case=Sxx). */
-const DataMessageSchema = z
-  .object({
-    date: z.string().max(64),
-    isIncoming: z.boolean(),
-    sentBy: z.string().max(200).nullable().optional(),
-    isAutomation: z.boolean().optional(),
-    body: z.string().max(MAX_BODY_CHARS),
-  })
-  .passthrough();
+const DataMessageSchema = z.object({
+  date: z.string().max(64),
+  isIncoming: z.boolean(),
+  sentBy: z.string().max(200).nullable().optional(),
+  isAutomation: z.boolean().optional(),
+  body: z.string().max(MAX_BODY_CHARS),
+});
 
 /** Chat-message shape (live /guest sessions and the company inbox). */
 const ChatMessageSchema = z.object({
@@ -193,6 +192,15 @@ function unavailableResponse(
  * - 400 invalid JSON or body shape. 404 unknown case id.
  */
 export async function POST(request: Request) {
+  const rl = checkRateLimit(request, {
+    key: "interpret",
+    limit: 30,
+    windowMs: 60 * 1000,
+  });
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   let body: z.infer<typeof InterpretRequestSchema> = {};
   const rawText = await request.text().catch(() => "");
   if (rawText.trim().length > 0) {
