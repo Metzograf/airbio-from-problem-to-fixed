@@ -73,6 +73,34 @@ test("Equipment: answers only from the unit's equipmentAndAmenities, never guess
   assert.equal(washer.handover, true);
   assert.ok(washer.reply.startsWith("The washing machine is not available at the moment."));
 
+  // "A second / extra heater": never a plain yes, one listed item + handover.
+  for (const q of ["Is there a second electric heater?", "Is there an extra heater?", "Do you have another space heater?"]) {
+    const r = w.answerEquipmentQuestion(q, "en", ctx);
+    assert.equal(r.handover, true, q);
+    assert.ok(!/^Yes/.test(r.reply), r.reply);
+    assert.ok(r.reply.startsWith("There is one electric heater in your apartment, in the cupboard in the hallway."), r.reply);
+  }
+  const moreDe = w.answerEquipmentQuestion("Gibt es noch einen Heizlüfter?", "de", ctx);
+  assert.equal(moreDe.handover, true);
+  assert.ok(!/^Ja/.test(moreDe.reply), moreDe.reply);
+  assert.ok(moreDe.reply.endsWith(HANDOVER_DE));
+
+  // Credentials never get an equipment answer: the wifi path keeps the
+  // "no passwords in this chat" handover (HOW_WE_WORK 8.1).
+  for (const q of ["What is the router password?", "Where is the router? and its password", "Wie ist das Router-Passwort?", "What is the router PIN?"]) {
+    assert.equal(w.answerEquipmentQuestion(q, "en", ctx), null, q);
+  }
+  // Wifi "code" questions are not door-code questions either.
+  for (const q of ["What is the wifi code?", "WLAN code bitte", "What's the internet code?"]) {
+    assert.equal(w.isAccessCodeRequestOnly(q), false, q);
+  }
+
+  // Where is the smoke detector: an equipment answer; beeping stays a problem report.
+  const smoke = w.answerEquipmentQuestion("Where is the smoke detector?", "en", ctx);
+  assert.equal(smoke.handover, false);
+  assert.ok(smoke.reply.includes("in the hallway and the gallery"));
+  assert.equal(w.answerEquipmentQuestion("Why is the smoke alarm going off?", "en", ctx), null);
+
   // Problem reports and unrelated messages are not equipment questions.
   assert.equal(w.answerEquipmentQuestion("The smoke detector is beeping", "en", ctx), null);
   assert.equal(w.answerEquipmentQuestion("The heater is broken, is there a fix?", "en", ctx), null);
@@ -94,9 +122,30 @@ test("Knowledge fallback: stopwords never match, no truncated excerpts, only who
   assert.ok(gate.text.startsWith("Gate: big wooden gate next to the bakery."));
   assert.ok(!gate.text.includes("**"));
   assert.ok(!gate.text.includes("Lindenhof house manual"), "Title must not be repeated in the reply");
-  // Every returned line is a complete line of the entry.
-  const bodyLines = manual.latestRevision.bodyMarkdown.split("\n").map((l) => l.replace(/\*\*/g, "").trim());
-  assert.ok(bodyLines.some((l) => gate.text === l || gate.text === `${l}.`));
+  // The reply is made of whole sentences of one line of the entry; the
+  // sentence about the personal code is cut out.
+  const gateLine = manual.latestRevision.bodyMarkdown
+    .split("\n")
+    .map((l) => l.replace(/\*\*/g, "").trim())
+    .find((l) => l.startsWith("Gate:"));
+  for (const sentence of gate.text.split(/(?<=\.)\s+/)) assert.ok(gateLine.includes(sentence), sentence);
+  assert.ok(!/code/i.test(gate.text), gate.text);
+
+  // Reviewer probe: the bike room line must not say where the backup key boxes are.
+  const bike = km.bestQuotableLine("Can I use the bike room?", entries);
+  assert.ok(bike);
+  assert.equal(bike.text, "Bike room: courtyard, left side. Unlocked during the day.");
+  for (const q of ["Where are the backup key boxes?", "Where is the key box?", "Wo ist die Schlüsselbox?", "What is the code for the gate?"]) {
+    assert.equal(km.bestQuotableLine(q, entries), null, q);
+  }
+  // No quotable line of any guest-scoped entry mentions keys, codes or passwords.
+  for (const entry of readData("knowledge.json")) {
+    const e = [{ title: entry.latestRevision.title, body: entry.latestRevision.bodyMarkdown }];
+    for (const q of ["Where is the gate?", "Can I use the bike room?", "Where are the bins?", "Where is the luggage storage?"]) {
+      const r = km.bestQuotableLine(q, e);
+      if (r) assert.ok(!km.ACCESS_SENSITIVE_RE.test(r.text.toLowerCase()), r.text);
+    }
+  }
 
   const route = fs.readFileSync(path.join(ROOT, "app/api/demo/chat/route.ts"), "utf8");
   assert.ok(!/\.slice\(0, 360\)/.test(route), "No truncated knowledge excerpt in the guest fallback");
@@ -306,6 +355,25 @@ test("Danger signals: 112 first and safety flag, also for 'I can smell some gas'
     const locked = await post("I am locked out");
     assert.ok(!locked.reply.includes("112"), locked.reply);
     assert.notEqual(locked.safety, true);
+    // Router password: the wifi handover, never the plain router location.
+    for (const message of ["What is the router password?", "Where is the router? and its password", "What is the wifi code?"]) {
+      const data = await post(message);
+      assert.equal(data.handover, true, message);
+      assert.ok(data.reply.includes("I do not share passwords in this chat."), `${message}: ${data.reply}`);
+      assert.ok(data.reply.endsWith(HANDOVER_EN), `${message}: ${data.reply}`);
+      assert.ok(!/gallery, on the floor/.test(data.reply), `${message}: ${data.reply}`);
+    }
+    // Smoke detector location: equipment answer, no safety flag; real smoke still 112.
+    const where = await post("Where is the smoke detector?");
+    assert.notEqual(where.safety, true);
+    assert.equal(where.wizard, null);
+    assert.ok(where.reply.includes("smoke detector"));
+    const smoke = await post("There is smoke and the smoke detector is beeping");
+    assert.equal(smoke.safety, true);
+    assert.ok(smoke.reply.includes("112"), smoke.reply);
+    const bike = await post("Can I use the bike room?");
+    assert.ok(!/key/i.test(bike.reply), bike.reply);
+
     const hair = await post("Is there a hairdryer in the apartment?");
     assert.notEqual(hair.safety, true);
     assert.deepEqual(hair.guestSources, []);

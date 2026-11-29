@@ -475,9 +475,6 @@ export function isConfirmedWindowLabel(text: string): boolean {
 const SAME_DAY_WORD = /\b(today|tonight|heute|this (afternoon|evening|morning))\b/i;
 const OTHER_DAY_WORD =
   /\b(tomorrow|morgen|monday|montag|tuesday|dienstag|wednesday|mittwoch|thursday|donnerstag|friday|freitag|saturday|samstag|sunday|sonntag|mon|tue|wed|thu|fri|sat|sun)\b/i;
-/** HH:MM (also HH.MM followed by "Uhr") and "HH Uhr". */
-const DRAFT_TIME_GLOBAL = /\b([01]?\d|2[0-3])(?::([0-5]\d)|\.([0-5]\d)(?=\s*uhr)|(?=\s*uhr\b))/gi;
-
 function toMinutes(hhmm: string): number | null {
   const m = /^\s*([01]?\d|2[0-3])[:.]([0-5]\d)\s*$/.exec(hhmm);
   return m ? Number(m[1]) * 60 + Number(m[2]) : null;
@@ -496,19 +493,58 @@ interface FoundTime {
   past: boolean;
 }
 
+/**
+ * Clock formats read in a draft: "16:00", "16.00" (only with minutes 00, 15,
+ * 30 or 45: no month is 00, 15, 30 or 45, so dates like "12.11." are never
+ * read as times), "16.30 Uhr",
+ * "16 Uhr", "16h" / "16h30", and "4 pm" / "4:30 p.m.".
+ */
+const DRAFT_TIME_PATTERNS: ReadonlyArray<{ re: RegExp; read: (m: RegExpMatchArray) => string | null }> = [
+  {
+    re: /\b(1[0-2]|0?[1-9])(?:[:.]([0-5]\d))?\s*(am|pm|a\.m\.|p\.m\.)(?![a-z])/gi,
+    read: (m) => {
+      let h = Number(m[1]) % 12;
+      if (/^p/i.test(m[3])) h += 12;
+      return `${String(h).padStart(2, "0")}:${m[2] ?? "00"}`;
+    },
+  },
+  {
+    re: /\b([01]?\d|2[0-3])(?::([0-5]\d)|\.(00|15|30|45)(?!\d)|\.([0-5]\d)(?=\s*uhr)|\s*h(\d{2})?\b|(?=\s*uhr\b))/gi,
+    read: (m) => `${m[1].padStart(2, "0")}:${m[2] ?? m[3] ?? m[4] ?? m[5] ?? "00"}`,
+  },
+];
+
+/**
+ * A time stated as a fact rather than a promise: "off since 08:00", "seit
+ * 08:00", a range ("Quiet hours are 22:00 to 06:00", "08:00–16:00", "between
+ * 9 and 17"). Such a past time is not taken out. Everything else (can come,
+ * will, arrive, at, um, by, bis, expected ...) counts as a promise. Cheap
+ * keyword check: when unsure the time counts as a promise (stripped).
+ */
+const FACT_BEFORE_RE = /\b(since|seit|ago|vor|was|were|war|waren|between|zwischen)\s+(?:about\s+|around\s+|etwa\s+|ca\.?\s+)?$/i;
+const RANGE_AFTER_RE = /^\s*(?:uhr\s*)?(?:to|bis|and|und|–|-)\s*\d/i;
+const RANGE_BEFORE_RE = /\d(?:\s*uhr)?\s*(?:to|bis|and|und|–|-)\s*$/i;
+
 function timesIn(sentence: string, nowHHMM: string): FoundTime[] {
-  const found: FoundTime[] = [];
-  for (const m of sentence.matchAll(DRAFT_TIME_GLOBAL)) {
-    const hh = m[1].padStart(2, "0");
-    const mm = m[2] ?? m[3] ?? "00";
-    const hhmm = `${hh}:${mm}`;
-    const index = m.index ?? 0;
-    // The day word that belongs to this time sits right before or after it.
-    const around = sentence.slice(Math.max(0, index - 28), index + m[0].length + 14);
-    const otherDay = OTHER_DAY_WORD.test(around) && !SAME_DAY_WORD.test(around);
-    found.push({ hhmm, past: !otherDay && isClockTimePast(hhmm, nowHHMM) });
+  const found: Array<FoundTime & { index: number }> = [];
+  for (const { re, read } of DRAFT_TIME_PATTERNS) {
+    for (const m of sentence.matchAll(re)) {
+      const index = m.index ?? 0;
+      // One position is read once (the am/pm pattern runs first).
+      if (found.some((f) => Math.abs(f.index - index) < 2)) continue;
+      const hhmm = read(m);
+      if (!hhmm) continue;
+      const before = sentence.slice(Math.max(0, index - 30), index);
+      const after = sentence.slice(index + m[0].length, index + m[0].length + 12);
+      const fact =
+        FACT_BEFORE_RE.test(before) || RANGE_AFTER_RE.test(after) || RANGE_BEFORE_RE.test(before);
+      // The day word that belongs to this time sits right before or after it.
+      const around = sentence.slice(Math.max(0, index - 28), index + m[0].length + 14);
+      const otherDay = OTHER_DAY_WORD.test(around) && !SAME_DAY_WORD.test(around);
+      found.push({ index, hhmm, past: !fact && !otherDay && isClockTimePast(hhmm, nowHHMM) });
+    }
   }
-  return found;
+  return found.map(({ hhmm, past }) => ({ hhmm, past }));
 }
 
 export interface PastTimeCheck {

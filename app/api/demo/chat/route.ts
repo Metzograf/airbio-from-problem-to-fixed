@@ -359,7 +359,10 @@ function assessMessageSpecificity(
   }
 
   // 3. Wi-Fi: password request or router already restarted -> confidence 0.90 (skip wizard)
-  if (/(wifi|wi-fi|wlan)/i.test(lower) && /(password|passwort|fritz|restarted|neugestartet|unplug|ausgesteckt)/i.test(lower)) {
+  if (
+    /(wifi|wi-fi|wlan|router|internet)/i.test(lower) &&
+    /(password|passwort|kennwort|zugangsdaten|credentials|login|\bcode\b|\bpin\b|fritz|restarted|neugestartet|unplug|ausgesteckt)/i.test(lower)
+  ) {
     return { confidence: 0.9, directReason: "wifi_slot_already_filled" };
   }
 
@@ -515,7 +518,7 @@ function runGroundedFallback(
   // the team re-sends name and password).
   if (/(wifi|wi-fi|wlan|internet|router)/i.test(lower)) {
     const ssid = unit.profile.wifiDetails.ssid;
-    if (/(password|passwort|kennwort|login|zugangsdaten|credentials)/i.test(lower)) {
+    if (/(password|passwort|kennwort|login|zugangsdaten|credentials|\bcode\b|\bpin\b)/i.test(lower)) {
       return {
         reply: de
           ? `Das WLAN heißt „${ssid}“. Aus Sicherheitsgründen teile ich in diesem Chat keine Passwörter. ${ARBIO_HANDOVER_DE}`
@@ -929,7 +932,11 @@ const DANGER_SIGNAL_RE =
  */
 function isDangerMessage(message: string): boolean {
   if (!message.trim()) return false;
-  return DANGER_SIGNAL_RE.test(message) || detectSafetySignal(message) === "danger";
+  // "smoke detector" / "Rauchmelder" alone is not smoke: "Where is the smoke
+  // detector?" is an equipment question. Real smoke, fire or gas words in
+  // the same message still count, and detectSafetySignal sees the full text.
+  const withoutDetector = message.replace(/smoke (detector|alarm)s?|rauchmelder/gi, " ");
+  return DANGER_SIGNAL_RE.test(withoutDetector) || detectSafetySignal(message) === "danger";
 }
 
 /**

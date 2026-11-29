@@ -282,6 +282,28 @@ test("Past times: stripPastTimes replaces past same-day times, keeps future and 
   assert.equal(draft.stripPastTimes("The part can be fitted Monday at 08:00.", "23:40").changed, false);
   assert.equal(draft.stripPastTimes("Ein Techniker kommt heute um 16:00.", "17:00").text, "Wir sagen dir die Uhrzeit, sobald sie bestätigt ist.");
   assert.equal(draft.stripPastTimes("Expected fix at 13:00.", "13:00").changed, true, "now is not in the future");
+  // Other clock formats.
+  for (const text of [
+    "A technician can come at 4 pm.",
+    "A technician can come at 4:30 p.m.",
+    "Der Techniker kommt um 16.00.",
+    "Der Techniker kommt um 16.30 Uhr.",
+    "Le technicien arrive à 16h.",
+    "Le technicien arrive à 16h30.",
+    "Der Techniker kommt um 16 Uhr.",
+  ]) {
+    const r = draft.stripPastTimes(text, "23:40");
+    assert.equal(r.changed, true, text);
+    assert.ok(!/16|4 ?pm|4:30/i.test(r.text), r.text);
+  }
+  assert.equal(draft.stripPastTimes("A technician can come at 11 pm.", "22:00").changed, false, "11 pm is ahead");
+  // Dates are not times.
+  assert.equal(draft.stripPastTimes("The electrode was cleaned on 12.11. and on 28.11.", "23:40").changed, false);
+  // Past times stated as facts stay; promises go.
+  assert.equal(draft.stripPastTimes("The internet has been off since 08:00.", "23:40").changed, false);
+  assert.equal(draft.stripPastTimes("Quiet hours are 22:00 to 06:00.", "23:40").changed, false);
+  assert.equal(draft.stripPastTimes("Die Arbeiten laufen 08:00–16:00.", "23:40").changed, false);
+  assert.equal(draft.stripPastTimes("The provider expects a fix by 13:00.", "23:40").changed, true);
   assert.equal(draft.isPastTimeWindow("TODAY 16:00 · OFFERED", "23:40"), true);
   assert.equal(draft.isPastTimeWindow("MON 08:00", "23:40"), false);
   assert.equal(draft.isPastTimeWindow("CHECKING OPTIONS", "23:40"), false);

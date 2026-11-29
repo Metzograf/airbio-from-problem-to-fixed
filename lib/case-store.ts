@@ -11,7 +11,11 @@ import {
   type ParallelTicket,
   type TicketStatus,
 } from "@/lib/playbooks";
-import { formatGuestSafeDraft, stripPastTimes } from "@/lib/guest-safe-draft";
+import {
+  formatGuestSafeDraft,
+  isPastTimeWindow,
+  stripPastTimes,
+} from "@/lib/guest-safe-draft";
 
 export interface HandoverEvent {
   caseId: string;
@@ -212,6 +216,59 @@ export function getSimulatedClockIso(state: StoredCaseState): string | null {
     latest = laterIso(latest, m.timeIso);
   }
   return latest ?? null;
+}
+
+/** Time window shown while a scripted time has already passed. */
+const CONFIRMING_TIME = "CONFIRMING TIME";
+
+/**
+ * Past-time rule of the live store (`guardDraftTimes` in
+ * lib/live-demo-store.ts), against the simulated send clock: a guest draft
+ * may only name a clock time that is still ahead, and a past time window
+ * falls back to "CONFIRMING TIME".
+ */
+export function guardDraftTimesAt(
+  draft: string,
+  targetTimeWindow: string | undefined,
+  nowHHMM: string
+): { draft: string; targetTimeWindow: string | undefined } {
+  return {
+    draft: stripPastTimes(draft, nowHHMM).text,
+    targetTimeWindow: isPastTimeWindow(targetTimeWindow, nowHHMM)
+      ? CONFIRMING_TIME
+      : targetTimeWindow,
+  };
+}
+
+/**
+ * Applies the same rule to every guest-facing text and window of the
+ * progress card (status line, now card, update notice, help window, step
+ * windows). Stamps of things that already happened (reported, cause found,
+ * fixed, confirmed) and the struck-through previous windows stay.
+ */
+export function guardProgressTimes(
+  progress: GuestProgressState,
+  nowHHMM: string
+): GuestProgressState {
+  const text = (value: string) => stripPastTimes(value, nowHHMM).text;
+  const windowOf = (value: string | undefined) =>
+    isPastTimeWindow(value, nowHHMM) ? CONFIRMING_TIME : value;
+  return {
+    ...progress,
+    helpOnTheWayTime: windowOf(progress.helpOnTheWayTime),
+    nowCardEyebrow: text(progress.nowCardEyebrow),
+    nowCardBody: text(progress.nowCardBody),
+    guestStatusLine: text(progress.guestStatusLine),
+    lastUpdateNotice:
+      progress.lastUpdateNotice === undefined
+        ? undefined
+        : text(progress.lastUpdateNotice),
+    guestActiveSteps: progress.guestActiveSteps.map((step) => ({
+      ...step,
+      label: text(step.label),
+      timeWindow: windowOf(step.timeWindow),
+    })),
+  };
 }
 
 /** "HH:MM" of the case's simulated clock, or `fallback` without a clock. */
@@ -475,12 +532,14 @@ export function submitDepartmentReply(
     internalReply.trim(),
     ticket
   );
-  const { targetStep, targetTimeWindow } = formatted;
-  // A guest draft may only name a clock time that is still ahead of the
-  // case's simulated clock.
-  const draft = timeShort
-    ? stripPastTimes(formatted.draft, timeShort).text
-    : formatted.draft;
+  const { targetStep } = formatted;
+  // A guest draft may only name a clock time (text and window) that is
+  // still ahead of the case's simulated clock.
+  const guarded = timeShort
+    ? guardDraftTimesAt(formatted.draft, formatted.targetTimeWindow, timeShort)
+    : { draft: formatted.draft, targetTimeWindow: formatted.targetTimeWindow };
+  const draft = guarded.draft;
+  const targetTimeWindow = guarded.targetTimeWindow;
 
   const updatedTickets = existing.tickets.map((t) =>
     t.id === ticketId
@@ -523,12 +582,29 @@ export function approveGuestUpdateDraft(
   const draft = existing.pendingGuestUpdates.find((d) => d.id === draftId);
   if (!draft) return;
 
-  const finalText = (editedMessage ?? draft.guestMessageDraft).trim();
   // Delivery time: the simulated clock at approval (never before the draft).
   const approvedIso =
     laterIso(getSimulatedClockIso(existing) ?? undefined, toSimulatedIso(draft.createdAt)) ??
     toSimulatedIso(draft.createdAt);
   const approvedAt = simulatedTimeLabel(approvedIso);
+  // A draft written earlier can hold a time that has passed by approval: an
+  // unedited draft is checked again (the company view sends the textarea
+  // text, so "unedited" means equal to the stored draft). Text the operator
+  // changed is their own decision. The window is always checked again.
+  const edited =
+    typeof editedMessage === "string" &&
+    editedMessage.trim().length > 0 &&
+    editedMessage.trim() !== draft.guestMessageDraft.trim();
+  const approvalGuard = guardDraftTimesAt(
+    draft.guestMessageDraft,
+    draft.targetTimeWindow,
+    approvedAt
+  );
+  const finalText = (
+    edited ? (editedMessage as string) : approvalGuard.draft
+  ).trim();
+  if (!finalText) return;
+  const draftWindow = approvalGuard.targetTimeWindow;
   const nextTickets = existing.tickets.map((t) =>
     t.id === draft.ticketId
       ? {
@@ -546,8 +622,8 @@ export function approveGuestUpdateDraft(
   const prevWindow = existing.progress.helpOnTheWayTime;
   const windowChanged =
     Boolean(prevWindow) &&
-    Boolean(draft.targetTimeWindow) &&
-    prevWindow !== draft.targetTimeWindow;
+    Boolean(draftWindow) &&
+    prevWindow !== draftWindow;
 
   const nextProgress: GuestProgressState = {
     ...existing.progress,
@@ -556,8 +632,8 @@ export function approveGuestUpdateDraft(
       ? prevWindow
       : existing.progress.previousHelpWindow,
     helpOnTheWayTime:
-      draft.targetStep === 2 && draft.targetTimeWindow
-        ? draft.targetTimeWindow
+      draft.targetStep === 2 && draftWindow
+        ? draftWindow
         : existing.progress.helpOnTheWayTime,
     fixedTime:
       draft.targetStep >= 3
@@ -573,6 +649,11 @@ export function approveGuestUpdateDraft(
     // Guest-facing notice: no internal workflow words.
     lastUpdateNotice: "New update from the team",
   };
+  // Older card texts and windows may hold a time that has passed by now.
+  const guardedProgress: GuestProgressState = {
+    ...guardProgressTimes(nextProgress, approvedAt),
+    guestStatusLine: finalText,
+  };
 
   const approvedMsg: ApprovedGuestMessage = {
     id: `approved-${Date.now()}`,
@@ -584,7 +665,7 @@ export function approveGuestUpdateDraft(
   store.set(caseId, {
     ...existing,
     tickets: nextTickets,
-    progress: nextProgress,
+    progress: guardedProgress,
     pendingGuestUpdates: existing.pendingGuestUpdates.filter(
       (d) => d.id !== draftId
     ),
@@ -645,10 +726,24 @@ export function dispatchOperationalEvent(
   }
   if (missingRequiredEventIds(existing, event).length > 0) return null;
 
-  const next = applyOperationalEvent(event, existing.tickets, existing.progress);
+  const applied = applyOperationalEvent(event, existing.tickets, existing.progress);
+  // Sent when the event is replayed: its scripted time, or the clock if that
+  // is already later. Scripted times on the guest card that have passed by
+  // then are taken out, as in the chat message.
+  const sendIso = laterIso(existing.clockIso, event.at) ?? event.at;
+  const sendAt = simulatedTimeLabel(sendIso);
+  const next = {
+    tickets: applied.tickets,
+    progress: guardProgressTimes(
+      { ...applied.progress, lastUpdatedAt: sendAt },
+      sendAt
+    ),
+  };
   const messages = existing.simulatedMessages ?? [];
   const messageId = `op-msg-${event.id}`;
-  const body = teamMessage?.body.trim();
+  const body = teamMessage
+    ? stripPastTimes(teamMessage.body, sendAt).text.trim()
+    : undefined;
   store.set(caseId, {
     ...existing,
     dispatchApproved: true,
@@ -664,15 +759,13 @@ export function dispatchOperationalEvent(
               role: "team",
               senderLabel: teamMessage?.senderLabel ?? "Arbio team",
               body,
-              // Sent when the event is replayed: its scripted time, or the
-              // clock if that is already later.
-              timeIso: laterIso(existing.clockIso, event.at) ?? event.at,
+              timeIso: sendIso,
               source: "operational_event",
               eventId: event.id,
             },
           ]
         : messages,
-    clockIso: laterIso(existing.clockIso, event.at),
+    clockIso: sendIso,
   });
   emit();
   return next;
@@ -702,10 +795,13 @@ export function updateTicketStatusInStore(
   const changed = updatedTickets.find((t) => t.id === ticketId);
   if (!changed) return;
 
-  const nextProgress = syncGuestProgressFromTicketUpdate(
-    changed,
-    updatedTickets,
-    existing.progress,
+  const nextProgress = guardProgressTimes(
+    syncGuestProgressFromTicketUpdate(
+      changed,
+      updatedTickets,
+      existing.progress,
+      timeShort
+    ),
     timeShort
   );
 

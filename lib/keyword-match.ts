@@ -453,6 +453,13 @@ export function meaningfulWords(text: string): string[] {
 }
 
 /**
+ * Keys, key boxes, codes, PINs and passwords (EN and DE). A knowledge
+ * sentence with one of these is never quoted to a guest.
+ */
+export const ACCESS_SENSITIVE_RE =
+  /(key ?box|keybox|backup key|spare key|ersatzschlüssel|schlüssel-?box|schlüsselkasten|(?<![\p{L}\p{N}])(keys?|code|codes|pin|pins|passcode)(?![\p{L}\p{N}])|password|passwort|kennwort|zugangscode|türcode)/iu;
+
+/**
  * The one line of the given knowledge texts that clearly answers `question`,
  * cleaned of markdown, or null. A line counts only when its bold label
  * ("**Gate:**") names a content word of the question, or when it contains at
@@ -465,6 +472,9 @@ export function bestQuotableLine(
   entries: ReadonlyArray<{ title: string; body: string }>,
   maxChars = 280
 ): { text: string; title: string } | null {
+  // Questions about keys, codes or passwords never get a quoted line: the
+  // access and wifi paths answer them (HOW_WE_WORK 6.1, 8.1).
+  if (ACCESS_SENSITIVE_RE.test(normalizeForMatch(question))) return null;
   const words = meaningfulWords(question);
   if (words.length === 0) return null;
   const hits = (haystack: string) =>
@@ -477,8 +487,18 @@ export function bestQuotableLine(
       const trimmed = rawLine.trim();
       if (!trimmed || /^#/.test(trimmed) || /^[-*] /.test(trimmed)) continue;
       const label = trimmed.match(/^\*\*([^*]+)\*\*/)?.[1] ?? "";
-      const text = trimmed.replace(/\*\*/g, "").replace(/\s+/g, " ").trim();
-      if (text.length > maxChars) continue;
+      if (ACCESS_SENSITIVE_RE.test(normalizeForMatch(label))) continue;
+      // Sentences about keys, key boxes, codes or passwords are cut out
+      // (e.g. where the backup key boxes are): an unverified chat never
+      // learns where access is kept.
+      const cleaned = trimmed.replace(/\*\*/g, "").replace(/\s+/g, " ").trim();
+      const text = cleaned
+        .split(/(?<=[.?])\s+/)
+        .filter((sentence) => !ACCESS_SENSITIVE_RE.test(normalizeForMatch(sentence)))
+        .join(" ")
+        .trim();
+      if (!text || text.length > maxChars) continue;
+      if (label && !text.startsWith(label)) continue;
       const labelHit = label ? hits(label) > 0 : false;
       const textHits = hits(text);
       if (!labelHit && textHits < 2) continue;

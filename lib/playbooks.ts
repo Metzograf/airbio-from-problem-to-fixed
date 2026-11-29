@@ -1630,7 +1630,7 @@ function safetyBlueprint(ctx: BlueprintContext): PatternBlueprint {
       dueLabel: "AT ONCE",
       rule: "HOW_WE_WORK 11.1, 11.5",
       internalNote: staff.pmOnCallNote,
-      guestMilestoneEffect: "Local on-call colleague informed",
+      guestMilestoneEffect: "Informing our local on-call colleague",
     },
     {
       id: "tkt-safety-scope",
@@ -1705,7 +1705,7 @@ function safetyBlueprint(ctx: BlueprintContext): PatternBlueprint {
         },
         {
           id: "gs-safety-local",
-          label: "Local on-call colleague informed",
+          label: "Informing our local on-call colleague",
           state: "active",
           timeWindow: "CHECKING NOW",
         },

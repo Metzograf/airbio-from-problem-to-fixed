@@ -46,7 +46,6 @@ import {
   SuggestionChip,
 } from "@/components/ui";
 import { GuestProgressCard } from "@/components/GuestProgressCard";
-import { stripPastTimes } from "@/lib/guest-safe-draft";
 
 type FeedItem =
   | {
@@ -579,15 +578,13 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
   function handleTriggerOperationalEvent(ev: OperationalEvent) {
     if (!storedCase.planActivated || isPending) return;
     if (eventBlockReason(ev)) return;
-    // The message goes out at the event time or, if the clock is already
-    // later, at the clock; a clock time already past is taken out.
-    const sendIso =
-      Date.parse(clockIso) > Date.parse(ev.at) ? clockIso : ev.at;
+    // lib/case-store sends it at the event time or the later clock and takes
+    // out clock times that have passed by then (message and guest card).
     const teamMessage = ev.teamMessage
       ? {
           senderLabel:
             ev.teamMessageAuthor ?? guestCommSpeakerAt(city, ev.timeShort),
-          body: stripPastTimes(ev.teamMessage, simulatedTimeLabel(sendIso)).text,
+          body: ev.teamMessage,
         }
       : undefined;
     dispatchOperationalEvent(caseId, ev, teamMessage);

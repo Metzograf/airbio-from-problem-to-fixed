@@ -1287,7 +1287,13 @@ const LOCATION_PHRASES: Record<string, BilingualText> = {
 const EQUIPMENT_QUESTION_RE =
   /(\bis there\b|\bare there\b|\bdo (you|we|i) have\b|\bdoes (the|my|our|this) (apartment|flat|loft|unit|place) have\b|\bhave you got\b|\bany\b|\bwhere\b|\bcan (i|we) (use|find|get|borrow)\b|gibt es|gibt's|habt ihr|haben wir|hast du|\bwo\b|kann ich|können wir|vorhanden|\?\s*$)/i;
 const EQUIPMENT_PROBLEM_RE =
-  /(broken|not working|doesn'?t work|does not work|isn'?t working|won'?t|stopped|leak|beep|smell|smoke(?! (detector|alarm))|error|fault|kaputt|funktioniert nicht|geht nicht|defekt|piept|undicht|fehler|tropft)/i;
+  /(broken|not working|doesn'?t work|does not work|isn'?t working|won'?t|stopped|leak|beep|smell|smoke(?! (detector|alarm))|(going|goes|went) off|ringing|error|fault|kaputt|funktioniert nicht|geht nicht|defekt|piept|schrillt|losgegangen|undicht|fehler|tropft)/i;
+/** Credentials are never part of an equipment answer: the wifi path answers (HOW_WE_WORK 8.1). */
+const EQUIPMENT_CREDENTIAL_RE =
+  /(password|passwort|kennwort|login|zugangsdaten|credentials|(?<![\p{L}\p{N}])(code|codes|pin)(?![\p{L}\p{N}]))/iu;
+/** "a second / another / extra heater": never answered with a plain yes. */
+const EQUIPMENT_MORE_RE =
+  /(?<![\p{L}\p{N}])(second|another|extra|additional|more|spare|zweite[nmrs]?|weitere[nmrs]?|zusätzliche[nmrs]?|noch (ein|eine|einen))(?![\p{L}\p{N}])/iu;
 
 function sentenceLocation(location: string | null, lang: WizardLanguage): string | null {
   if (!location?.trim()) return null;
@@ -1318,6 +1324,8 @@ export function answerEquipmentQuestion(
   const text = message.trim();
   if (!text || text.length > 160) return null;
   if (!EQUIPMENT_QUESTION_RE.test(text) || EQUIPMENT_PROBLEM_RE.test(text)) return null;
+  if (EQUIPMENT_CREDENTIAL_RE.test(text)) return null;
+  const asksForMore = EQUIPMENT_MORE_RE.test(text);
   const word = EQUIPMENT_WORDS.find((w) => w.re.test(text));
   if (!word) return null;
 
@@ -1374,6 +1382,18 @@ export function answerEquipmentQuestion(
         ? `Auf Anfrage bekommst du ${word.deAcc}. ${handoverText}`
         : `${word.enA.charAt(0).toUpperCase()}${word.enA.slice(1)} is available on request. ${handoverText}`,
       sources: [equipmentSource, "HOW_WE_WORK 5.1", "HOW_WE_WORK 5.3"],
+      handover: true,
+    };
+  }
+  if (asksForMore) {
+    // The data lists one item; anything beyond it is for the team to check.
+    const phrase = sentenceLocation(item.location, lang);
+    const one = word.enA.replace(/^(a|an) /, "one ");
+    return {
+      reply: de
+        ? `In deiner Wohnung gibt es ${word.deAcc}${phrase ? `, du findest ${word.dePron} ${phrase}` : ""}. ${handoverText}`
+        : `There is ${one} in your apartment${phrase ? `, ${phrase}` : ""}. ${handoverText}`,
+      sources: [equipmentSource, "HOW_WE_WORK 5.2"],
       handover: true,
     };
   }
