@@ -54,3 +54,33 @@ body {
     margin: 0;
   }
 }
+
+/* Composer motion. Timings follow --ease; reduced motion turns them off. */
+@keyframes composer-rise {
+  from { opacity: 0; transform: translateY(8px); }
+}
+@keyframes composer-pop {
+  from { opacity: 0; transform: scale(0.7); }
+}
+@keyframes composer-fade {
+  from { opacity: 0; }
+}
+@keyframes composer-shimmer {
+  50% { opacity: 0.35; }
+}
+.composer-rise { animation: composer-rise 360ms cubic-bezier(.2,.8,.2,1) backwards; }
+.composer-pop { animation: composer-pop 240ms cubic-bezier(.34,1.45,.64,1) backwards; }
+.composer-fade { animation: composer-fade 180ms var(--ease) backwards; }
+.composer-shimmer { animation: composer-shimmer 1.1s ease-in-out infinite; }
+
+/* Single-line pill rail: scrolls sideways, hides its scrollbar, fades at the edges. */
+.composer-pills {
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  mask-image: linear-gradient(to right, transparent, black 12px, black calc(100% - 24px), transparent);
+}
+.composer-pills::-webkit-scrollbar { display: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .composer-rise, .composer-pop, .composer-fade, .composer-shimmer { animation: none; }
+}

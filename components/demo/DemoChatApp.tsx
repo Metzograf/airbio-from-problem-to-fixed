@@ -13,6 +13,7 @@ import {
 } from "@/lib/audio-wav";
 import {
   Composer,
+  type ComposerSuggestions,
   type InlineBanner,
   type PendingImage,
   type VoiceState,
@@ -42,6 +43,15 @@ import {
   type GuestViewCaseInput,
 } from "@/lib/guest-status-view";
 import { useVisualViewport } from "@/components/demo/useVisualViewport";
+
+/** Starter pills on an empty thread. Each one matches a guided check in lib/demo-wizards.ts. */
+const STARTER_PROMPTS = [
+  "The heating does not work",
+  "There is no hot water",
+  "The door does not open",
+  "The Wi-Fi is not working",
+  "I would like a late check-out",
+];
 
 export interface QuickPromptItem {
   id: string;
@@ -1238,9 +1248,9 @@ export function DemoChatApp({
     }
   };
 
-  const handleSend = async () => {
-    const trimmed = inputText.trim();
-    const attached = pendingImage;
+  const handleSend = async (overrideText?: string) => {
+    const trimmed = (overrideText ?? inputText).trim();
+    const attached = overrideText === undefined ? pendingImage : null;
     if (!trimmed && !attached) return;
 
     const userMsg: DemoChatMessage = {
@@ -1253,8 +1263,10 @@ export function DemoChatApp({
 
     const nextMessages = [...messages, userMsg];
     setMessages(nextMessages);
-    setInputText("");
-    setPendingImage(null);
+    if (overrideText === undefined) {
+      setInputText("");
+      setPendingImage(null);
+    }
     await sendPayload(userMsg, nextMessages);
   };
 
@@ -1388,19 +1400,43 @@ export function DemoChatApp({
     }
   };
 
-  const handleWizardBack = () => {
+  // Pills above the composer: wizard answers while a check runs, starters on an empty thread.
+  const composerSuggestions: ComposerSuggestions | null = activeWizard
+    ? {
+        key: `${activeWizard.wizardId}-${activeWizard.stepId}`,
+        title: activeWizard.title,
+        meta: `STEP ${Math.min(activeWizard.stepIndex + 1, activeWizard.totalSteps)}/${activeWizard.totalSteps}`,
+        items: activeWizard.options.map((o) => ({
+          id: o.id,
+          label: o.label,
+          hint: o.hint,
+        })),
+        pendingId: wizardPendingOptionId,
+        onSelect: (id) => void handleSelectWizardOption(id),
+        onBack: wizardHistory.length > 0 ? handleWizardBack : undefined,
+        onSkip: handleWizardSkip,
+      }
+    : messages.length === 0 && !isLoading
+      ? {
+          key: "starters",
+          items: STARTER_PROMPTS.map((label) => ({ id: label, label })),
+          onSelect: (label) => void handleSend(label),
+        }
+      : null;
+
+  function handleWizardBack() {
     if (wizardHistory.length === 0) return;
     const previous = wizardHistory[wizardHistory.length - 1];
     setWizardHistory((prev) => prev.slice(0, -1));
     setActiveWizard(previous);
     setWizardPendingOptionId(null);
-  };
+  }
 
-  const handleWizardSkip = () => {
+  function handleWizardSkip() {
     setActiveWizard(null);
     setWizardHistory([]);
     setWizardPendingOptionId(null);
-  };
+  }
 
   const handleConfirmResolved = async () => {
     if (confirmingResolved) return;
@@ -1715,7 +1751,7 @@ export function DemoChatApp({
       <MessageThread
         messages={messages}
         propertyLabel={propertyLabel}
-        activeWizard={activeWizard}
+        activeWizard={null}
         wizardPendingOptionId={wizardPendingOptionId}
         canWizardGoBack={wizardHistory.length > 0}
         isLoading={isLoading}
@@ -1838,7 +1874,7 @@ export function DemoChatApp({
           <Composer
             value={inputText}
             onChange={setInputText}
-            onSend={handleSend}
+            onSend={() => void handleSend()}
             disabled={isLoading}
             pendingImage={pendingImage}
             onSelectImageFile={handleSelectImageFile}
@@ -1851,6 +1887,7 @@ export function DemoChatApp({
             onCancelVoice={handleCancelVoice}
             banner={banner}
             onDismissBanner={() => setBanner(null)}
+            suggestions={composerSuggestions}
           />
         )}
       </div>
