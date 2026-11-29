@@ -36,6 +36,7 @@ import {
 } from "@/lib/guest-credentials";
 import { checkRateLimit, rateLimitResponse } from "@/lib/rate-limit";
 import {
+  bindLiveSessionChannel,
   getLiveCase,
   liveSessionUnitId,
   recordLiveSafetyCheck,
@@ -71,6 +72,8 @@ import {
 } from "@/lib/demo-wizards";
 import { bestQuotableLine, isAcknowledgementOnly } from "@/lib/keyword-match";
 import { detectSafetySignal } from "@/lib/playbooks";
+import { recordServerChatEvent } from "@/lib/chat-analytics";
+import { isClickHouseConfigured } from "@/lib/clickhouse";
 
 export const runtime = "nodejs";
 
@@ -113,6 +116,8 @@ const MAX_STORED_IMAGE_DATA_URL_CHARS = 1024 * 1024;
 const RequestSchema = z.object({
   /** Live session id of /guest/[sessionId]; the case lives in the multi-session store. */
   sessionId: z.string().max(64).regex(SESSION_ID_RE).optional(),
+  /** Where the guest messaged from: Arbio /guest or Booking.com (/booking). */
+  intakeChannel: z.enum(["arbio_guest", "bookingcom"]).optional(),
   /**
    * Accepted for client compatibility and ignored. The unit comes from the
    * session binding made when the guest opened Support from a stay view
@@ -1079,18 +1084,40 @@ function activeCaseFollowUpReply(
 }
 
 export async function POST(request: Request) {
+  const startedAt = Date.now();
+  const trackServerError = (
+    statusCode: number,
+    errorCode: string,
+    extra?: { sessionId?: string; channel?: "arbio_guest" | "bookingcom"; unitId?: string }
+  ) => {
+    if (!isClickHouseConfigured()) return;
+    after(async () => {
+      await recordServerChatEvent({
+        eventName: "chat_turn_error",
+        sessionId: extra?.sessionId ?? "",
+        channel: extra?.channel ?? "arbio_guest",
+        unitId: extra?.unitId ?? "",
+        statusCode,
+        errorCode,
+        latencyMs: Math.max(0, Date.now() - startedAt),
+      });
+    });
+  };
+
   const rl = checkRateLimit(request, {
     key: "demo-chat",
     limit: 60,
     windowMs: 60 * 1000,
   });
   if (!rl.allowed) {
+    trackServerError(429, "RATE_LIMITED");
     return rateLimitResponse(rl.retryAfterSeconds);
   }
 
   try {
     const contentLength = Number(request.headers.get("content-length") ?? "0");
     if (Number.isFinite(contentLength) && contentLength > MAX_REQUEST_BODY_BYTES) {
+      trackServerError(413, "IMAGE_TOO_LARGE");
       return NextResponse.json(
         { error: "The attached photo is too large. Please send a smaller photo.", code: "IMAGE_TOO_LARGE" },
         { status: 413 }
@@ -1101,6 +1128,7 @@ export async function POST(request: Request) {
     try {
       rawBody = await request.json();
     } catch {
+      trackServerError(400, "INVALID_JSON");
       return NextResponse.json(
         { error: "Invalid JSON in chat request body." },
         { status: 400 }
@@ -1108,13 +1136,18 @@ export async function POST(request: Request) {
     }
     const parsed = RequestSchema.safeParse(rawBody);
     if (!parsed.success) {
+      trackServerError(400, "INVALID_PAYLOAD");
       return NextResponse.json(
         { error: "Invalid chat request payload." },
         { status: 400 }
       );
     }
 
-    const { sessionId, message, imageDataUrl, wizardAnswer } = parsed.data;
+    const { sessionId, intakeChannel, message, imageDataUrl, wizardAnswer } = parsed.data;
+    const channel = intakeChannel ?? "arbio_guest";
+    if (sessionId && intakeChannel) {
+      bindLiveSessionChannel(sessionId, intakeChannel);
+    }
     const messages = verifyHistory(parsed.data.messages, sessionId);
     // The full text is what the guest wrote and what the team sees. Routing
     // uses `trimmedMessage`: a code question next to another concern is split
@@ -1127,12 +1160,14 @@ export async function POST(request: Request) {
     const trimmedMessage = codeSplit.rest;
 
     if (imageDataUrl && imageDataUrl.length > MAX_IMAGE_DATA_URL_CHARS) {
+      trackServerError(413, "IMAGE_TOO_LARGE", { sessionId, channel });
       return NextResponse.json(
         { error: "The attached photo is too large. Please send a smaller photo.", code: "IMAGE_TOO_LARGE" },
         { status: 413 }
       );
     }
     if (imageDataUrl && !SAFE_IMAGE_DATA_URL_RE.test(imageDataUrl)) {
+      trackServerError(400, "INVALID_IMAGE", { sessionId, channel });
       return NextResponse.json(
         { error: "Only JPEG, PNG or WebP photos are accepted.", code: "INVALID_IMAGE" },
         { status: 400 }
@@ -1144,6 +1179,62 @@ export async function POST(request: Request) {
     // `unitName` from the client is ignored on purpose.
     const sampleUnit = sessionUnit(sessionId);
     const unitName = boundUnitName(sampleUnit);
+    const turnIndex = messages.filter((m) => m.role === "user").length;
+
+    const respondWithTurnTelemetry = <
+      T extends {
+        reply: string;
+        language: "en" | "de";
+        handover: boolean;
+        safety?: boolean;
+        wizard?: { wizardId: string; stepId: string } | null;
+        followUpQuestions?: unknown[];
+        credentials?: unknown[];
+        provider: string;
+      },
+    >(
+      payload: T,
+      routeKind: string
+    ) => {
+      if (isClickHouseConfigured()) {
+        const latencyMs = Math.max(0, Date.now() - startedAt);
+        after(async () => {
+          await recordServerChatEvent({
+            eventName: "chat_turn_processed",
+            sessionId: sessionId ?? "",
+            channel,
+            unitId: sampleUnit.resourceId,
+            language: payload.language,
+            inputMethod: wizardAnswer
+              ? "wizard_option"
+              : hasImage && fullMessage
+                ? "text_photo"
+                : hasImage
+                  ? "photo"
+                  : "text",
+            provider: payload.provider,
+            turnIndex,
+            latencyMs,
+            messageChars: fullMessage.length,
+            replyChars: payload.reply.length,
+            hasImage,
+            handover: payload.handover,
+            safety: Boolean(payload.safety),
+            hasWizard: Boolean(payload.wizard),
+            followUpCount: Array.isArray(payload.followUpQuestions)
+              ? payload.followUpQuestions.length
+              : 0,
+            hasCredentials:
+              Array.isArray(payload.credentials) && payload.credentials.length > 0,
+            statusCode: 200,
+            wizardId: wizardAnswer?.wizardId ?? payload.wizard?.wizardId ?? "",
+            wizardStep: wizardAnswer?.stepId ?? payload.wizard?.stepId ?? "",
+            metadata: { route_kind: routeKind },
+          });
+        });
+      }
+      return NextResponse.json(payload);
+    };
 
     // 1. Handle structured follow-up wizard progression
     if (wizardAnswer) {
@@ -1175,22 +1266,25 @@ export async function POST(request: Request) {
               return wifi ? [wifi] : undefined;
             })()
           : undefined;
-      return NextResponse.json({
-        reply: guarded.reply,
-        language: wizardAnswer.language,
-        sources: guarded.sources,
-        guestSources: toGuestSourceLabels(guarded.sources),
-        ...safetyField(guarded.sources, trimmedMessage),
-        handover: wizardCredentials ? false : guarded.handover,
-        credentials: wizardCredentials,
-        dispatchApproved: recorded.dispatchApproved,
-        liveCase: recorded.liveCase,
-        wizard: guarded === scopedResult ? result.wizard : null,
-        wizardCompletedSummary: result.wizardCompletedSummary,
-        followUpQuestions: [],
-        askHandoverConfirmation: false,
-        provider: "grounded-fallback" as const,
-      });
+      return respondWithTurnTelemetry(
+        {
+          reply: guarded.reply,
+          language: wizardAnswer.language,
+          sources: guarded.sources,
+          guestSources: toGuestSourceLabels(guarded.sources),
+          ...safetyField(guarded.sources, trimmedMessage),
+          handover: wizardCredentials ? false : guarded.handover,
+          credentials: wizardCredentials,
+          dispatchApproved: recorded.dispatchApproved,
+          liveCase: recorded.liveCase,
+          wizard: guarded === scopedResult ? result.wizard : null,
+          wizardCompletedSummary: result.wizardCompletedSummary,
+          followUpQuestions: [],
+          askHandoverConfirmation: false,
+          provider: "grounded-fallback" as const,
+        },
+        "wizard_step"
+      );
     }
 
     if (!trimmedMessage && !hasImage) {
@@ -1282,21 +1376,24 @@ export async function POST(request: Request) {
         imageDataUrl,
         result: urgent,
       });
-      return NextResponse.json({
-        reply: urgent.reply,
-        language: detectedLang,
-        sources: urgent.sources,
-        guestSources: toGuestSourceLabels(urgent.sources),
-        ...safetyField(urgent.sources, fullMessage),
-        handover: urgent.handover,
-        dispatchApproved: recorded.dispatchApproved,
-        liveCase: recorded.liveCase,
-        wizard: null,
-        wizardCompletedSummary: null,
-        followUpQuestions: [],
-        askHandoverConfirmation: false,
-        provider: "grounded-fallback" as const,
-      });
+      return respondWithTurnTelemetry(
+        {
+          reply: urgent.reply,
+          language: detectedLang,
+          sources: urgent.sources,
+          guestSources: toGuestSourceLabels(urgent.sources),
+          ...safetyField(urgent.sources, fullMessage),
+          handover: urgent.handover,
+          dispatchApproved: recorded.dispatchApproved,
+          liveCase: recorded.liveCase,
+          wizard: null,
+          wizardCompletedSummary: null,
+          followUpQuestions: [],
+          askHandoverConfirmation: false,
+          provider: "grounded-fallback" as const,
+        },
+        "safety_urgent"
+      );
     }
 
     // 2a. Deterministic answers that need neither the replanner, a wizard
@@ -1322,22 +1419,25 @@ export async function POST(request: Request) {
           imageDataUrl,
           result: guarded,
         });
-        return NextResponse.json({
-          reply: guarded.reply,
-          language: detectedLang,
-          sources: guarded.sources,
-          guestSources: toGuestSourceLabels(guarded.sources),
-          ...safetyField(guarded.sources, trimmedMessage),
-          handover: guarded.handover,
-          credentials: guarded.credentials,
-          dispatchApproved: recorded.dispatchApproved,
-          liveCase: recorded.liveCase,
-          wizard: null,
-          wizardCompletedSummary: null,
-          followUpQuestions: [],
-          askHandoverConfirmation: false,
-          provider: "grounded-fallback" as const,
-        });
+        return respondWithTurnTelemetry(
+          {
+            reply: guarded.reply,
+            language: detectedLang,
+            sources: guarded.sources,
+            guestSources: toGuestSourceLabels(guarded.sources),
+            ...safetyField(guarded.sources, trimmedMessage),
+            handover: guarded.handover,
+            credentials: guarded.credentials,
+            dispatchApproved: recorded.dispatchApproved,
+            liveCase: recorded.liveCase,
+            wizard: null,
+            wizardCompletedSummary: null,
+            followUpQuestions: [],
+            askHandoverConfirmation: false,
+            provider: "grounded-fallback" as const,
+          },
+          "direct_reply"
+        );
       }
     }
 
@@ -1373,22 +1473,25 @@ export async function POST(request: Request) {
           // draft stays in pendingGuestUpdates for team approval.
           replan: { ...replan, reply: guarded.reply },
         });
-        return NextResponse.json({
-          reply: guarded.reply,
-          language: detectedLang,
-          sources: guarded.sources,
-          guestSources: toGuestSourceLabels(guarded.sources),
-          ...safetyField(guarded.sources, trimmedMessage),
-          handover: guarded.handover,
-          dispatchApproved: Boolean(updated?.dispatchApproved ?? existingCase.dispatchApproved),
-          liveCase: toGuestSafeLiveCase(updated ?? existingCase),
-          wizard: null,
-          wizardCompletedSummary: null,
-          followUpQuestions: [],
-          askHandoverConfirmation: false,
-          // Same provider values the client knows; the replanner itself is deterministic.
-          provider: "grounded-fallback" as const,
-        });
+        return respondWithTurnTelemetry(
+          {
+            reply: guarded.reply,
+            language: detectedLang,
+            sources: guarded.sources,
+            guestSources: toGuestSourceLabels(guarded.sources),
+            ...safetyField(guarded.sources, trimmedMessage),
+            handover: guarded.handover,
+            dispatchApproved: Boolean(updated?.dispatchApproved ?? existingCase.dispatchApproved),
+            liveCase: toGuestSafeLiveCase(updated ?? existingCase),
+            wizard: null,
+            wizardCompletedSummary: null,
+            followUpQuestions: [],
+            askHandoverConfirmation: false,
+            // Same provider values the client knows; the replanner itself is deterministic.
+            provider: "grounded-fallback" as const,
+          },
+          "replanner"
+        );
       } catch (err) {
         // Fall through to the normal guarded reply; the plan stays unchanged.
         console.error(
@@ -1453,22 +1556,25 @@ export async function POST(request: Request) {
           imageDataUrl,
           result: guarded,
         });
-        return NextResponse.json({
-          reply: guarded.reply,
-          language: detectedLang,
-          sources: guarded.sources,
-          guestSources: toGuestSourceLabels(guarded.sources),
-          ...safetyField(guarded.sources, trimmedMessage),
-          handover: guarded.handover,
-          dispatchApproved: recorded.dispatchApproved,
-          liveCase: recorded.liveCase,
-          ...(handoverSummary ? { handoverSummary } : {}),
-          wizard: null,
-          wizardCompletedSummary: null,
-          followUpQuestions: [],
-          askHandoverConfirmation: false,
-          provider: "grounded-fallback" as const,
-        });
+        return respondWithTurnTelemetry(
+          {
+            reply: guarded.reply,
+            language: detectedLang,
+            sources: guarded.sources,
+            guestSources: toGuestSourceLabels(guarded.sources),
+            ...safetyField(guarded.sources, trimmedMessage),
+            handover: guarded.handover,
+            dispatchApproved: recorded.dispatchApproved,
+            liveCase: recorded.liveCase,
+            ...(handoverSummary ? { handoverSummary } : {}),
+            wizard: null,
+            wizardCompletedSummary: null,
+            followUpQuestions: [],
+            askHandoverConfirmation: false,
+            provider: "grounded-fallback" as const,
+          },
+          "wizard_freetext"
+        );
       }
 
       if (wizardMatch) {
@@ -1494,21 +1600,24 @@ export async function POST(request: Request) {
             ? { ...opening, reply: `${wizardMatch.introReply} ${wizardMatch.wizard.question}` }
             : opening,
         });
-        return NextResponse.json({
-          reply: opening.reply,
-          language: detectedLang,
-          sources: opening.sources,
-          guestSources: toGuestSourceLabels(opening.sources),
-          ...safetyField(opening.sources, trimmedMessage),
-          handover: opening.handover,
-          dispatchApproved: recorded.dispatchApproved,
-          liveCase: recorded.liveCase,
-          wizard: openingIntact ? wizardMatch.wizard : null,
-          wizardCompletedSummary: null,
-          followUpQuestions: [],
-          askHandoverConfirmation: false,
-          provider: "grounded-fallback" as const,
-        });
+        return respondWithTurnTelemetry(
+          {
+            reply: opening.reply,
+            language: detectedLang,
+            sources: opening.sources,
+            guestSources: toGuestSourceLabels(opening.sources),
+            ...safetyField(opening.sources, trimmedMessage),
+            handover: opening.handover,
+            dispatchApproved: recorded.dispatchApproved,
+            liveCase: recorded.liveCase,
+            wizard: openingIntact ? wizardMatch.wizard : null,
+            wizardCompletedSummary: null,
+            followUpQuestions: [],
+            askHandoverConfirmation: false,
+            provider: "grounded-fallback" as const,
+          },
+          "wizard_start"
+        );
       }
     }
 
@@ -1613,28 +1722,31 @@ export async function POST(request: Request) {
             imageDataUrl,
             result: guarded,
           });
-          return NextResponse.json({
-            reply: guarded.reply,
-            language: answerLang,
-            sources: guarded.sources,
-            guestSources: toGuestSourceLabels(guarded.sources),
-            ...safetyField(guarded.sources, trimmedMessage),
-            handover: guarded.handover,
-            dispatchApproved: recorded.dispatchApproved,
-            liveCase: recorded.liveCase,
-            ...(typeof object.confidence === "number" ? { confidence: object.confidence } : {}),
-            ...(typeof object.confidenceThreshold === "number"
-              ? { confidenceThreshold: object.confidenceThreshold }
-              : {}),
-            // A handover is announced in the reply itself (exact Arbio
-            // sentence), so the guest is never asked to confirm it again.
-            askHandoverConfirmation: false,
-            ...(handoverSummary ? { handoverSummary } : {}),
-            followUpQuestions,
-            wizard: null,
-            wizardCompletedSummary: null,
-            provider: "gemini" as const,
-          });
+          return respondWithTurnTelemetry(
+            {
+              reply: guarded.reply,
+              language: answerLang,
+              sources: guarded.sources,
+              guestSources: toGuestSourceLabels(guarded.sources),
+              ...safetyField(guarded.sources, trimmedMessage),
+              handover: guarded.handover,
+              dispatchApproved: recorded.dispatchApproved,
+              liveCase: recorded.liveCase,
+              ...(typeof object.confidence === "number" ? { confidence: object.confidence } : {}),
+              ...(typeof object.confidenceThreshold === "number"
+                ? { confidenceThreshold: object.confidenceThreshold }
+                : {}),
+              // A handover is announced in the reply itself (exact Arbio
+              // sentence), so the guest is never asked to confirm it again.
+              askHandoverConfirmation: false,
+              ...(handoverSummary ? { handoverSummary } : {}),
+              followUpQuestions,
+              wizard: null,
+              wizardCompletedSummary: null,
+              provider: "gemini" as const,
+            },
+            "gemini"
+          );
         } finally {
           clearTimeout(timeoutId);
         }
@@ -1668,26 +1780,30 @@ export async function POST(request: Request) {
       result: fallback,
     });
 
-    return NextResponse.json({
-      reply: fallback.reply,
-      language: detectedLang,
-      sources: fallback.sources,
-      guestSources: toGuestSourceLabels(fallback.sources),
-      ...safetyField(fallback.sources, trimmedMessage),
-      handover: fallback.handover,
-      dispatchApproved: recorded.dispatchApproved,
-      liveCase: recorded.liveCase,
-      wizard: null,
-      wizardCompletedSummary: null,
-      followUpQuestions: [],
-      askHandoverConfirmation: false,
-      provider: "grounded-fallback" as const,
-    });
+    return respondWithTurnTelemetry(
+      {
+        reply: fallback.reply,
+        language: detectedLang,
+        sources: fallback.sources,
+        guestSources: toGuestSourceLabels(fallback.sources),
+        ...safetyField(fallback.sources, trimmedMessage),
+        handover: fallback.handover,
+        dispatchApproved: recorded.dispatchApproved,
+        liveCase: recorded.liveCase,
+        wizard: null,
+        wizardCompletedSummary: null,
+        followUpQuestions: [],
+        askHandoverConfirmation: false,
+        provider: "grounded-fallback" as const,
+      },
+      "grounded_fallback"
+    );
   } catch (err) {
     console.error(
       "[demo/chat] Unable to process chat request:",
       err instanceof Error ? err.message : err
     );
+    trackServerError(500, "INTERNAL_ERROR");
     return NextResponse.json(
       { error: "Unable to process chat request." },
       { status: 500 }

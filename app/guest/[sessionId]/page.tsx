@@ -1,6 +1,10 @@
 import { redirect } from "next/navigation";
 import { isGuestSessionId } from "@/components/demo/guest-session-id";
-import { bindLiveSessionUnit, liveSessionUnitId } from "@/lib/live-demo-store";
+import {
+  bindLiveSessionChannel,
+  bindLiveSessionUnit,
+  liveSessionUnitId,
+} from "@/lib/live-demo-store";
 import { isKnownUnitId } from "@/lib/stays";
 import {
   S01_UNIT_ID,
@@ -41,6 +45,7 @@ export default async function GuestSessionPage({
   // The apartment comes from the session binding made at Support. A new
   // request from the chat passes `?unit=` for its fresh session id; an
   // already bound session keeps its apartment whatever the query says.
+  bindLiveSessionChannel(sessionId, "arbio_guest");
   const requestedUnit = query.unit?.trim() ?? "";
   if (isKnownUnitId(requestedUnit)) {
     bindLiveSessionUnit(sessionId, requestedUnit);

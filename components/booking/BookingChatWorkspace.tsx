@@ -12,6 +12,7 @@ import {
   bookingStatusFingerprint,
   parseBookingConfirmationReply,
 } from "@/lib/booking-status";
+import { trackChatEvent } from "@/lib/client-analytics";
 
 interface BookingChatWorkspaceProps {
   sessionId: string;
@@ -123,12 +124,17 @@ export function BookingChatWorkspace({
 
   // Clean up object URLs on unmount
   useEffect(() => {
+    trackChatEvent("chat_session_opened", {
+      sessionId,
+      channel: "bookingcom",
+      unitId,
+    });
     return () => {
       for (const url of createdBlobUrlsRef.current) {
         URL.revokeObjectURL(url);
       }
     };
-  }, []);
+  }, [sessionId, unitId]);
 
   useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -246,7 +252,23 @@ export function BookingChatWorkspace({
     try {
       const dataUrl = await downscalePhotoToJpegDataUrl(file);
       setPendingPhoto({ dataUrl, name: file.name });
+      trackChatEvent("chat_photo_attached", {
+        sessionId,
+        channel: "bookingcom",
+        unitId,
+        hasImage: true,
+        metadata: {
+          original_kb: Math.round(file.size / 1024),
+          compressed_kb: Math.max(1, Math.round((dataUrl.length * 0.75) / 1024)),
+        },
+      });
     } catch {
+      trackChatEvent("chat_photo_rejected", {
+        sessionId,
+        channel: "bookingcom",
+        unitId,
+        errorCode: "decode_error",
+      });
       setErrorText("Could not attach this photo. Try a JPEG or PNG image.");
     }
   };
@@ -273,6 +295,15 @@ export function BookingChatWorkspace({
     };
 
     const nextMessages = [...messages, userMsg];
+    trackChatEvent("chat_message_sent", {
+      sessionId,
+      channel: "bookingcom",
+      unitId,
+      inputMethod: attached && text ? "text_photo" : attached ? "photo" : "text",
+      messageChars: text.length,
+      hasImage: Boolean(attached),
+      turnIndex: nextMessages.filter((m) => m.sender === "guest").length,
+    });
     setMessages(nextMessages);
 
     try {
@@ -289,6 +320,11 @@ export function BookingChatWorkspace({
             }),
           });
           if (confirmRes.ok) {
+            trackChatEvent("chat_resolution_confirmed", {
+              sessionId,
+              channel: "bookingcom",
+              unitId,
+            });
             const payload = (await confirmRes.json()) as {
               liveCase?: GuestSafeCasePayload | null;
             };
@@ -298,6 +334,11 @@ export function BookingChatWorkspace({
             return;
           }
         } else if (confirmationIntent === "not_yet") {
+          trackChatEvent("chat_resolution_not_yet", {
+            sessionId,
+            channel: "bookingcom",
+            unitId,
+          });
           await fetch("/api/live-cases", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -324,6 +365,7 @@ export function BookingChatWorkspace({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           sessionId,
+          intakeChannel: "bookingcom",
           messages: historyPayload,
           message: text,
           ...(attached ? { imageDataUrl: attached.dataUrl } : {}),
@@ -337,6 +379,14 @@ export function BookingChatWorkspace({
       };
 
       if (!res.ok) {
+        trackChatEvent("chat_message_failed", {
+          sessionId,
+          channel: "bookingcom",
+          unitId,
+          statusCode: res.status,
+          errorCode: "SEND_FAILED",
+          hasImage: Boolean(attached),
+        });
         setErrorText(data.error ?? "Message could not be sent.");
         return;
       }

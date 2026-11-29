@@ -50,6 +50,8 @@ import {
   isGuestSessionId,
 } from "@/components/demo/guest-session-id";
 import type { AccessCredentialItem } from "@/lib/guest-credentials";
+import { trackChatEvent } from "@/lib/client-analytics";
+import type { ChatInputMethod } from "@/lib/chat-analytics";
 
 /** Starter pills on an empty thread. Each one matches a guided check in lib/demo-wizards.ts. */
 const STARTER_PROMPTS = [
@@ -755,11 +757,29 @@ export function DemoChatApp({
   const [voiceLevel, setVoiceLevel] = useState(0);
   const recorderRef = useRef<WavRecorderSession | null>(null);
   const voiceBaseTextRef = useRef<string>("");
+  const voiceUsedForDraftRef = useRef<boolean>(false);
+  const lastTurnSentAtRef = useRef<number | null>(null);
+  const sessionOpenedTrackedRef = useRef<boolean>(false);
   const activeStreamIdRef = useRef<string | null>(null);
   const streamChainRef = useRef<Promise<void>>(Promise.resolve());
   const streamFailedRef = useRef<boolean>(false);
 
   const [banner, setBanner] = useState<InlineBanner | null>(null);
+
+  useEffect(() => {
+    if (!hydrated || sessionOpenedTrackedRef.current) return;
+    sessionOpenedTrackedRef.current = true;
+    trackChatEvent("chat_session_opened", {
+      sessionId,
+      channel: "arbio_guest",
+      unitId: unitId ?? "",
+      turnIndex: messagesRef.current.filter((m) => m.role === "user").length,
+      metadata: {
+        debug_mode: debugMode,
+        existing_messages: messagesRef.current.length,
+      },
+    });
+  }, [hydrated, sessionId, unitId, debugMode]);
 
   const transcribeBlob = useCallback(
     async (blob: Blob, baseTextPrefix?: string) => {
@@ -782,6 +802,14 @@ export function DemoChatApp({
         };
 
         if (!res.ok) {
+          trackChatEvent("chat_voice_error", {
+            sessionId,
+            channel: "arbio_guest",
+            unitId: unitId ?? "",
+            statusCode: res.status,
+            errorCode: data.code === "MISSING_API_KEY" ? "missing_api_key" : "transcribe_failed",
+            metadata: { mode: "fallback_wav" },
+          });
           setBanner({
             tone: "warning",
             label:
@@ -798,6 +826,13 @@ export function DemoChatApp({
 
         const transcript = (data.text ?? "").trim();
         if (!transcript) {
+          trackChatEvent("chat_voice_completed", {
+            sessionId,
+            channel: "arbio_guest",
+            unitId: unitId ?? "",
+            messageChars: 0,
+            metadata: { mode: "fallback_wav", empty_transcript: true },
+          });
           setBanner({
             tone: "info",
             label: "NO SPEECH DETECTED",
@@ -812,10 +847,25 @@ export function DemoChatApp({
           typeof baseTextPrefix === "string"
             ? baseTextPrefix
             : voiceBaseTextRef.current;
+        voiceUsedForDraftRef.current = true;
+        trackChatEvent("chat_voice_completed", {
+          sessionId,
+          channel: "arbio_guest",
+          unitId: unitId ?? "",
+          messageChars: transcript.length,
+          metadata: { mode: "fallback_wav", empty_transcript: false },
+        });
         setInputText(prefix.length > 0 ? `${prefix} ${transcript}` : transcript);
         setBanner(null);
         setVoiceState("idle");
       } catch {
+        trackChatEvent("chat_voice_error", {
+          sessionId,
+          channel: "arbio_guest",
+          unitId: unitId ?? "",
+          errorCode: "network_error",
+          metadata: { mode: "fallback_wav" },
+        });
         setBanner({
           tone: "warning",
           label: "VOICE ERROR",
@@ -825,7 +875,7 @@ export function DemoChatApp({
         setVoiceState("idle");
       }
     },
-    []
+    [sessionId, unitId]
   );
 
   const handleStartVoice = async () => {
@@ -838,6 +888,12 @@ export function DemoChatApp({
     ) {
       const insecureHttp =
         typeof window !== "undefined" && !window.isSecureContext;
+      trackChatEvent("chat_voice_error", {
+        sessionId,
+        channel: "arbio_guest",
+        unitId: unitId ?? "",
+        errorCode: insecureHttp ? "https_required" : "mic_unavailable",
+      });
       setBanner({
         tone: "warning",
         label: insecureHttp ? "HTTPS REQUIRED" : "MIC UNAVAILABLE",
@@ -939,6 +995,11 @@ export function DemoChatApp({
       });
       recorderRef.current = session;
       setVoiceState("recording");
+      trackChatEvent("chat_voice_started", {
+        sessionId,
+        channel: "arbio_guest",
+        unitId: unitId ?? "",
+      });
     } catch (err) {
       // Clean up pre-warmed stream if mic permission was denied
       void startStreamPromise.then(() => {
@@ -963,10 +1024,17 @@ export function DemoChatApp({
 
       const errName =
         err instanceof DOMException || err instanceof Error ? err.name : "";
-      const message =
-        errName === "NotAllowedError" || errName === "PermissionDeniedError"
-          ? "Microphone permission was denied. You can continue by typing or attaching a photo."
-          : "Microphone access is unavailable. You can continue by typing or attaching a photo.";
+      const denied =
+        errName === "NotAllowedError" || errName === "PermissionDeniedError";
+      trackChatEvent("chat_voice_error", {
+        sessionId,
+        channel: "arbio_guest",
+        unitId: unitId ?? "",
+        errorCode: denied ? "mic_denied" : "mic_unavailable",
+      });
+      const message = denied
+        ? "Microphone permission was denied. You can continue by typing or attaching a photo."
+        : "Microphone access is unavailable. You can continue by typing or attaching a photo.";
 
       setBanner({
         tone: "warning",
@@ -998,6 +1066,17 @@ export function DemoChatApp({
           const data = (await res.json()) as { text?: string };
           const transcript = (data.text ?? "").trim();
           if (!transcript) {
+            trackChatEvent("chat_voice_completed", {
+              sessionId,
+              channel: "arbio_guest",
+              unitId: unitId ?? "",
+              messageChars: 0,
+              metadata: {
+                mode: "stream",
+                empty_transcript: true,
+                duration_sec: voiceElapsedSec,
+              },
+            });
             setInputText(prefix);
             setBanner({
               tone: "info",
@@ -1006,6 +1085,18 @@ export function DemoChatApp({
                 "No speech was detected. Try speaking again or type your message.",
             });
           } else {
+            voiceUsedForDraftRef.current = true;
+            trackChatEvent("chat_voice_completed", {
+              sessionId,
+              channel: "arbio_guest",
+              unitId: unitId ?? "",
+              messageChars: transcript.length,
+              metadata: {
+                mode: "stream",
+                empty_transcript: false,
+                duration_sec: voiceElapsedSec,
+              },
+            });
             setInputText(
               prefix.length > 0 ? `${prefix} ${transcript}` : transcript
             );
@@ -1056,6 +1147,12 @@ export function DemoChatApp({
   };
 
   const handleCancelVoice = async () => {
+    trackChatEvent("chat_voice_cancelled", {
+      sessionId,
+      channel: "arbio_guest",
+      unitId: unitId ?? "",
+      metadata: { duration_sec: voiceElapsedSec },
+    });
     const session = recorderRef.current;
     recorderRef.current = null;
     const sid = activeStreamIdRef.current;
@@ -1086,6 +1183,12 @@ export function DemoChatApp({
     setBanner(null);
 
     if (!file.type.startsWith("image/")) {
+      trackChatEvent("chat_photo_rejected", {
+        sessionId,
+        channel: "arbio_guest",
+        unitId: unitId ?? "",
+        errorCode: "invalid_type",
+      });
       setBanner({
         tone: "warning",
         label: "INVALID FILE",
@@ -1095,6 +1198,13 @@ export function DemoChatApp({
     }
 
     if (file.size > 15 * 1024 * 1024) {
+      trackChatEvent("chat_photo_rejected", {
+        sessionId,
+        channel: "arbio_guest",
+        unitId: unitId ?? "",
+        errorCode: "too_large",
+        metadata: { file_size_kb: Math.round(file.size / 1024) },
+      });
       setBanner({
         tone: "warning",
         label: "FILE TOO LARGE",
@@ -1106,7 +1216,23 @@ export function DemoChatApp({
     try {
       const prepared = await downscaleImageToDataUrl(file);
       setPendingImage(prepared);
+      trackChatEvent("chat_photo_attached", {
+        sessionId,
+        channel: "arbio_guest",
+        unitId: unitId ?? "",
+        hasImage: true,
+        metadata: {
+          original_kb: Math.round(file.size / 1024),
+          compressed_kb: Math.max(1, Math.round((prepared.dataUrl.length * 0.75) / 1024)),
+        },
+      });
     } catch {
+      trackChatEvent("chat_photo_rejected", {
+        sessionId,
+        channel: "arbio_guest",
+        unitId: unitId ?? "",
+        errorCode: "decode_error",
+      });
       setBanner({
         tone: "warning",
         label: "IMAGE ERROR",
@@ -1134,6 +1260,7 @@ export function DemoChatApp({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           sessionId,
+          intakeChannel: "arbio_guest",
           messages: historyForRequest.map((m) => ({
             id: m.id,
             role: m.role,
@@ -1148,6 +1275,14 @@ export function DemoChatApp({
       // Check 413 before parsing: a platform body-size limit can answer with a
       // non-JSON page, which would otherwise surface as a generic error.
       if (res.status === 413) {
+        trackChatEvent("chat_message_failed", {
+          sessionId,
+          channel: "arbio_guest",
+          unitId: unitId ?? "",
+          statusCode: 413,
+          errorCode: "PHOTO_TOO_LARGE",
+          hasImage: Boolean(targetMsg.imageDataUrl),
+        });
         setMessages((prev) =>
           prev.map((m) => (m.id === targetMsg.id ? { ...m, failed: true } : m))
         );
@@ -1214,6 +1349,16 @@ export function DemoChatApp({
         setActiveQuestions(data.followUpQuestions);
         // New questions open the sheet again.
         setQuestionsMinimized(false);
+        trackChatEvent("chat_qa_sheet_shown", {
+          sessionId,
+          channel: "arbio_guest",
+          unitId: unitId ?? "",
+          followUpCount: data.followUpQuestions.length,
+          metadata:
+            typeof data.confidence === "number"
+              ? { confidence: data.confidence }
+              : undefined,
+        });
       } else {
         setActiveQuestions([]);
       }
@@ -1224,13 +1369,41 @@ export function DemoChatApp({
           confidence: data.confidence ?? 0.85,
           confidenceThreshold: data.confidenceThreshold ?? 0.75,
         });
+        trackChatEvent("chat_handover_prompt_shown", {
+          sessionId,
+          channel: "arbio_guest",
+          unitId: unitId ?? "",
+          metadata:
+            typeof data.confidence === "number"
+              ? { confidence: data.confidence }
+              : undefined,
+        });
       }
 
       if (data.wizard) {
         setActiveWizard(data.wizard);
         setWizardHistory([]);
+        trackChatEvent("chat_wizard_shown", {
+          sessionId,
+          channel: "arbio_guest",
+          unitId: unitId ?? "",
+          hasWizard: true,
+          wizardId: data.wizard.wizardId,
+          wizardStep: data.wizard.stepId,
+          metadata: {
+            step_index: data.wizard.stepIndex,
+            total_steps: data.wizard.totalSteps,
+          },
+        });
       }
     } catch {
+      trackChatEvent("chat_message_failed", {
+        sessionId,
+        channel: "arbio_guest",
+        unitId: unitId ?? "",
+        errorCode: "SEND_FAILED",
+        hasImage: Boolean(targetMsg.imageDataUrl),
+      });
       setMessages((prev) =>
         prev.map((m) => (m.id === targetMsg.id ? { ...m, failed: true } : m))
       );
@@ -1247,6 +1420,7 @@ export function DemoChatApp({
   const handleSubmitSheetAnswers = async (formattedText: string) => {
     const trimmed = formattedText.trim();
     if (!trimmed || isLoading) return;
+    const questionCount = activeQuestions.length;
     setActiveQuestions([]);
     const userMsg: DemoChatMessage = {
       id: `user-qa-${Date.now()}`,
@@ -1255,6 +1429,23 @@ export function DemoChatApp({
       timestamp: nowTimeLabel(),
     };
     const nextMessages = [...messages, userMsg];
+    trackChatEvent("chat_qa_sheet_submitted", {
+      sessionId,
+      channel: "arbio_guest",
+      unitId: unitId ?? "",
+      inputMethod: "qa_sheet",
+      messageChars: trimmed.length,
+      followUpCount: questionCount,
+      turnIndex: nextMessages.filter((m) => m.role === "user").length,
+    });
+    trackChatEvent("chat_message_sent", {
+      sessionId,
+      channel: "arbio_guest",
+      unitId: unitId ?? "",
+      inputMethod: "qa_sheet",
+      messageChars: trimmed.length,
+      turnIndex: nextMessages.filter((m) => m.role === "user").length,
+    });
     setMessages(nextMessages);
     await sendPayload(userMsg, nextMessages);
   };
@@ -1298,6 +1489,12 @@ export function DemoChatApp({
         } | null;
       };
       setPendingHandover(null);
+      trackChatEvent("chat_handover_confirmed", {
+        sessionId,
+        channel: "arbio_guest",
+        unitId: unitId ?? "",
+        handover: true,
+      });
       if (data.liveCase) {
         const lc = data.liveCase;
         setLiveStatus({
@@ -1330,6 +1527,12 @@ export function DemoChatApp({
         }));
       }
     } catch {
+      trackChatEvent("chat_handover_failed", {
+        sessionId,
+        channel: "arbio_guest",
+        unitId: unitId ?? "",
+        errorCode: "HANDOVER_FAILED",
+      });
       setBanner({
         tone: "warning",
         label: "FORWARD FAILED",
@@ -1340,13 +1543,34 @@ export function DemoChatApp({
     }
   };
 
-  const handleSend = async (overrideText?: string) => {
+  const handleSend = async (
+    overrideText?: string,
+    explicitMethod?: ChatInputMethod
+  ) => {
     const trimmed = (overrideText ?? inputText).trim();
     const attached = overrideText === undefined ? pendingImage : null;
     if (!trimmed && !attached) return;
 
+    const nowMs = Date.now();
+    const sincePrevMs =
+      lastTurnSentAtRef.current !== null
+        ? Math.max(0, nowMs - lastTurnSentAtRef.current)
+        : 0;
+    lastTurnSentAtRef.current = nowMs;
+
+    const inputMethod: ChatInputMethod =
+      explicitMethod ??
+      (voiceUsedForDraftRef.current
+        ? "voice"
+        : attached && trimmed
+          ? "text_photo"
+          : attached
+            ? "photo"
+            : "text");
+    voiceUsedForDraftRef.current = false;
+
     const userMsg: DemoChatMessage = {
-      id: `user-${Date.now()}`,
+      id: `user-${nowMs}`,
       role: "user",
       text: trimmed,
       imageDataUrl: attached?.dataUrl,
@@ -1354,6 +1578,17 @@ export function DemoChatApp({
     };
 
     const nextMessages = [...messages, userMsg];
+    trackChatEvent("chat_message_sent", {
+      sessionId,
+      channel: "arbio_guest",
+      unitId: unitId ?? "",
+      inputMethod,
+      messageChars: trimmed.length,
+      hasImage: Boolean(attached),
+      turnIndex: nextMessages.filter((m) => m.role === "user").length,
+      metadata:
+        sincePrevMs > 0 ? { time_since_prev_turn_ms: sincePrevMs } : undefined,
+    });
     setMessages(nextMessages);
     if (overrideText === undefined) {
       setInputText("");
@@ -1366,6 +1601,14 @@ export function DemoChatApp({
     if (isLoading) return;
     const target = messages.find((m) => m.id === messageId && m.failed);
     if (!target) return;
+    trackChatEvent("chat_message_retried", {
+      sessionId,
+      channel: "arbio_guest",
+      unitId: unitId ?? "",
+      inputMethod: "retry",
+      messageChars: target.text.length,
+      hasImage: Boolean(target.imageDataUrl),
+    });
     const cleared = messages.map((m) =>
       m.id === messageId ? { ...m, failed: false } : m
     );
@@ -1378,6 +1621,20 @@ export function DemoChatApp({
 
     const chosenOption = activeWizard.options.find((o) => o.id === optionId);
     const currentWizard = activeWizard;
+    trackChatEvent("chat_wizard_option_selected", {
+      sessionId,
+      channel: "arbio_guest",
+      unitId: unitId ?? "",
+      inputMethod: "wizard_option",
+      hasWizard: true,
+      wizardId: currentWizard.wizardId,
+      wizardStep: currentWizard.stepId,
+      metadata: {
+        option_id: optionId,
+        step_index: currentWizard.stepIndex,
+        total_steps: currentWizard.totalSteps,
+      },
+    });
     setWizardPendingOptionId(optionId);
     setIsLoading(true);
     setBanner(null);
@@ -1404,6 +1661,7 @@ export function DemoChatApp({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           sessionId,
+          intakeChannel: "arbio_guest",
           messages: nextMessages.map((m) => ({
             id: m.id,
             role: m.role,
@@ -1475,6 +1733,18 @@ export function DemoChatApp({
       if (data.wizard) {
         setWizardHistory((prev) => [...prev, currentWizard]);
         setActiveWizard(data.wizard);
+        trackChatEvent("chat_wizard_shown", {
+          sessionId,
+          channel: "arbio_guest",
+          unitId: unitId ?? "",
+          hasWizard: true,
+          wizardId: data.wizard.wizardId,
+          wizardStep: data.wizard.stepId,
+          metadata: {
+            step_index: data.wizard.stepIndex,
+            total_steps: data.wizard.totalSteps,
+          },
+        });
       } else {
         setActiveWizard(null);
         setWizardHistory([]);
@@ -1511,12 +1781,33 @@ export function DemoChatApp({
       ? {
           key: "starters",
           items: STARTER_PROMPTS.map((label) => ({ id: label, label })),
-          onSelect: (label) => void handleSend(label),
+          onSelect: (label) => {
+            trackChatEvent("chat_starter_clicked", {
+              sessionId,
+              channel: "arbio_guest",
+              unitId: unitId ?? "",
+              inputMethod: "starter",
+              messageChars: label.length,
+              metadata: { starter_label: label },
+            });
+            void handleSend(label, "starter");
+          },
         }
       : null;
 
   function handleWizardBack() {
     if (wizardHistory.length === 0) return;
+    if (activeWizard) {
+      trackChatEvent("chat_wizard_back_clicked", {
+        sessionId,
+        channel: "arbio_guest",
+        unitId: unitId ?? "",
+        hasWizard: true,
+        wizardId: activeWizard.wizardId,
+        wizardStep: activeWizard.stepId,
+        metadata: { step_index: activeWizard.stepIndex },
+      });
+    }
     const previous = wizardHistory[wizardHistory.length - 1];
     setWizardHistory((prev) => prev.slice(0, -1));
     setActiveWizard(previous);
@@ -1524,6 +1815,20 @@ export function DemoChatApp({
   }
 
   function handleWizardSkip() {
+    if (activeWizard) {
+      trackChatEvent("chat_wizard_skipped", {
+        sessionId,
+        channel: "arbio_guest",
+        unitId: unitId ?? "",
+        hasWizard: true,
+        wizardId: activeWizard.wizardId,
+        wizardStep: activeWizard.stepId,
+        metadata: {
+          step_index: activeWizard.stepIndex,
+          total_steps: activeWizard.totalSteps,
+        },
+      });
+    }
     setActiveWizard(null);
     setWizardHistory([]);
     setWizardPendingOptionId(null);
@@ -1598,6 +1903,11 @@ export function DemoChatApp({
           timestamp: nowTimeLabel(),
         },
       ]);
+      trackChatEvent("chat_resolution_confirmed", {
+        sessionId,
+        channel: "arbio_guest",
+        unitId: unitId ?? "",
+      });
     } catch {
       setBanner({
         tone: "warning",
@@ -1678,6 +1988,11 @@ export function DemoChatApp({
           timestamp: nowTimeLabel(),
         },
       ]);
+      trackChatEvent("chat_resolution_not_yet", {
+        sessionId,
+        channel: "arbio_guest",
+        unitId: unitId ?? "",
+      });
     } catch {
       setBanner({
         tone: "warning",
@@ -1701,6 +2016,11 @@ export function DemoChatApp({
 
   const navigateToSession = (targetSessionId: string) => {
     if (targetSessionId === sessionId) return;
+    trackChatEvent("chat_history_switched", {
+      sessionId,
+      channel: "arbio_guest",
+      unitId: unitId ?? "",
+    });
     if (recorderRef.current) {
       void recorderRef.current.cancel().catch(() => {});
       recorderRef.current = null;
@@ -1713,6 +2033,11 @@ export function DemoChatApp({
   };
 
   const handleNewRequest = () => {
+    trackChatEvent("chat_new_request_clicked", {
+      sessionId,
+      channel: "arbio_guest",
+      unitId: unitId ?? "",
+    });
     // If the current session is already an empty draft, just focus the composer
     if (messages.length === 0 && !liveStatus?.handedOver) {
       focusComposer();
@@ -1843,7 +2168,15 @@ export function DemoChatApp({
               {debugMode ? (
                 <button
                   type="button"
-                  onClick={() => setHistoryDrawerOpen(true)}
+                  onClick={() => {
+                    setHistoryDrawerOpen(true);
+                    trackChatEvent("chat_history_opened", {
+                      sessionId,
+                      channel: "arbio_guest",
+                      unitId: unitId ?? "",
+                      metadata: { history_count: historyItems.length },
+                    });
+                  }}
                   aria-label="Open support history"
                   className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-[var(--radius-pill)] bg-bg-secondary text-fg transition-colors hover:bg-bg-soft lg:hidden"
                 >
@@ -2051,11 +2384,29 @@ export function DemoChatApp({
             confidenceThreshold={diagnosticThreshold}
             disabled={isLoading}
             minimized={questionsMinimized}
-            onMinimizedChange={setQuestionsMinimized}
+            onMinimizedChange={(next) => {
+              setQuestionsMinimized(next);
+              trackChatEvent(
+                next ? "chat_qa_sheet_minimized" : "chat_qa_sheet_expanded",
+                {
+                  sessionId,
+                  channel: "arbio_guest",
+                  unitId: unitId ?? "",
+                  followUpCount: activeQuestions.length,
+                }
+              );
+            }}
             onSubmitAnswers={(formatted) =>
               void handleSubmitSheetAnswers(formatted)
             }
             onDismiss={() => {
+              trackChatEvent("chat_qa_sheet_minimized", {
+                sessionId,
+                channel: "arbio_guest",
+                unitId: unitId ?? "",
+                followUpCount: activeQuestions.length,
+                metadata: { dismissed: true },
+              });
               setActiveQuestions([]);
               setQuestionsMinimized(false);
             }}
