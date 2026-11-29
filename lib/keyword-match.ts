@@ -316,7 +316,7 @@ export function containsAccessCode(text: string, codes: readonly string[]): bool
 /* ------------------------------------------------------------------------ */
 
 /** Phrases that only acknowledge or thank (EN and DE). Longest first when matched. */
-export const ACKNOWLEDGEMENT_PHRASES: readonly string[] = [
+const ACKNOWLEDGEMENT_PHRASES: readonly string[] = [
   "thank you very much",
   "thank you so much",
   "thanks a lot",
@@ -419,7 +419,7 @@ export function isAcknowledgementOnly(text: string): boolean {
  * hairdryer in the apartment?" does not match a text because of "there" and
  * "apartment".
  */
-export const MATCH_STOPWORDS: ReadonlySet<string> = new Set([
+const MATCH_STOPWORDS: ReadonlySet<string> = new Set([
   // English
   "there", "here", "where", "what", "which", "when", "whom", "whose", "does",
   "have", "has", "had", "having", "with", "without", "this", "that", "these",

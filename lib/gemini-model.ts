@@ -45,5 +45,3 @@ export function getFastGeminiProviderOptions(modelId: string) {
   return undefined;
 }
 
-export const FAST_GEMINI_PROVIDER_OPTIONS =
-  getFastGeminiProviderOptions(DEFAULT_GEMINI_MODEL);

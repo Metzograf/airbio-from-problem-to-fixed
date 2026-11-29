@@ -164,7 +164,7 @@ export function simulatedTimeLabel(iso: string): string {
 }
 
 /** Turns "HH:MM" (on the simulated day) or an ISO string into an ISO string. */
-export function toSimulatedIso(time: string): string {
+function toSimulatedIso(time: string): string {
   if (ISO_RE.test(time)) return time;
   if (/^\d{2}:\d{2}$/.test(time)) {
     return `${SIMULATED_DAY}T${time}:00${BERLIN_OFFSET}`;
@@ -227,7 +227,7 @@ const CONFIRMING_TIME = "CONFIRMING TIME";
  * may only name a clock time that is still ahead, and a past time window
  * falls back to "CONFIRMING TIME".
  */
-export function guardDraftTimesAt(
+function guardDraftTimesAt(
   draft: string,
   targetTimeWindow: string | undefined,
   nowHHMM: string
@@ -246,7 +246,7 @@ export function guardDraftTimesAt(
  * windows). Stamps of things that already happened (reported, cause found,
  * fixed, confirmed) and the struck-through previous windows stay.
  */
-export function guardProgressTimes(
+function guardProgressTimes(
   progress: GuestProgressState,
   nowHHMM: string
 ): GuestProgressState {
@@ -330,16 +330,37 @@ export function startSimulation(
 }
 
 /**
+ * True when a scripted guest message (chip) at `chipAtIso` can still be sent:
+ * not earlier than the case's simulated clock. Scripted guest words belong
+ * to their time ("Any news?" at 10:20), so an older chip is skipped rather
+ * than moved, and the transcript stays chronological.
+ */
+export function isScriptedChipAvailable(
+  state: StoredCaseState,
+  chipAtIso: string
+): boolean {
+  const clock = getSimulatedClockIso(state);
+  return !clock || isoMs(chipAtIso) >= isoMs(clock);
+}
+
+/**
  * Appends a message to the simulated conversation (de-duplicated by id),
- * moves the clock forward to its time and records a sent chip.
+ * moves the clock forward to its time and records a sent chip. A scripted
+ * guest message older than the clock is refused (returns false).
  */
 export function appendSimulatedMessage(
   caseId: string,
   message: SimulatedMessage
-): void {
+): boolean {
   const existing = store.get(caseId) ?? EMPTY_STATE;
   const messages = existing.simulatedMessages ?? [];
-  if (messages.some((m) => m.id === message.id)) return;
+  if (messages.some((m) => m.id === message.id)) return false;
+  if (
+    message.source === "guest_chip" &&
+    !isScriptedChipAvailable(existing, message.timeIso)
+  ) {
+    return false;
+  }
   const sentChipIds = existing.sentChipIds ?? [];
   store.set(caseId, {
     ...existing,
@@ -351,6 +372,7 @@ export function appendSimulatedMessage(
     clockIso: laterIso(existing.clockIso, message.timeIso),
   });
   emit();
+  return true;
 }
 
 export function recordHandoverEvent(event: HandoverEvent): void {

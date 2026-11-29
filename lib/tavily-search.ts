@@ -142,14 +142,14 @@ export function scrubPersonalDataForSearch(text: string): string {
  * True when the text is about appliance troubleshooting or local help and
  * still has content after scrubbing. Personal or account topics do not qualify.
  */
-export function shouldSearchTavily(message: string): boolean {
+function shouldSearchTavily(message: string): boolean {
   const trimmed = message.trim();
   if (trimmed.length < 6) return false;
   if (!TROUBLESHOOTING_OR_LOCAL_RE.test(trimmed)) return false;
   return scrubPersonalDataForSearch(trimmed).length >= 4;
 }
 
-export function buildTavilySupportQuery(params: {
+function buildTavilySupportQuery(params: {
   message: string;
   recentHistoryText?: string;
   unitCity: string;

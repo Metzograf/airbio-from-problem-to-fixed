@@ -167,3 +167,31 @@ test("Predefined store: no event before dispatch; the triage card has a guest ti
   );
   assert.equal(cs.getCaseStoreState("T-TRIAGE").progress.patternLabel, "Your request");
 });
+
+test("Predefined store: a scripted guest message older than the clock is skipped, the chat stays in time order", () => {
+  const bp = startS01("T-ORDER", "2026-11-28T08:34:00+01:00");
+  const guest = (id, at) => ({
+    id,
+    role: "guest",
+    senderLabel: "Guest",
+    body: `chip ${id}`,
+    timeIso: at,
+    source: "guest_chip",
+    chipId: id,
+  });
+  // Demo order: 09:11 chip, then the 11:40 event, then the 13:30 chip.
+  assert.equal(cs.appendSimulatedMessage("T-ORDER", guest("c0911", "2026-11-28T09:11:00+01:00")), true);
+  const ev = bp.operationalEvents.find((e) => e.id === "ev-s01-1140");
+  cs.dispatchOperationalEvent("T-ORDER", ev, { senderLabel: "Lena Hartmann", body: ev.teamMessage });
+  // 10:20 is now in the past: refused, not appended below the 11:40 message.
+  const state1 = cs.getCaseStoreState("T-ORDER");
+  assert.equal(cs.isScriptedChipAvailable(state1, "2026-11-28T10:20:00+01:00"), false);
+  assert.equal(cs.appendSimulatedMessage("T-ORDER", guest("c1020", "2026-11-28T10:20:00+01:00")), false);
+  assert.equal(cs.isScriptedChipAvailable(state1, "2026-11-28T13:30:00+01:00"), true);
+  assert.equal(cs.appendSimulatedMessage("T-ORDER", guest("c1330", "2026-11-28T13:30:00+01:00")), true);
+
+  const state = cs.getCaseStoreState("T-ORDER");
+  const times = state.simulatedMessages.map((m) => Date.parse(m.timeIso));
+  assert.deepEqual(times, [...times].sort((a, b) => a - b));
+  assert.deepEqual(state.sentChipIds, ["c0911", "c1330"]);
+});

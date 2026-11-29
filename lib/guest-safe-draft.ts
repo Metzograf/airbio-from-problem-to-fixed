@@ -481,7 +481,7 @@ function toMinutes(hhmm: string): number | null {
 }
 
 /** True when `hhmm` (same day) is not after `nowHHMM`. Unreadable input counts as not past. */
-export function isClockTimePast(hhmm: string, nowHHMM: string): boolean {
+function isClockTimePast(hhmm: string, nowHHMM: string): boolean {
   const t = toMinutes(hhmm);
   const now = toMinutes(nowHHMM);
   if (t === null || now === null) return false;

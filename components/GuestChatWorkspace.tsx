@@ -17,6 +17,7 @@ import {
   getCaseStoreState,
   getSimulatedClockIso,
   initSimulatedClock,
+  isScriptedChipAvailable,
   markInterpretationPending,
   markInterpretationUnavailable,
   missingRequiredEventIds,
@@ -302,6 +303,12 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
   const chipPool =
     mode === "empty" ? bundle.allGuestMessagesFromEmpty : bundle.upcomingGuestMessages;
   const sentChipIds = storedCase.sentChipIds ?? [];
+  const availableChipCount = chipPool.filter(
+    (c) =>
+      !sentChipIds.includes(c.id) &&
+      !isScenarioText(c.text) &&
+      isScriptedChipAvailable(storedCase, c.at)
+  ).length;
   const remainingChips: UpcomingGuestMessage[] = chipPool.filter(
     (c) => !sentChipIds.includes(c.id) && !isScenarioText(c.text)
   );
@@ -445,6 +452,7 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
 
     // Read the store at call time, not a value captured by an older render.
     const before = getCaseStoreState(caseId);
+    if (chipId && !isScriptedChipAvailable(before, targetTimeIso)) return;
     const priorHistory = historyFor(before, bundle);
     const handedOver = Boolean(before.handover || before.planActivated);
 
@@ -572,6 +580,10 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
           (m) => m.sentBy === null && parseIsoParts(m.date).time === answersAt
         );
       if (scripted && !sent) {
+        const chip = chipPool.find((c) => parseIsoParts(c.at).time === answersAt);
+        if (chip && !isScriptedChipAvailable(storedCase, chip.at)) {
+          return `Answers the ${answersAt} guest message, which was skipped.`;
+        }
         return `Answers the ${answersAt} guest message. Send it first.`;
       }
     }
@@ -1018,7 +1030,7 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
                 NEXT GUEST MESSAGES
               </span>
               <span className="font-mono text-label-s uppercase tabular-nums text-[var(--text-muted)]">
-                {remainingChips.length}
+                {availableChipCount}
               </span>
             </div>
 
@@ -1030,16 +1042,25 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
               <div className="flex flex-col gap-2 max-h-[300px] overflow-y-auto pr-0.5">
                 {remainingChips.map((chip) => {
                   const chipTime = parseIsoParts(chip.at);
+                  // Older than the simulated clock: skipped, so the chat
+                  // stays in time order.
+                  const skipped = !isScriptedChipAvailable(storedCase, chip.at);
                   return (
                     <SuggestionChip
                       key={chip.id}
-                      meta={`${chipTime.dayLabel.slice(0, 10)} · ${chipTime.time}`}
-                      disabled={isPending}
+                      meta={`${chipTime.dayLabel.slice(0, 10)} · ${chipTime.time}${skipped ? " · SKIPPED" : ""}`}
+                      disabled={isPending || skipped}
+                      title={skipped ? "Earlier than the current time" : undefined}
                       onClick={() =>
                         void sendGuestMessage(chip.text, chip.at, chip.id)
                       }
                     >
-                      {chip.text}
+                      <span className="block">{chip.text}</span>
+                      {skipped ? (
+                        <span className="block text-xs leading-4 text-[var(--text-muted)] mt-1">
+                          Earlier than the current time.
+                        </span>
+                      ) : null}
                     </SuggestionChip>
                   );
                 })}

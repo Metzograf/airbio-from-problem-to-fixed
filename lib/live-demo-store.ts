@@ -243,7 +243,7 @@ function shiftTicket(t: ParallelTicket, hhmm: string, city: string | undefined):
  * its tickets move to Guest Communication, with the reason in the note.
  * `city` is optional for backward compatibility (Berlin roster).
  */
-export function withShiftOwners(
+function withShiftOwners(
   tickets: ParallelTicket[],
   hhmm: string,
   city?: string
