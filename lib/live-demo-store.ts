@@ -35,7 +35,15 @@ export interface LiveChatMessage {
   timestamp: string;
   handover?: boolean;
   sources?: string[];
+  /** Person who wrote a team message. Unset for guest and AI messages. */
+  author?: string;
 }
+
+/**
+ * Guest-facing team messages go out through Guest Communication.
+ * Lena Hartmann is that desk in data/people.json and in the company inbox.
+ */
+const GUEST_DESK_AUTHOR = "Lena Hartmann";
 
 export interface LivePendingGuestDraft {
   id: string;
@@ -289,6 +297,7 @@ export function toGuestSafeLiveCase(liveCase: LiveCaseState | null) {
       id: m.id,
       text: m.text,
       timestamp: m.timestamp,
+      author: m.author ?? GUEST_DESK_AUTHOR,
     })),
   };
 }
@@ -867,6 +876,7 @@ export function approveLiveGuestDraft(
     text: finalText,
     timestamp: time,
     sources: [],
+    author: GUEST_DESK_AUTHOR,
   };
 
   const prevWindow = existing.progress.helpOnTheWayTime;
@@ -1022,6 +1032,7 @@ export function confirmLiveGuestResolution(
     role: "team",
     text: "Thank you. Enjoy the rest of your stay.",
     timestamp: time,
+    author: GUEST_DESK_AUTHOR,
   };
 
   const updated: LiveCaseState = {
@@ -1136,6 +1147,7 @@ export function sendLiveTeamMessage(
     text: text.trim(),
     timestamp: time,
     sources: [],
+    author: GUEST_DESK_AUTHOR,
   };
 
   const updated: LiveCaseState = {

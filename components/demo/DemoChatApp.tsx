@@ -538,6 +538,7 @@ export function DemoChatApp({
               id: string;
               text: string;
               timestamp: string;
+              author?: string;
             }>;
           } | null;
         };
@@ -652,6 +653,7 @@ export function DemoChatApp({
               timestamp: m.timestamp,
               handover: false,
               sources: [],
+              author: m.author ?? "Arbio team",
             })),
           ]);
         }

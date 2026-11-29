@@ -232,7 +232,7 @@ export function Composer({
 
   return (
     <div
-      className="shrink-0 bg-bg px-3 pt-1 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
+      className="shrink-0 bg-bg px-3 pt-1 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
       onKeyDown={(e) => {
         if (e.key === "Escape" && recording) onCancelVoice();
       }}
@@ -511,9 +511,6 @@ export function Composer({
           </div>
         </div>
 
-        <p className="text-center font-mono text-label-s uppercase text-fg-muted">
-          ARBIO AI ASSISTANT
-        </p>
       </div>
     </div>
   );
