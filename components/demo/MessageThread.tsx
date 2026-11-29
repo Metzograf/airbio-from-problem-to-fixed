@@ -49,6 +49,8 @@ interface MessageThreadProps {
   wizardPendingOptionId: string | null;
   canWizardGoBack: boolean;
   isLoading: boolean;
+  /** Shows the knowledge sources under AI replies. Only for ?debug=true. */
+  showSources?: boolean;
   liveStatus?: LiveGuestStatusInfo | null;
   pendingHandover?: PendingHandoverPrompt | null;
   escalatingHandover?: boolean;
@@ -76,6 +78,7 @@ export function MessageThread({
   wizardPendingOptionId,
   canWizardGoBack,
   isLoading,
+  showSources = false,
   liveStatus,
   pendingHandover = null,
   escalatingHandover = false,
@@ -237,9 +240,9 @@ export function MessageThread({
 
           {messages.map((msg) => {
             const isUser = msg.role === "user";
-            const visibleSources = (msg.sources ?? []).filter(
-              (s) => !HIDDEN_META_SOURCES.has(s)
-            );
+            const visibleSources = showSources
+              ? (msg.sources ?? []).filter((s) => !HIDDEN_META_SOURCES.has(s))
+              : [];
 
             return (
               <div

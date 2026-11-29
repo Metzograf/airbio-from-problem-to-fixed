@@ -1757,6 +1757,7 @@ export function DemoChatApp({
         wizardPendingOptionId={wizardPendingOptionId}
         canWizardGoBack={wizardHistory.length > 0}
         isLoading={isLoading}
+        showSources={debugMode}
         liveStatus={liveStatus}
         pendingHandover={pendingHandover}
         escalatingHandover={escalatingHandover}
