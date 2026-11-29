@@ -18,6 +18,7 @@
 
 import {
   classifySafetyTier,
+  isPlainLeakOnly,
   containsAnyKeyword,
   normalizeForMatch,
 } from "@/lib/keyword-match";
@@ -612,18 +613,6 @@ export function guestPatternLabel(patternId: ProblemPatternId | undefined): stri
  */
 const SAFETY_NOISE_RE =
   /\b(smoke|fire)[\s-]+(detectors?|alarms?|extinguishers?|safety|blankets?|exits?|brigade)\b|\brauchmelder\w*|\bno (immediate )?danger\b|\bnobody is in danger\b|\bkeine (akute )?gefahr\b|\bniemand ist in gefahr\b/giu;
-/** "Possible danger" keywords (lib/keyword-match.ts) that alone are a repair, not a danger report. */
-const PLAIN_LEAK_KEYWORDS: readonly string[] = [
-  "leak*",
-  "undicht",
-  "leck",
-  "fuite d'eau",
-  "fuga de agua",
-  "perdita d'acqua",
-];
-/** Water that is a danger: ceiling, flood, burst pipe, near electricity. */
-const SEVERE_WATER_RE =
-  /(?<![\p{L}\p{N}])(ceiling|decke|flood\p{L}*|überschwemm\p{L}*|inond\p{L}*|burst|rohrbruch|everywhere|überall|socket|steckdose|electric\p{L}*|strom\p{L}*|fuse|sicherung|sparks?|funken|gas|gaz)(?![\p{L}\p{N}])/iu;
 /** The guest says someone is in danger (wizard answer "Yes, immediate danger"). */
 const DANGER_PHRASE_RE = /\b(immediate danger|in danger|akute gefahr|in gefahr)\b/iu;
 /** Police alone (a noise complaint, S10) is urgent but not a danger plan. */
@@ -676,9 +665,8 @@ function detectSafetySignalByKeywords(text: string): SafetySignal | null {
     // dripping onto the floor) is a repair (HOW_WE_WORK 7), not the section 11
     // emergency plan, also without the model. HOW_WE_WORK 11 names "water from
     // the ceiling"; a flood, a burst pipe or water near electricity is in the
-    // danger tier or SEVERE_WATER_RE and stays a danger report.
-    const onlyPlainLeak = tier.matches.every((m) => PLAIN_LEAK_KEYWORDS.includes(m));
-    if (onlyPlainLeak && !SEVERE_WATER_RE.test(cleaned)) return null;
+    // danger tier or in lib/keyword-match.ts isPlainLeakOnly and stays a danger report.
+    if (isPlainLeakOnly(cleaned, tier.matches)) return null;
     return "danger";
   }
   return null;

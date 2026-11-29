@@ -21,7 +21,7 @@
 import { generateObject } from "ai";
 import { google } from "@ai-sdk/google";
 import { z } from "zod";
-import { classifySafetyTier, type SafetyTier } from "@/lib/keyword-match";
+import { classifySafetyTier, isPlainLeakOnly, type SafetyTier } from "@/lib/keyword-match";
 import { getFastGeminiProviderOptions, resolveSafetyModel } from "@/lib/gemini-model";
 import { registerSafetyVerdict, type SafetyVerdict } from "@/lib/safety-verdicts";
 import { wrapUntrusted } from "@/lib/untrusted-text";
@@ -94,6 +94,24 @@ export function decideSafety(tier: SafetyTier | null, probability: number | null
   return "clear";
 }
 
+/**
+ * Verdict without the model (no key, error or timeout). Fail closed, with two
+ * exceptions that are clear from the words alone:
+ * - "police" alone (a noise complaint) is urgent, not danger;
+ * - a plain leak or drip (an AC unit, a dishwasher) with no ceiling, flood,
+ *   electricity or gas involved is a repair (HOW_WE_WORK 7): clear here, the
+ *   chat hands it to the team as a normal request.
+ */
+export function fallbackVerdict(
+  tier: SafetyTier | null,
+  matches: readonly string[],
+  message: string
+): SafetyVerdict {
+  if (tier === "possible" && matches.every((m) => m === "police" || m === "polizei")) return "urgent";
+  if (tier === "possible" && isPlainLeakOnly(message, matches)) return "clear";
+  return decideSafety(tier, null);
+}
+
 const SYSTEM_PROMPT = [
   "You assess guest messages for a short-term rental operator. Decide how likely it is that a person is in danger right now, or that serious damage is happening right now, so that emergency services or immediate on-site help are needed.",
   "High risk: fire or smoke in the flat, gas or carbon monoxide, sparks or electric shock, water coming through the ceiling or flooding, a medical emergency, violence or a break-in, a collapse, a person (above all a child) locked in, a vulnerable person exposed to dangerous cold.",
@@ -143,10 +161,7 @@ export async function assessGuestSafety(params: {
   if (!message) return finish("clear", "rules");
   if (tier === "danger") return finish("danger", "rules");
   if (!tier && isTrivial(message)) return finish("clear", "rules");
-  if (!isModelConfigured()) {
-    const policeOnly = tier === "possible" && matches.every((m) => m === "police" || m === "polizei");
-    return finish(policeOnly ? "urgent" : decideSafety(tier, null), "fallback");
-  }
+  if (!isModelConfigured()) return finish(fallbackVerdict(tier, matches, message), "fallback");
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), MODEL_TIMEOUT_MS);
@@ -173,9 +188,7 @@ export async function assessGuestSafety(params: {
     });
     return finish(decideSafety(tier, object.probability), "model", object);
   } catch {
-    // Without the model, "police" alone (a noise complaint) is urgent, not danger.
-    const policeOnly = tier === "possible" && matches.every((m) => m === "police" || m === "polizei");
-    return finish(policeOnly ? "urgent" : decideSafety(tier, null), "fallback");
+    return finish(fallbackVerdict(tier, matches, message), "fallback");
   } finally {
     clearTimeout(timer);
   }

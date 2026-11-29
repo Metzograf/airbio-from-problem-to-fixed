@@ -178,3 +178,21 @@ test("Conditional steps stay queued at dispatch", () => {
   }
   assert.equal(d.tickets.find((t) => t.rule === "HOW_WE_WORK 6.1").status, "in_progress");
 });
+
+test("No model: a plain leak is a repair, water from the ceiling or near electricity is not", async () => {
+  const sa = await load("lib/safety-assessor.ts");
+  const km = await load("lib/keyword-match.ts");
+  const verdict = (t) => {
+    const { tier, matches } = km.classifySafetyTier(t);
+    return sa.fallbackVerdict(tier, matches, t);
+  };
+  assert.equal(verdict("The dishwasher is leaking a bit onto the floor."), "clear");
+  assert.equal(verdict("The AC unit is leaking water onto the floor."), "clear");
+  assert.equal(verdict("Die Spülmaschine ist undicht."), "clear");
+  assert.equal(verdict("Il y a une fuite d'eau sous l'évier."), "clear");
+  assert.equal(verdict("Water is leaking next to the socket."), "danger");
+  assert.equal(verdict("Water is dripping from the ceiling."), "danger");
+  assert.equal(verdict("The bathroom is flooded."), "danger");
+  assert.equal(verdict("There was some smoke earlier"), "danger", "other unclear words still fail closed");
+  assert.equal(verdict("Can we call the police about the noise?"), "urgent");
+});
