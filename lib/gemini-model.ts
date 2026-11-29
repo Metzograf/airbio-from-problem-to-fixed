@@ -37,7 +37,8 @@ export function resolveGeminiModel(): string {
  * HTTP 400, so they keep their default.
  */
 export function getFastGeminiProviderOptions(modelId: string) {
-  if (/gemini-(2\.5|[3-9](\.\d+)?)-flash/i.test(modelId)) {
+  // Flash-Lite models reject a zero budget and are fast already.
+  if (/gemini-(2\.5|[3-9](\.\d+)?)-flash(?!-lite)/i.test(modelId)) {
     return {
       google: {
         thinkingConfig: {
@@ -49,3 +50,13 @@ export function getFastGeminiProviderOptions(modelId: string) {
   return undefined;
 }
 
+/**
+ * Default model for the safety check of each guest message
+ * (lib/safety-assessor.ts): a small, fast model, because the check runs
+ * before every reply. `GEMINI_SAFETY_MODEL` overrides it.
+ */
+export const DEFAULT_GEMINI_SAFETY_MODEL = "gemini-3.5-flash-lite";
+
+export function resolveSafetyModel(): string {
+  return process.env.GEMINI_SAFETY_MODEL?.trim() || DEFAULT_GEMINI_SAFETY_MODEL;
+}

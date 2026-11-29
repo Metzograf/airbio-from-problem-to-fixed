@@ -1,3 +1,4 @@
+import { assessGuestSafety, unitSafetyFacts } from "@/lib/safety-assessor";
 import fs from "node:fs";
 import path from "node:path";
 import { NextResponse } from "next/server";
@@ -18,7 +19,7 @@ import {
 } from "@/lib/data";
 import {
   FIX_FAILED_KEYWORDS,
-  classifyGuardReason,
+  classifyNonSafetyGuard,
   containsAccessCode,
   containsAnyKeyword,
   containsKeyword,
@@ -398,9 +399,26 @@ export async function POST(request: Request) {
   }
   const firstName = bundle.reservation.guest.firstName;
 
-  // Deterministic guard first, for the model path too: safety, then
-  // compensation, then a request for a human. Recall beats nuance here.
-  const guard = classifyGuardReason(newMessage);
+  // Safety first (lib/safety-assessor.ts): unambiguous danger words decide
+  // at once; unclear ones are weighed by the model with fixed thresholds;
+  // without the model they count as danger. Then compensation and a request
+  // for a human (deterministic).
+  const safety = await assessGuestSafety({
+    message: newMessage,
+    recent: messages.map((m) => ({ role: m.isIncoming ? "user" : "assistant", text: m.body })),
+    unitFacts: unitSafetyFacts(bundle.unit),
+  });
+  if (safety.verdict === "danger") {
+    // HOW_WE_WORK 11.1: anyone in danger calls the emergency services first.
+    return NextResponse.json({
+      ...handover("safety", firstName),
+      reply: `If anyone is in danger, please call 112 now. ${HANDOVER_SENTENCE}`,
+    });
+  }
+  if (safety.verdict !== "clear") {
+    return NextResponse.json(handover("safety", firstName));
+  }
+  const guard = classifyNonSafetyGuard(newMessage);
   if (guard) {
     return NextResponse.json(handover(guard, firstName));
   }

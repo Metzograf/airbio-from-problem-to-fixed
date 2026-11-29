@@ -638,13 +638,13 @@ test("Guest chat route: no pseudo-source, wizard turns are logged with readable 
   assert.match(route, /getWizardOptionLabel\(/);
   assert.match(route, /MAX_IMAGE_DATA_URL_CHARS/);
   // The wizard entry branch records the opening turn for /company
-  // (recordTurn wraps recordDemoChatTurn with the session id).
+  // (recordWithSafety wraps recordTurn, which wraps recordDemoChatTurn with the session id).
   const wizardEntry = route.slice(
     route.indexOf("matchWizardForMessage(trimmedMessage"),
     route.indexOf("// 4. Load grounded repo data")
   );
   assert.ok(wizardEntry.length > 0);
-  assert.match(wizardEntry, /recordTurn\(/);
+  assert.match(wizardEntry, /recordWithSafety\(/);
   assert.match(route, /recordDemoChatTurn\(\{\s*sessionId: params\.sessionId/);
 });
 

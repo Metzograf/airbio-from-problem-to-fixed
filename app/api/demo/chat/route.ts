@@ -1,3 +1,5 @@
+import { assessGuestSafety, unitSafetyFacts } from "@/lib/safety-assessor";
+import { registerSafetyVerdict } from "@/lib/safety-verdicts";
 import fs from "node:fs";
 import path from "node:path";
 import { NextResponse, after } from "next/server";
@@ -31,6 +33,7 @@ import {
 import {
   getLiveCase,
   liveSessionUnitId,
+  recordLiveSafetyCheck,
   prepareBaseTicketsForCase,
   recordDemoChatTurn,
   recordReplannedChatTurn,
@@ -1011,23 +1014,16 @@ function directGuestReply(
   return null;
 }
 
-const DANGER_SIGNAL_RE =
-  /(gas smell|smell gas|smells of gas|gasgeruch|riecht nach gas|fire|feuer|brennt|smoke|rauch(?!melder)|water leak|wasserleck|flood|überschwemmung|injury|injured|verletzt|police|polizei|danger|gefahr)/i;
-
 /**
- * Danger signal in a guest message: the local phrase list, or the shared
- * detector (lib/playbooks detectSafetySignal, built on the keyword guard in
- * lib/keyword-match), which also catches co-occurrences such as "I can smell
- * some gas" and other languages. A pure lock-out ("access") is not a danger
- * signal here: it keeps the lock-out handover, not the 112 line.
+ * Danger in a guest message: the shared detector (lib/playbooks
+ * detectSafetySignal). It follows the safety verdict registered for this
+ * message (lib/safety-assessor.ts) and otherwise the deterministic keyword
+ * tiers. A pure lock-out ("access") is not danger here: it keeps the
+ * lock-out handover, not the 112 line.
  */
 function isDangerMessage(message: string): boolean {
   if (!message.trim()) return false;
-  // "smoke detector" / "Rauchmelder" alone is not smoke: "Where is the smoke
-  // detector?" is an equipment question. Real smoke, fire or gas words in
-  // the same message still count, and detectSafetySignal sees the full text.
-  const withoutDetector = message.replace(/smoke (detector|alarm)s?|rauchmelder/gi, " ");
-  return DANGER_SIGNAL_RE.test(withoutDetector) || detectSafetySignal(message) === "danger";
+  return detectSafetySignal(message) === "danger";
 }
 
 /**
@@ -1193,6 +1189,75 @@ export async function POST(request: Request) {
     };
     const existingCase = sessionId ? getLiveCase(sessionId) : null;
 
+    // Safety check of this message (lib/safety-assessor.ts): unambiguous
+    // danger words decide at once, unclear ones are weighed by the model
+    // with fixed thresholds, no model means fail closed. The verdict is
+    // registered, so every later check of this text (store, replanner,
+    // playbooks, the helpers below) follows it.
+    const safety = await assessGuestSafety({
+      message: fullMessage,
+      recent: messages.map((m) => ({ role: m.role, text: m.text })),
+      unitFacts: unitSafetyFacts(sampleUnit),
+    });
+    if (trimmedMessage && trimmedMessage !== fullMessage) {
+      registerSafetyVerdict(trimmedMessage, safety.verdict);
+    }
+    /** recordTurn plus the safety check on the case (team view only). */
+    const recordWithSafety = (p: Parameters<typeof recordTurn>[0]) => {
+      const recorded = recordTurn(p);
+      if (p.sessionId) {
+        recordLiveSafetyCheck(p.sessionId, {
+          verdict: safety.verdict,
+          probability: safety.probability,
+          source: safety.source,
+          category: safety.category,
+          summary: safety.summary,
+          matches: safety.matches,
+        });
+      }
+      return recorded;
+    };
+
+    // "Urgent" (someone may need help, but no clear danger): no self-help
+    // answer and no guide; the team takes over at once with the 112 line.
+    if (safety.verdict === "urgent") {
+      const urgent = guardTurn(
+        {
+          reply: otherLanguage
+            ? `${EMERGENCY_LINE[replyLang]} ${HANDOVER_LINE[replyLang]}`
+            : detectedLang === "de"
+              ? `Das tut mir leid. Wenn jemand in Gefahr ist, ruf bitte sofort die 112 an. ${ARBIO_HANDOVER_DE}`
+              : `I am sorry to hear that. If anyone is in danger, please call 112 now. ${ARBIO_HANDOVER_EN}`,
+          sources: ["HOW_WE_WORK Rules: How fast", SRC_AUTO_REPLY],
+          handover: true,
+        },
+        detectedLang
+      );
+      const recorded = recordWithSafety({
+        sessionId,
+        unitName,
+        userText: fullMessage,
+        hasImage,
+        imageDataUrl,
+        result: urgent,
+      });
+      return NextResponse.json({
+        reply: urgent.reply,
+        language: detectedLang,
+        sources: urgent.sources,
+        guestSources: toGuestSourceLabels(urgent.sources),
+        ...safetyField(urgent.sources, fullMessage),
+        handover: urgent.handover,
+        dispatchApproved: recorded.dispatchApproved,
+        liveCase: recorded.liveCase,
+        wizard: null,
+        wizardCompletedSummary: null,
+        followUpQuestions: [],
+        askHandoverConfirmation: false,
+        provider: "grounded-fallback" as const,
+      });
+    }
+
     // 2a. Deterministic answers that need neither the replanner, a wizard
     //     nor the model: thanks / acknowledgements (no new handover), plain
     //     access code questions (neutral "no codes" handover) and equipment
@@ -1208,7 +1273,7 @@ export async function POST(request: Request) {
       );
       if (direct) {
         const guarded = guardTurn(direct, detectedLang);
-        const recorded = recordTurn({
+        const recorded = recordWithSafety({
           sessionId,
           unitName,
           userText: fullMessage,
@@ -1315,7 +1380,15 @@ export async function POST(request: Request) {
       // other units go to the model or the fallback, grounded in their own data.
       const wizardMatch =
         rawWizardMatch &&
-        wizardAllowedForUnit(rawWizardMatch.wizard.wizardId, sampleUnit.resourceId)
+        wizardAllowedForUnit(rawWizardMatch.wizard.wizardId, sampleUnit.resourceId) &&
+        // No safety triage guide for a cleared question ("Where is the fire
+        // extinguisher?"); a report such as "The smoke detector is beeping"
+        // keeps it.
+        !(
+          rawWizardMatch.wizard.wizardId === "building_emergency" &&
+          safety.verdict === "clear" &&
+          (safety.source === "model" || looksLikeQuestion(trimmedMessage))
+        )
           ? rawWizardMatch
           : null;
 
@@ -1342,7 +1415,7 @@ export async function POST(request: Request) {
         const handoverSummary = guardHandoverSummary(
           `${wizardTitle(wizardId) ?? "Wizard"}: guest wrote "${trimmedMessage.slice(0, 160)}"`
         );
-        const recorded = recordTurn({
+        const recorded = recordWithSafety({
           sessionId,
           unitName,
           userText: fullMessage,
@@ -1381,7 +1454,7 @@ export async function POST(request: Request) {
           detectedLang
         );
         const openingIntact = opening.reply === wizardMatch.introReply;
-        const recorded = recordTurn({
+        const recorded = recordWithSafety({
           sessionId,
           unitName,
           userText: fullMessage,
@@ -1506,7 +1579,7 @@ export async function POST(request: Request) {
             ? guardHandoverSummary(object.handoverSummary)
             : undefined;
 
-          const recorded = recordTurn({
+          const recorded = recordWithSafety({
             sessionId,
             unitName,
             userText: fullMessage,
@@ -1570,7 +1643,7 @@ export async function POST(request: Request) {
       ? guardTurn(grounded, detectedLang)
       : humanHandoverReply(replyLang, { danger, codes });
 
-    const recorded = recordTurn({
+    const recorded = recordWithSafety({
       sessionId,
       unitName,
       userText: fullMessage,

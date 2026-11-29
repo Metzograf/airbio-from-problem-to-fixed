@@ -96,6 +96,17 @@ const CASE_ID_RE = /^CASE-\d+$/i;
 
 export type CaseSeverity = "urgent" | "high" | "medium" | "low" | "unclear";
 
+export interface LiveSafetyCheck {
+  at: string;
+  verdict: "danger" | "urgent" | "access" | "clear";
+  /** Model probability (0 to 1), or null when the keywords decided alone. */
+  probability: number | null;
+  source: "rules" | "model" | "fallback";
+  category: string | null;
+  summary: string | null;
+  matches: string[];
+}
+
 export interface LiveChatMessage {
   id: string;
   role: "user" | "assistant" | "team";
@@ -189,6 +200,8 @@ export interface LiveCaseState {
   planModel?: string;
   /** Model plan steps whose citation did not pass the check. */
   planCitationIssues?: number;
+  /** Operator-only: safety checks of the last guest messages (lib/safety-assessor.ts), newest last. */
+  safetyChecks?: LiveSafetyCheck[];
   /**
    * Operator-only one-line plan summary (set when a plan starts or switches).
    * Never overwritten by guest drafts; the plan card shows this, not the
@@ -759,6 +772,16 @@ export function bindLiveSessionUnit(sessionId: string, unitId: string): string {
 export function liveSessionUnitId(sessionId: string): string | null {
   const existingCase = getStoreContainer().cases.get(sessionId);
   return existingCase?.unitId ?? sessionUnitMap().get(sessionId) ?? null;
+}
+
+/** Keeps the safety check of the latest guest message on the case (team view only). */
+export function recordLiveSafetyCheck(sessionId: string, check: Omit<LiveSafetyCheck, "at">): void {
+  const existing = getStoreContainer().cases.get(sessionId);
+  if (!existing) return;
+  saveCase({
+    ...existing,
+    safetyChecks: [...(existing.safetyChecks ?? []), { ...check, at: nowHHMM() }].slice(-5),
+  });
 }
 
 export function resetLiveCases(sessionId?: string): void {

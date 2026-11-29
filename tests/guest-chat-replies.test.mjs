@@ -231,7 +231,7 @@ test("Wizards: free text never restarts the open wizard; step counts follow the 
   const step3 = route.slice(route.indexOf("// 3a. Free text while a wizard is open"), route.indexOf("if (wizardMatch) {"));
   assert.match(step3, /findWizardInHistory\(messages\)/);
   assert.match(step3, /wizardFreeTextReply\(/);
-  assert.match(step3, /recordTurn\(/);
+  assert.match(step3, /recordWithSafety\(/);
 
   // Step counts: unknown totals carry no denominator, known totals are exact.
   assert.equal(open.wizard.stepLabel, "STEP 1");
