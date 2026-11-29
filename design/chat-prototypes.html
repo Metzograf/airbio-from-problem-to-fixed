@@ -145,7 +145,11 @@ textarea::placeholder { color: var(--text-muted); }
 .v-a .rail.dim { opacity: .35; }
 .v-a .comp { border: 1px solid var(--divider-medium); border-radius: 26px; padding: 5px; background: var(--bg); transition: border-color .15s; }
 .v-a .comp:focus-within { border-color: var(--divider-strong); }
-.v-a .row { display: flex; align-items: flex-end; gap: 2px; }
+.v-a .row { display: grid; grid-template-columns: 44px minmax(0, 1fr) 44px; grid-template-areas: "p f a"; align-items: end; column-gap: 2px; }
+.v-a .row [data-plus] { grid-area: p; } .v-a .row .field { grid-area: f; } .v-a .row [data-action] { grid-area: a; }
+/* Multiline: the text takes the full width on top, the buttons drop to their own row. */
+.v-a .multi .row { grid-template-areas: "f f f" "p . a"; }
+.v-a .multi textarea { padding: 10px 10px 4px; }
 .v-a .field { position: relative; flex: 1; min-width: 0; }
 .v-a .recui { position: absolute; inset: 0; display: flex; align-items: center; gap: 10px; padding: 0 6px; opacity: 0; pointer-events: none; transition: opacity calc(.2s * var(--s)); }
 .v-a .recui .wave { flex: 1; justify-content: flex-end; }
@@ -543,7 +547,29 @@ function showStarters() {
 const closeStarters = () => { if (V === 'a' && !wiz) rail.classList.remove('open'); };
 
 /* ── Composer behaviour ──────────────────────────────────── */
+let ruler;
+function textWidth(s) {
+  ruler ||= document.createElement('canvas').getContext('2d');
+  ruler.font = getComputedStyle(input).font;
+  return ruler.measureText(s).width;
+}
+/* A switches to a stacked layout as soon as the text no longer fits on one line beside the buttons. */
+function updateMulti() {
+  const v = input.value;
+  const narrow = comp.clientWidth - 10 - 88 - 4 - 8;
+  const on = !rec && (v.includes('\n') || textWidth(v) > narrow - 2);
+  if (on === comp.classList.contains('multi')) return;
+  const parts = [$('[data-plus]', comp), $('.field', comp), action];
+  const before = parts.map((n) => n.getBoundingClientRect());
+  comp.classList.toggle('multi', on);
+  parts.forEach((n, i) => {
+    const r = n.getBoundingClientRect();
+    anim(n, [{ transform: `translate(${before[i].left - r.left}px,${before[i].top - r.top}px)` }, { transform: 'none' }], 280);
+  });
+}
+
 function autosize() {
+  if (V === 'a') updateMulti();
   const prev = input.offsetHeight;
   input.style.height = 'auto';
   const h = Math.max(44, Math.min(input.scrollHeight, 132));
