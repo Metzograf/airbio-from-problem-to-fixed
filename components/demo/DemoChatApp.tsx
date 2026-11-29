@@ -43,6 +43,10 @@ import {
   type GuestViewCaseInput,
 } from "@/lib/guest-status-view";
 import { useVisualViewport } from "@/components/demo/useVisualViewport";
+import {
+  createGuestSessionId,
+  isGuestSessionId,
+} from "@/components/demo/guest-session-id";
 
 /** Starter pills on an empty thread. Each one matches a guided check in lib/demo-wizards.ts. */
 const STARTER_PROMPTS = [
@@ -72,6 +76,8 @@ interface DemoChatAppProps {
   propertyLabel: string;
   debugMode?: boolean;
   debugCases?: DebugCaseOption[];
+  /** Preselected case in the debug panel (from `/demo?case=Sxx`). */
+  initialDebugCaseId?: string;
 }
 
 interface ChatApiResponse {
@@ -106,18 +112,49 @@ interface ChatApiResponse {
   handoverSummary?: string;
   followUpQuestions?: DiagnosticQuestion[];
   provider?: "gemini" | "grounded-fallback";
+  /** Guest-friendly source labels (optional; preferred over `sources`). */
+  guestSources?: string[];
+  /** True when the reply is a danger / 112 reply (optional). */
+  safety?: boolean;
   error?: string;
 }
 
+/**
+ * Chat times use the clock of the apartment (Europe/Berlin), the same clock as the
+ * status card, whatever time zone the phone of the guest uses.
+ */
 function nowTimeLabel(): string {
   try {
     return new Intl.DateTimeFormat("en-GB", {
       hour: "2-digit",
       minute: "2-digit",
+      hour12: false,
+      timeZone: "Europe/Berlin",
     }).format(new Date());
   } catch {
     return "NOW";
   }
+}
+
+/** Assistant message from a chat API reply (sources, language, safety). */
+function assistantMessageFrom(
+  id: string,
+  data: ChatApiResponse
+): DemoChatMessage {
+  return {
+    id,
+    role: "assistant",
+    text: data.reply,
+    sources: data.sources,
+    guestSources: Array.isArray(data.guestSources)
+      ? data.guestSources
+      : undefined,
+    language: data.language === "de" || data.language === "en" ? data.language : undefined,
+    safety: data.safety === true ? true : undefined,
+    handover: data.handover,
+    wizardCompletedSummary: data.wizardCompletedSummary ?? null,
+    timestamp: nowTimeLabel(),
+  };
 }
 
 async function downscaleImageToDataUrl(file: File): Promise<PendingImage> {
@@ -168,15 +205,7 @@ async function downscaleImageToDataUrl(file: File): Promise<PendingImage> {
 const SESSIONS_INDEX_KEY = "arbio:guest-sessions-index";
 
 function createSessionId(): string {
-  if (
-    typeof crypto !== "undefined" &&
-    typeof crypto.randomUUID === "function"
-  ) {
-    return `s-${crypto.randomUUID()}`;
-  }
-  const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
-  return `s-${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+  return createGuestSessionId();
 }
 
 function getStorageKey(sessionId: string): string {
@@ -199,15 +228,16 @@ function deriveHistoryEntry(
         : null
       : null;
 
-  const rawTitle =
-    liveStatus?.caseSnapshot?.patternLabel &&
-    (liveStatus.handedOver || liveStatus.dispatchApproved)
-      ? liveStatus.caseSnapshot.patternLabel
-      : firstUserMsg
-        ? firstUserMsg.length > 38
-          ? `${firstUserMsg.slice(0, 38)}...`
-          : firstUserMsg
-        : "New support request";
+  // The first guest message names the request. Internal plan names
+  // (patternLabel, e.g. a triage plan) are never shown to guests.
+  const firstLine = firstUserMsg?.replace(/\s+/g, " ").trim() ?? "";
+  const rawTitle = firstLine
+    ? firstLine.length > 38
+      ? `${firstLine.slice(0, 38).trimEnd()}...`
+      : firstLine
+    : liveStatus?.handedOver
+      ? "Support request"
+      : "New support request";
 
   const preview = guestView
     ? guestView.headline
@@ -327,13 +357,17 @@ export function DemoChatApp({
   propertyLabel,
   debugMode = false,
   debugCases = [],
+  initialDebugCaseId,
 }: DemoChatAppProps) {
   const router = useRouter();
   const shellRef = useRef<HTMLDivElement | null>(null);
   useVisualViewport(shellRef);
 
   const [sessionId] = useState<string>(
-    () => initialSessionId?.trim() || createSessionId()
+    () => {
+      const given = initialSessionId?.trim() ?? "";
+      return isGuestSessionId(given) ? given : createSessionId();
+    }
   );
   const [messages, setMessages] = useState<DemoChatMessage[]>([]);
   const [liveStatus, setLiveStatus] = useState<LiveGuestStatusInfo | null>(
@@ -345,7 +379,11 @@ export function DemoChatApp({
   liveStatusRef.current = liveStatus;
   const [hydrated, setHydrated] = useState(false);
   const [selectedDebugCaseId, setSelectedDebugCaseId] = useState<string>(
-    () => debugCases[0]?.id ?? "S01"
+    () =>
+      (initialDebugCaseId &&
+      debugCases.some((c) => c.id === initialDebugCaseId)
+        ? initialDebugCaseId
+        : debugCases[0]?.id) ?? "S01"
   );
   const [quickDrawerOpen, setQuickDrawerOpen] = useState(debugMode);
   const [historyDrawerOpen, setHistoryDrawerOpen] = useState(false);
@@ -355,6 +393,10 @@ export function DemoChatApp({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [confirmingResolved, setConfirmingResolved] = useState(false);
   const seenTeamMsgIdsRef = useRef<Set<string>>(new Set());
+  // Last version of this session's live case seen by the poll. Sent as
+  // `ifUpdatedAt` when the guest removes the request, so a removal does not
+  // wipe changes the team made in /company meanwhile.
+  const liveUpdatedAtRef = useRef<string | null>(null);
 
   const [inputText, setInputText] = useState("");
   const [pendingImage, setPendingImage] = useState<PendingImage | null>(null);
@@ -379,6 +421,9 @@ export function DemoChatApp({
   >(undefined);
   const [pendingHandover, setPendingHandover] =
     useState<PendingHandoverPrompt | null>(null);
+  // HIDE on the question sheet: persisted with the session so a reload keeps
+  // it hidden. While hidden the composer stays available for free text.
+  const [questionsMinimized, setQuestionsMinimized] = useState(false);
   const [escalatingHandover, setEscalatingHandover] = useState(false);
 
   // 1. Hydrate session from localStorage on mount so reload preserves messages, status, Q&A sheet, and handover prompt
@@ -395,6 +440,7 @@ export function DemoChatApp({
           diagnosticConfidence?: number;
           diagnosticThreshold?: number;
           pendingHandover?: PendingHandoverPrompt | null;
+          questionsMinimized?: boolean;
         };
         if (Array.isArray(parsed.messages)) {
           setMessages(parsed.messages);
@@ -423,6 +469,9 @@ export function DemoChatApp({
         if (parsed.pendingHandover) {
           setPendingHandover(parsed.pendingHandover);
         }
+        if (parsed.questionsMinimized === true) {
+          setQuestionsMinimized(true);
+        }
       }
       window.localStorage.setItem("arbio:last-guest-session", sessionId);
     } catch {
@@ -437,20 +486,32 @@ export function DemoChatApp({
     if (!hydrated) return;
     try {
       const updatedAt = Date.now();
-      window.localStorage.setItem(
-        getStorageKey(sessionId),
-        JSON.stringify({
-          messages,
-          liveStatus,
-          activeWizard,
-          wizardHistory,
-          activeQuestions,
-          diagnosticConfidence,
-          diagnosticThreshold,
-          pendingHandover,
-          updatedAt,
-        })
-      );
+      const payload = {
+        messages,
+        liveStatus,
+        activeWizard,
+        wizardHistory,
+        activeQuestions,
+        diagnosticConfidence,
+        diagnosticThreshold,
+        pendingHandover,
+        questionsMinimized,
+        updatedAt,
+      };
+      try {
+        window.localStorage.setItem(
+          getStorageKey(sessionId),
+          JSON.stringify(payload)
+        );
+      } catch {
+        const compactMessages = messages.map(
+          ({ imageDataUrl: _img, ...rest }) => rest
+        );
+        window.localStorage.setItem(
+          getStorageKey(sessionId),
+          JSON.stringify({ ...payload, messages: compactMessages })
+        );
+      }
       const nextHistory = readAllGuestHistoryFromStorage(
         sessionId,
         messages,
@@ -480,6 +541,7 @@ export function DemoChatApp({
     diagnosticConfidence,
     diagnosticThreshold,
     pendingHandover,
+    questionsMinimized,
   ]);
 
   const activeDebugCase =
@@ -518,6 +580,7 @@ export function DemoChatApp({
             progress?: GuestProgressState | null;
           }>;
           liveCase?: {
+            updatedAt?: string;
             createdAt: number;
             causeFoundAt?: number;
             dispatchedAt?: number;
@@ -607,6 +670,9 @@ export function DemoChatApp({
             );
           }
         }
+        if (active) {
+          liveUpdatedAtRef.current = data.liveCase?.updatedAt ?? null;
+        }
         if (data.liveCase && active) {
           const lc = data.liveCase;
           const nextLiveStatus: LiveGuestStatusInfo = {
@@ -646,14 +712,16 @@ export function DemoChatApp({
           }
           setMessages((prev) => [
             ...prev,
+            // Approved in /company by a person: shown as ARBIO TEAM, not as
+            // an automatic reply.
             ...fresh.map((m) => ({
               id: m.id,
-              role: "assistant" as const,
+              role: "team" as const,
               text: m.text,
               timestamp: m.timestamp,
               handover: false,
               sources: [],
-              author: m.author ?? "Arbio team",
+              author: m.author,
             })),
           ]);
         }
@@ -1044,6 +1112,7 @@ export function DemoChatApp({
     setWizardHistory([]);
     setWizardPendingOptionId(null);
     setActiveQuestions([]);
+    setQuestionsMinimized(false);
     setPendingHandover(null);
     setIsLoading(true);
 
@@ -1053,7 +1122,6 @@ export function DemoChatApp({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           sessionId,
-          unitName: activeDebugCase?.unitName,
           messages: historyForRequest.map((m) => ({
             id: m.id,
             role: m.role,
@@ -1065,20 +1133,28 @@ export function DemoChatApp({
         }),
       });
 
+      // Check 413 before parsing: a platform body-size limit can answer with a
+      // non-JSON page, which would otherwise surface as a generic error.
+      if (res.status === 413) {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === targetMsg.id ? { ...m, failed: true } : m))
+        );
+        setBanner({
+          tone: "warning",
+          label: "PHOTO TOO LARGE",
+          message: "The photo could not be sent. Please try a smaller photo.",
+        });
+        return;
+      }
       const data = (await res.json()) as ChatApiResponse;
       if (!res.ok) {
         throw new Error(data.error || "CHAT_REQUEST_FAILED");
       }
 
-      const assistantMsg: DemoChatMessage = {
-        id: `assistant-${Date.now()}`,
-        role: "assistant",
-        text: data.reply,
-        sources: data.sources,
-        handover: data.handover,
-        wizardCompletedSummary: data.wizardCompletedSummary ?? null,
-        timestamp: nowTimeLabel(),
-      };
+      const assistantMsg = assistantMessageFrom(
+        `assistant-${Date.now()}`,
+        data
+      );
 
       setMessages((prev) => [
         ...prev.map((m) =>
@@ -1124,6 +1200,8 @@ export function DemoChatApp({
 
       if (data.followUpQuestions && data.followUpQuestions.length > 0) {
         setActiveQuestions(data.followUpQuestions);
+        // New questions open the sheet again.
+        setQuestionsMinimized(false);
       } else {
         setActiveQuestions([]);
       }
@@ -1314,7 +1392,6 @@ export function DemoChatApp({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           sessionId,
-          unitName: activeDebugCase?.unitName,
           messages: nextMessages.map((m) => ({
             id: m.id,
             role: m.role,
@@ -1332,6 +1409,14 @@ export function DemoChatApp({
         }),
       });
 
+      if (res.status === 413) {
+        setBanner({
+          tone: "warning",
+          label: "REQUEST TOO LARGE",
+          message: "Your selection could not be sent. Please try again.",
+        });
+        return;
+      }
       const data = (await res.json()) as ChatApiResponse;
       if (!res.ok) {
         throw new Error(data.error || "WIZARD_STEP_FAILED");
@@ -1339,15 +1424,7 @@ export function DemoChatApp({
 
       setMessages((prev) => [
         ...prev,
-        {
-          id: `assistant-wiz-${Date.now()}`,
-          role: "assistant",
-          text: data.reply,
-          sources: data.sources,
-          handover: data.handover,
-          wizardCompletedSummary: data.wizardCompletedSummary ?? null,
-          timestamp: nowTimeLabel(),
-        },
+        assistantMessageFrom(`assistant-wiz-${Date.now()}`, data),
       ]);
       if (data.liveCase) {
         const lc = data.liveCase;
@@ -1639,12 +1716,47 @@ export function DemoChatApp({
     );
   };
 
-  const handleDeleteSession = (targetSessionId: string) => {
-    void fetch("/api/live-cases", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "reset", sessionId: targetSessionId }),
-    }).catch(() => {});
+  const handleDeleteSession = async (targetSessionId: string) => {
+    // Guarded reset for the open request: with a known version the server
+    // answers 409 if the team changed the case since the last poll. Then
+    // nothing is removed and a calm notice explains why; the next tap uses
+    // the fresh version. Other requests in the list have no known version
+    // here, so they are reset without the guard.
+    const isCurrent = targetSessionId === sessionId;
+    const ifUpdatedAt = isCurrent ? liveUpdatedAtRef.current : null;
+    try {
+      const res = await fetch("/api/live-cases", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          ifUpdatedAt
+            ? { action: "reset", sessionId: targetSessionId, ifUpdatedAt }
+            : { action: "reset", sessionId: targetSessionId }
+        ),
+      });
+      if (res.status === 409) {
+        try {
+          const data = (await res.json()) as {
+            liveCase?: { updatedAt?: string } | null;
+          };
+          liveUpdatedAtRef.current = data.liveCase?.updatedAt ?? null;
+        } catch {
+          liveUpdatedAtRef.current = null;
+        }
+        setBanner({
+          tone: "info",
+          label: "CASE CHANGED",
+          message:
+            "This case changed a moment ago. Tap remove again to clear it.",
+        });
+        return;
+      }
+    } catch {
+      // Network error: remove locally as before.
+    }
+    if (isCurrent) {
+      liveUpdatedAtRef.current = null;
+    }
     try {
       window.localStorage.removeItem(getStorageKey(targetSessionId));
       const remaining = historyItems.filter(
@@ -1690,7 +1802,7 @@ export function DemoChatApp({
         onClose={() => setHistoryDrawerOpen(false)}
         onSelectSession={navigateToSession}
         onNewRequest={handleNewRequest}
-        onDeleteSession={handleDeleteSession}
+        onDeleteSession={(id) => void handleDeleteSession(id)}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -1743,7 +1855,7 @@ export function DemoChatApp({
             <button
               type="button"
               onClick={handleNewRequest}
-              className="min-h-11 shrink-0 rounded-[var(--radius-pill)] bg-bg-secondary px-3.5 font-mono text-label-s uppercase text-fg transition-colors duration-[var(--duration)] hover:bg-bg-soft"
+              className="min-h-11 shrink-0 rounded-[var(--radius-pill)] bg-bg-secondary px-3.5 font-mono text-label-s uppercase text-fg transition-colors duration-[var(--duration)] hover:bg-bg-soft lg:hidden"
             >
               + NEW REQUEST
             </button>
@@ -1868,12 +1980,20 @@ export function DemoChatApp({
             confidence={diagnosticConfidence}
             confidenceThreshold={diagnosticThreshold}
             disabled={isLoading}
+            minimized={questionsMinimized}
+            onMinimizedChange={setQuestionsMinimized}
             onSubmitAnswers={(formatted) =>
               void handleSubmitSheetAnswers(formatted)
             }
-            onDismiss={() => setActiveQuestions([])}
+            onDismiss={() => {
+              setActiveQuestions([]);
+              setQuestionsMinimized(false);
+            }}
           />
-        ) : (
+        ) : null}
+        {/* The composer is always there unless the open question sheet
+            takes its place (the sheet has its own free-text field). */}
+        {activeQuestions.length > 0 && !questionsMinimized ? null : (
           <Composer
             value={inputText}
             onChange={setInputText}

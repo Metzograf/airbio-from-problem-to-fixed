@@ -21,9 +21,16 @@ export function AppShell({
   const isGuest = pathname.startsWith("/guest");
   const isCompany = pathname.startsWith("/company");
 
+  // Company links always carry pre=1: a case chosen here exists in the
+  // predefined data set (components/CompanyCaseWorkspace). The live inbox,
+  // fed by /guest/<sessionId>, is reached via bare /company.
+  const companyHref = `/company?pre=1&case=${encodeURIComponent(selectedCaseId)}`;
+
   function handleCaseChange(nextCaseId: string) {
-    const base = isCompany ? "/company" : "/guest";
-    router.push(`${base}?case=${encodeURIComponent(nextCaseId)}`);
+    const encoded = encodeURIComponent(nextCaseId);
+    router.push(
+      isCompany ? `/company?pre=1&case=${encoded}` : `/guest?case=${encoded}`
+    );
   }
 
   return (
@@ -65,7 +72,7 @@ export function AppShell({
               Guest view
             </Link>
             <Link
-              href={`/company?case=${encodeURIComponent(selectedCaseId)}`}
+              href={companyHref}
               aria-current={isCompany ? "page" : undefined}
               className={[
                 "inline-flex h-8 items-center justify-center rounded-lg px-3 font-mono text-label-m uppercase transition-colors duration-[var(--duration)] ease-[var(--ease)]",

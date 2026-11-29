@@ -64,11 +64,13 @@ export function GuestRoadmap({
               </div>
 
               {/* Step content */}
-              <div className={`flex-1 ${isLast ? "pb-0" : "pb-3"}`}>
-                <div className="flex items-baseline justify-between gap-2">
+              <div className={`min-w-0 flex-1 ${isLast ? "pb-0" : "pb-3"}`}>
+                {/* Wraps: a long (or struck-through previous) time moves under
+                    the step title instead of squeezing the title. */}
+                <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
                   <span
                     className={[
-                      "text-sm leading-[21px]",
+                      "min-w-0 text-sm leading-[21px]",
                       isCurrent
                         ? "text-[var(--text-default)] font-medium"
                         : "text-[var(--text-subtle)]",
@@ -77,7 +79,7 @@ export function GuestRoadmap({
                     {label}
                   </span>
                   {meta?.time ? (
-                    <span className="font-mono text-label-s uppercase tabular-nums text-[var(--text-muted)] shrink-0">
+                    <span className="ml-auto font-mono text-label-s uppercase tabular-nums text-[var(--text-muted)]">
                       {meta.previousTime ? (
                         <span className="line-through mr-1.5">
                           {meta.previousTime}
@@ -90,7 +92,9 @@ export function GuestRoadmap({
 
                 {isCurrent && nowCard ? (
                   <div className="mt-2 rounded-xl bg-[var(--bg-highlight)] text-[var(--text-on-brand)] p-4">
-                    <div className="font-mono text-label-s uppercase mb-1">
+                    {/* Eyebrow comes from playbook data and can be a full sentence,
+                        so it is sentence-case body text, not a mono label. */}
+                    <div className="text-xs leading-4 font-medium mb-1">
                       {nowCard.eyebrow ?? "What you can do right now"}
                     </div>
                     <p className="text-sm leading-[21px]">{nowCard.body}</p>

@@ -1,12 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import ts from "typescript";
 
 const ROOT = process.cwd();
 
-// Build a self-contained ESM bundle in memory for TypeScript modules that import "@/lib/data"
+// Build a self-contained ESM bundle in memory for TypeScript modules that import "@/lib/*"
 function createTranspiledModuleCache() {
   const cache = new Map();
 
@@ -44,55 +45,120 @@ function createTranspiledModuleCache() {
   };
 }
 
-test("Learning memory: cold-start historical bootstrap resolves outdated equipment facts per unit", async () => {
+const loadTs = createTranspiledModuleCache();
+
+async function loadLearning() {
   process.env.ARBIO_LEARNING_IN_MEMORY = "1";
   process.env.USE_FIXTURE = "1";
-  const loadTs = createTranspiledModuleCache();
   const learning = await loadTs("lib/learning-memory.ts");
-
   learning.resetLearningStoreToBootstrap();
+  return learning;
+}
 
-  // 1. Kanalblick Work and Stay (unt-467bd4d4d64f): FRITZ!Box 5590 Fiber replaced Vodafone Station
+const JOBS = JSON.parse(
+  fs.readFileSync(path.join(ROOT, "data", "cleaning_and_repairs.json"), "utf8")
+);
+
+/** Invented facts that must never appear in learned memory content. */
+const INVENTED = [
+  /second heater/i,
+  /second portable/i,
+  /2nd heater/i,
+  /pre-held/i,
+  /backup (flat|apartment)/i,
+  /warm (flat|apartment)/i,
+  /no extra cost/i,
+  /16:00\s*(–|-|to|and)\s*16:30/i,
+  /17:30/,
+  /14:30/,
+  /zweiter heizl/i,
+  /ersatzwohnung/i,
+  /\bIhr(e|em|en)?\b|\bSie\b/,
+];
+
+function heatingTicket(overrides = {}) {
+  return {
+    id: "t-k",
+    track: "repair",
+    team: "Property Management",
+    owner: "Sophie Wendt",
+    title: "Call Haustechnik Kowalczyk weekend emergency service",
+    detail: "Original detail",
+    status: "queued",
+    dueLabel: "TODAY",
+    rule: "HOW_WE_WORK 7.2",
+    guestMilestoneEffect: "Technician arranged",
+    ...overrides,
+  };
+}
+
+test("Bootstrap: only data-backed facts, exact job sources, no guest replies", async () => {
+  const learning = await loadLearning();
+  const entries = learning.listLearnedEntries();
+  assert.equal(entries.length, 4);
+
+  for (const e of entries) {
+    assert.equal(e.origin, "historical_bootstrap");
+    assert.equal(e.status, "approved");
+    const m = /^cleaning_and_repairs #(\d+)$/.exec(e.sourceCitation);
+    assert.ok(m, `bootstrap source must be exact: ${e.sourceCitation}`);
+    assert.ok(
+      JOBS.some((j) => j.jobId === Number(m[1])),
+      `cited job ${m[1]} must exist in data/`
+    );
+    for (const rel of e.relatedSources ?? []) {
+      const jm = /^cleaning_and_repairs #(\d+)$/.exec(rel);
+      if (jm) assert.ok(JOBS.some((j) => j.jobId === Number(jm[1])));
+    }
+    assert.equal(e.autoReply, undefined, "no learned guest reply templates");
+    assert.equal(e.kind === "auto_reply_rule", false);
+    const text = JSON.stringify(e);
+    for (const re of INVENTED) {
+      assert.doesNotMatch(text, re, `${e.id} must not contain ${re}`);
+    }
+    assert.doesNotMatch(text, /Neukoelln2020|4471#|8124#|Kanal-7419/);
+  }
+
+  const loft = entries.find((e) => e.id === "mem-boot-loft31-f28");
+  assert.ok(loft);
+  assert.doesNotMatch(loft.title + loft.summary, /heater for roof|backup|hold/i);
+  assert.match(loft.summary, /one electric heater/);
+
+  // Router fact for Kanalblick Work and Stay matches its job notes
   const kb12 = learning.retrieveLearnedMemories({
     unitName: "Kanalblick Work and Stay",
     messageText: "The internet is down and there is no Vodafone Station here",
-    onlyApproved: true,
-    recordHit: true,
   });
   assert.equal(kb12.hierarchy.unitId, "unt-467bd4d4d64f");
-  assert.ok(kb12.bestAutoReply, "Expected approved learned auto-reply for Kanalblick 1.2 router");
-  assert.match(kb12.bestAutoReply.autoReply.replyEn, /FRITZBox 5590 Fiber/i);
-  assert.equal(kb12.bestAutoReply.sourceCitation, "cleaning_and_repairs #31906841");
+  assert.equal(kb12.bestAutoReply, null, "learned memory never answers a guest");
+  const router = kb12.matched.find((e) => e.id === "mem-boot-kb12-fritzbox");
+  assert.ok(router);
+  assert.match(router.summary, /FRITZ!Box 5590 Fiber/);
+  assert.match(router.summary, /KB12-5G/);
+  assert.equal(router.sourceCitation, "cleaning_and_repairs #31906841");
 
-  // 2. Kanalblick Loft (unt-01c572fed84c): Washing machine out of order (#31730940)
+  // Washing machine fact for Kanalblick Loft
   const kbLoft = learning.retrieveLearnedMemories({
     unitName: "Kanalblick Loft",
-    messageText: "Does the apartment have a washing machine to wash kits?",
-    onlyApproved: true,
+    messageText: "Does the apartment have a washing machine?",
   });
-  assert.equal(kbLoft.hierarchy.unitId, "unt-01c572fed84c");
-  assert.ok(kbLoft.bestAutoReply, "Expected out-of-order washing machine rule for Kanalblick Loft");
-  assert.match(kbLoft.bestAutoReply.autoReply.replyEn, /out of order/i);
-  assert.equal(kbLoft.bestAutoReply.autoReply.handover, true);
+  assert.ok(kbLoft.matched.some((e) => e.id === "mem-boot-kbloft-washer"));
+  assert.equal(kbLoft.bestAutoReply, null);
 
-  // 3. Strict scope isolation: Kanalblick Loft router rule does NOT leak from Kanalblick 1.2
+  // Scope isolation: the Kanalblick 1.2 router note does not leak to Kanalblick Loft
   const kbLoftWifi = learning.retrieveLearnedMemories({
     unitName: "Kanalblick Loft",
     messageText: "What is the wifi router?",
-    onlyApproved: true,
   });
-  assert.equal(kbLoftWifi.bestAutoReply, null);
+  assert.equal(
+    kbLoftWifi.matched.some((e) => e.id === "mem-boot-kb12-fritzbox"),
+    false
+  );
 });
 
-test("Learning memory: building-level outage learned on Balcony 21 automatically serves sibling Studio 11 without leaking to Vienna", async () => {
-  process.env.ARBIO_LEARNING_IN_MEMORY = "1";
-  process.env.USE_FIXTURE = "1";
-  const loadTs = createTranspiledModuleCache();
-  const learning = await loadTs("lib/learning-memory.ts");
+test("Department update: proposed until approved, building scope, Vienna isolated, never auto-approved", async () => {
+  const learning = await loadLearning();
 
-  learning.resetLearningStoreToBootstrap();
-
-  // Department submits building heating update on Lindenhof Balcony 21 (Front building: bld-c4dd6b9eba2c)
   const proposed = learning.learnFromOperationalUpdate({
     caseId: "CASE-04",
     unitName: "Lindenhof Balcony 21",
@@ -100,706 +166,486 @@ test("Learning memory: building-level outage learned on Balcony 21 automatically
     patternId: "building_utility_outage",
     guestMessagesText: "Shower is ice cold and radiators are cold too",
     internalNote:
-      "Central heating maintenance in the front building extended until Monday.",
+      "Central heating maintenance in the front building, HV Brandl says back on Monday. Haustechnik Kowalczyk quoted 180 EUR.",
     approvedGuestReply:
-      "Central heating maintenance in the front building is underway until Monday. Portable electric heaters are available.",
-    autoApprove: false,
+      "The heating in the building is being worked on. We will share the time once it is confirmed.",
+    autoApprove: true,
   });
 
   assert.ok(proposed);
   assert.equal(proposed.scopeType, "building");
   assert.equal(proposed.resourceId, "bld-c4dd6b9eba2c");
-  assert.equal(proposed.status, "proposed");
+  assert.equal(proposed.status, "proposed", "autoApprove is ignored");
+  assert.equal(proposed.kind, "asset_fact");
+  assert.equal(proposed.autoReply, undefined);
+  assert.ok(learning.isLearnedSourceCitation(proposed.sourceCitation));
+  assert.doesNotMatch(proposed.sourceCitation, /HOW_WE_WORK/);
+  assert.match(proposed.sourceCitation, /^Learned operator note · case CASE-04$/);
+  assert.doesNotMatch(proposed.title, /until Monday|mobile|heater/i);
+  // Wording suggestion for the team is stripped of costs and partner names
+  assert.ok(proposed.operatorSuggestion);
+  assert.doesNotMatch(proposed.operatorSuggestion, /Kowalczyk|EUR|Brandl/);
 
-  // While still proposed, it must NOT fire automatically for guests
-  const beforeApproval = learning.retrieveLearnedMemories({
+  const query = {
     unitName: "Lindenhof Studio 11",
-    messageText: "It is very cold in here and the shower has no hot water",
-    onlyApproved: true,
-  });
-  assert.equal(beforeApproval.bestAutoReply, null);
+    messageText: "It is very cold in here and the radiators and shower have no hot water",
+  };
+  assert.equal(
+    learning.retrieveLearnedMemories(query).matched.some((e) => e.id === proposed.id),
+    false,
+    "proposed notes are not used"
+  );
 
-  // Operator approves the rule in 1 click
   learning.setLearnedEntryStatus(proposed.id, "approved");
+  const approved = learning.listLearnedEntries().find((e) => e.id === proposed.id);
+  assert.equal(approved.status, "approved");
+  assert.ok(approved.approvedAt);
 
-  // Sibling apartment Lindenhof Studio 11 (same front building bld-c4dd6b9eba2c) immediately receives the learned rule
-  const studio11Lookup = learning.retrieveLearnedMemories({
-    unitName: "Lindenhof Studio 11",
-    messageText: "It is very cold in here and the shower has no hot water",
-    onlyApproved: true,
-    recordHit: true,
-  });
-  assert.ok(studio11Lookup.bestAutoReply);
-  assert.equal(studio11Lookup.bestAutoReply.id, proposed.id);
-  assert.equal(studio11Lookup.bestAutoReply.sourceCitation, "LEARNED:CASE-04");
-  assert.equal(studio11Lookup.bestAutoReply.hitCount, 1);
+  // Sibling flat in the same front building gets the approved note (operator context only)
+  const studio11 = learning.retrieveLearnedMemories({ ...query, recordHit: true });
+  assert.ok(studio11.matched.some((e) => e.id === proposed.id));
+  assert.equal(studio11.bestAutoReply, null);
 
-  // Unrelated property in Vienna (Hofgarten Family 7) NEVER receives Lindenhof building memory
-  const viennaLookup = learning.retrieveLearnedMemories({
+  // Vienna never receives Lindenhof building memory
+  const vienna = learning.retrieveLearnedMemories({
+    ...query,
     unitName: "Hofgarten Family 7",
-    messageText: "It is very cold in here and the shower has no hot water",
-    onlyApproved: true,
   });
-  assert.equal(viennaLookup.bestAutoReply, null);
+  assert.equal(vienna.matched.some((e) => e.id === proposed.id), false);
+
+  // An approved note is not overwritten by a later unreviewed update
+  const again = learning.learnFromOperationalUpdate({
+    caseId: "CASE-05",
+    unitName: "Lindenhof Balcony 21",
+    scope: "building",
+    patternId: "building_utility_outage",
+    guestMessagesText: "cold",
+    internalNote: "Central heating maintenance note from another case.",
+  });
+  assert.equal(again.id, proposed.id);
+  assert.equal(again.learnedFromCaseId, "CASE-04");
 });
 
-test("Learning memory: human ticket edits, additions, and deletions mutate future ticket creation for the same unit", async () => {
-  process.env.ARBIO_LEARNING_IN_MEMORY = "1";
-  process.env.USE_FIXTURE = "1";
-  const loadTs = createTranspiledModuleCache();
-  const store = await loadTs("lib/live-demo-store.ts");
-  const learning = await loadTs("lib/learning-memory.ts");
-
-  learning.resetLearningStoreToBootstrap();
-  store.resetLiveCases();
-
-  // Case 1 in Lindenhof Loft 31 escalates
-  const case1 = store.recordDemoChatTurn({
-    sessionId: "sess-1",
+test("Ticket learning: operator edits are proposed, apply only after approval, learned tickets stay internal", async () => {
+  const learning = await loadLearning();
+  const base = {
+    caseId: "CASE-L1",
     unitName: "Lindenhof Loft 31",
-    userText: "We reset the boiler for F.28 and it stopped working again.",
-    assistantReply:
-      "Thank you for trying. I have passed this on to my colleagues, they will get back to you shortly.",
-    handover: true,
-    sources: ["Gastherme Vaillant ecoTEC: reset and error codes"],
+    scope: "unit",
+    patternId: "heating_unit_failure",
+    messageContext: "Boiler shows F.28 again after reset, flat is cold",
+  };
+
+  const edited = learning.learnFromTicketEdit({
+    ...base,
+    beforeTicket: heatingTicket({ id: "t-w", title: "On-call check at Lindenhof Loft 31: warmth until the repair", track: "bridge" }),
+    patch: { team: "Central Ops", owner: "Felix Brandt", dueLabel: "IN 20 MIN" },
   });
-  assert.equal(case1.planActivated, true);
+  assert.equal(edited.status, "proposed");
+  assert.equal(edited.kind, "ticket_pattern");
+  assert.ok(learning.isLearnedSourceCitation(edited.sourceCitation));
 
-  // Human operator customizes tickets on Case 1:
-  // 1) Moves heater delivery ticket to Central Ops
-  const heaterTicket = case1.tickets.find((t) =>
-    t.title.toLowerCase().includes("heater")
-  );
-  assert.ok(heaterTicket);
-  store.editLiveTicket(case1.id, heaterTicket.id, {
-    team: "Central Ops",
-    owner: "Felix Brandt",
-    dueLabel: "IN 20 MIN",
+  const added = learning.learnFromTicketAddition({
+    ...base,
+    addedTicket: {
+      title: "Bring extra winter duvet for roof bedroom",
+      detail: "Extra blanket from storage.",
+      track: "bridge",
+      team: "Property Management",
+      owner: "Sophie Wendt",
+      dueLabel: "TODAY",
+    },
   });
+  assert.equal(added.id, edited.id);
+  assert.equal(added.status, "proposed");
 
-  // 2) Deletes owner notification ticket
-  const ownerTicket = case1.tickets.find((t) =>
-    t.title.toLowerCase().includes("owner")
-  );
-  assert.ok(ownerTicket);
-  store.deleteLiveTicket(case1.id, ownerTicket.id);
-
-  // 3) Adds a proactive baby warmth kit ticket
-  store.addLiveTicket(case1.id, {
-    title: "Bring extra winter duvet for roof bedroom",
-    detail: "Include extra warm blanket from Berlin storage.",
-    track: "bridge",
-    team: "Guest Communication",
-    owner: "Lena Hartmann",
-    dueLabel: "IN 25 MIN",
-  });
-
-  // Now Case 2 arrives later for Lindenhof Loft 31 with the same boiler failure!
-  const case2 = store.recordDemoChatTurn({
-    sessionId: "sess-2",
+  const tickets = [
+    heatingTicket({ id: "t-w", title: "On-call check at Lindenhof Loft 31: warmth until the repair", track: "bridge", guestVisible: true, guestText: "Warmth check" }),
+  ];
+  const args = {
+    tickets,
     unitName: "Lindenhof Loft 31",
-    userText: "The boiler shows F.28 again after reset, apartment is cold.",
-    assistantReply:
-      "Thank you for trying. I have passed this on to my colleagues, they will get back to you shortly.",
-    handover: true,
-    sources: ["Gastherme Vaillant ecoTEC: reset and error codes"],
+    patternId: "heating_unit_failure",
+    messageText: "Boiler F.28 cold",
+  };
+
+  // Not approved yet: nothing changes
+  const before = learning.applyLearnedTicketPatterns(args);
+  assert.equal(before.tickets.length, 1);
+  assert.equal(before.tickets[0].team, "Property Management");
+
+  learning.setLearnedEntryStatus(edited.id, "approved");
+  const after = learning.applyLearnedTicketPatterns(args);
+  const warmth = after.tickets.find((t) => t.id === "t-w");
+  assert.equal(warmth.team, "Central Ops");
+  assert.equal(warmth.owner, "Felix Brandt");
+  assert.equal(warmth.dueLabel, "IN 20 MIN");
+  assert.equal(warmth.guestText, "Warmth check", "guest-facing fields untouched");
+  assert.equal(warmth.guestVisible, true);
+  assert.match(warmth.adaptedReason, /Learned/);
+
+  const duvet = after.tickets.find((t) => /winter duvet/i.test(t.title));
+  assert.ok(duvet, "approved learned ticket is added");
+  assert.equal(duvet.guestVisible, false, "learned tickets are never guest-visible");
+  assert.equal(duvet.internalOnly, true);
+  assert.equal(duvet.guestText, undefined);
+  assert.equal(duvet.dueOffsetMin, undefined);
+  assert.doesNotMatch(duvet.guestMilestoneEffect, /duvet/i);
+  assert.ok(after.appliedEntries.some((e) => e.id === edited.id));
+
+  // A further edit sends the whole learned plan back to "proposed"
+  const deleted = learning.learnFromTicketDeletion({
+    ...base,
+    deletedTicket: heatingTicket({ id: "t-o", title: "Call the owner before the repair" }),
   });
+  assert.equal(deleted.status, "proposed");
+  assert.equal(deleted.approvedAt, undefined);
+  const paused = learning.applyLearnedTicketPatterns(args);
+  assert.equal(paused.tickets.some((t) => /winter duvet/i.test(t.title)), false);
+});
 
-  // Verify Case 2 automatically inherited all three human decisions from Case 1!
-  const case2Heater = case2.tickets.find((t) =>
-    t.title.toLowerCase().includes("heater")
-  );
-  assert.ok(case2Heater);
-  assert.equal(case2Heater.team, "Central Ops");
-  assert.equal(case2Heater.owner, "Felix Brandt");
-  assert.equal(case2Heater.dueLabel, "IN 20 MIN");
-  assert.match(case2Heater.adaptedReason ?? "", /Learned/i);
+test("Bootstrap ticket patterns append data-backed detail and can be paused", async () => {
+  const learning = await loadLearning();
+  const args = {
+    tickets: [heatingTicket()],
+    unitId: "unt-a80ad179fd0b",
+    unitName: "Lindenhof Loft 31",
+    patternId: "heating_unit_failure",
+    messageText: "Boiler F.28 cold",
+  };
+  const active = learning.applyLearnedTicketPatterns(args);
+  assert.match(active.tickets[0].detail, /^Original detail /);
+  assert.match(active.tickets[0].detail, /Learned from #31360996/);
+  assert.match(active.tickets[0].adaptedReason, /cleaning_and_repairs #31360996/);
 
-  const case2Owner = case2.tickets.find((t) =>
-    t.title.toLowerCase().includes("owner")
+  learning.setLearnedEntryStatus("mem-boot-loft31-f28", "proposed");
+  const paused = learning.applyLearnedTicketPatterns(args);
+  assert.equal(paused.tickets[0].detail, "Original detail");
+});
+
+test("Unit resolution is strict: exact id or name, no substrings, no free-text switching", async () => {
+  const learning = await loadLearning();
+
+  assert.equal(learning.resolveUnitStrict({ unitName: "Loft 31" }), null);
+  assert.equal(learning.resolveUnitStrict({ unitName: "Lindenhof" }), null);
+  assert.equal(learning.resolveUnitStrict({ unitName: "Kanalblick" }), null);
+  assert.equal(
+    learning.resolveUnitStrict({ unitName: "  lindenhof   loft 31 " }).unitId,
+    "unt-a80ad179fd0b"
   );
   assert.equal(
-    case2Owner,
-    undefined,
-    "Deleted owner ticket should stay suppressed in future Loft 31 heating cases"
+    learning.resolveUnitStrict({ unitId: "unt-467bd4d4d64f" }).unit.profile.name,
+    "Kanalblick Work and Stay"
   );
 
-  const case2Duvet = case2.tickets.find((t) =>
-    t.title.toLowerCase().includes("winter duvet")
+  const fallback = learning.resolveUnitByHint({
+    unitName: "Some other flat",
+    messageText: "I am in Kanalblick Loft actually",
+  });
+  assert.equal(fallback.matched, false);
+
+  const viaText = learning.resolveUnitByHint({
+    unitName: "Lindenhof Loft 31",
+    messageText: "my friend stays in Hofgarten Family 7 and Kanalblick Loft",
+  });
+  assert.equal(viaText.unitId, "unt-a80ad179fd0b", "message text never picks a unit");
+  assert.equal(viaText.matched, true);
+
+  // Unknown unit: no memory is read or written
+  const unknown = learning.retrieveLearnedMemories({
+    unitName: "Kanalblick",
+    messageText: "wifi router internet down washing machine boiler F.28",
+  });
+  assert.equal(unknown.matched.length, 0);
+  assert.equal(
+    learning.createManualLearnedFact({
+      unitName: "Loft",
+      scopeType: "unit",
+      title: "x note",
+      summary: "something",
+    }),
+    null
   );
-  assert.ok(
-    case2Duvet,
-    "Custom sub-ticket added by human in Case 1 should auto-appear in Case 2"
+  assert.equal(
+    learning.learnFromOperationalUpdate({
+      caseId: "C",
+      unitName: "Loft",
+      scope: "unit",
+      patternId: "general_triage",
+      guestMessagesText: "",
+      internalNote: "A long enough internal note.",
+    }),
+    null
   );
-  assert.ok((case2.appliedLearnings ?? []).length > 0);
+  assert.deepEqual(learning.listLearnedEntries({ unitName: "Loft" }), []);
+  assert.equal(learning.clearLearnedEntries({ unitName: "Loft" }), 0);
 });
 
-test("State machines: learned memory proposals (auto_reply_rule, ticket_pattern, asset_fact) × (approved, proposed, delete)", async () => {
-  process.env.ARBIO_LEARNING_IN_MEMORY = "1";
-  process.env.USE_FIXTURE = "1";
-  const loadTs = createTranspiledModuleCache();
-  const store = await loadTs("lib/live-demo-store.ts");
-  const learning = await loadTs("lib/learning-memory.ts");
+test("Manual notes: proposed, secrets redacted, edits need re-approval, prompt block is labelled", async () => {
+  const learning = await loadLearning();
 
-  learning.resetLearningStoreToBootstrap();
-  store.resetLiveCases();
-
-  // 1. auto_reply_rule: approved -> proposed -> delete
-  const autoRule = learning.createManualLearnedFact({
+  const note = learning.createManualLearnedFact({
     unitName: "Lindenhof Studio 11",
     scopeType: "unit",
     title: "Courtyard gate winter latch",
-    summary: "Pull courtyard gate slightly inward while entering PIN.",
-    replyEn: "Please pull the courtyard gate slightly inward while entering your code.",
+    summary:
+      "Pull the courtyard gate slightly inward while entering the PIN 2580. Door code 4471# changes, call +49 30 1234 5678 or ops@arbio.example.",
+    replyEn: "Please pull the courtyard gate slightly inward.",
     handover: false,
   });
-  assert.equal(autoRule.status, "approved");
-  assert.equal(
-    learning.retrieveLearnedMemories({
-      unitName: "Lindenhof Studio 11",
-      messageText: "courtyard gate latch",
-      onlyApproved: true,
-    }).bestAutoReply?.id,
-    autoRule.id
-  );
+  assert.ok(note);
+  assert.equal(note.status, "proposed");
+  assert.equal(note.kind, "asset_fact");
+  assert.equal(note.autoReply, undefined);
+  assert.equal(note.operatorSuggestion, "Please pull the courtyard gate slightly inward.");
+  assert.doesNotMatch(note.summary, /2580|4471#|\+49|ops@arbio/);
+  assert.match(note.sourceCitation, /^Learned operator note · manual entry$/);
 
-  learning.setLearnedEntryStatus(autoRule.id, "proposed");
-  assert.equal(
-    learning.listLearnedEntries().find((e) => e.id === autoRule.id)?.status,
-    "proposed"
-  );
-  assert.equal(
-    learning.retrieveLearnedMemories({
-      unitName: "Lindenhof Studio 11",
-      messageText: "courtyard gate latch",
-      onlyApproved: true,
-    }).bestAutoReply,
-    null
-  );
+  const query = { unitName: "Lindenhof Studio 11", messageText: "courtyard gate latch" };
+  assert.equal(learning.retrieveLearnedMemories(query).matched.length, 0);
 
-  assert.equal(learning.deleteLearnedEntry(autoRule.id), true);
-  assert.equal(
-    learning.listLearnedEntries().find((e) => e.id === autoRule.id),
-    undefined
-  );
+  learning.setLearnedEntryStatus(note.id, "approved");
+  const hit = learning.retrieveLearnedMemories(query);
+  assert.ok(hit.matched.some((e) => e.id === note.id));
+  assert.equal(hit.bestAutoReply, null);
 
-  // 2. ticket_pattern: approved -> proposed -> delete
-  const patEntry = learning.listLearnedEntries().find((e) => e.id === "mem-boot-loft31-f28");
-  assert.ok(patEntry);
-  learning.setLearnedEntryStatus(patEntry.id, "approved");
-  const activeApplied = learning.applyLearnedTicketPatterns({
-    tickets: [
-      {
-        id: "t-k",
-        track: "repair",
-        team: "Property Management",
-        owner: "Sophie Wendt",
-        title: "Dispatch Haustechnik Kowalczyk",
-        detail: "Original detail",
-        status: "queued",
-        dueLabel: "TODAY",
-        rule: "HOW_WE_WORK 7.2",
-        guestMilestoneEffect: "Boiler repaired",
-      },
-    ],
-    unitId: "unt-a80ad179fd0b",
-    unitName: "Lindenhof Loft 31",
-    patternId: "heating_unit_failure",
-    messageText: "Boiler F.28 cold",
+  const block = learning.formatLearnedContextForPrompt(hit.matched);
+  assert.match(block, /not rules/);
+  assert.match(block, /never quote these notes to a guest/);
+  assert.match(block, /Learned operator note · manual entry, not a HOW_WE_WORK rule/);
+
+  const edited = learning.updateLearnedEntryContent(note.id, {
+    title: "Courtyard gate latch!",
+    summary: "Pull the gate inward.",
   });
-  assert.match(activeApplied.tickets[0].detail, /Learned from #31360996/);
+  assert.equal(edited.status, "proposed");
+  assert.equal(edited.title, "Courtyard gate latch");
+  assert.equal(learning.retrieveLearnedMemories(query).matched.length, 0);
 
-  learning.setLearnedEntryStatus(patEntry.id, "proposed");
-  const pausedApplied = learning.applyLearnedTicketPatterns({
-    tickets: [
-      {
-        id: "t-k",
-        track: "repair",
-        team: "Property Management",
-        owner: "Sophie Wendt",
-        title: "Dispatch Haustechnik Kowalczyk",
-        detail: "Original detail",
-        status: "queued",
-        dueLabel: "TODAY",
-        rule: "HOW_WE_WORK 7.2",
-        guestMilestoneEffect: "Boiler repaired",
-      },
-    ],
-    unitId: "unt-a80ad179fd0b",
-    unitName: "Lindenhof Loft 31",
-    patternId: "heating_unit_failure",
-    messageText: "Boiler F.28 cold",
-  });
-  assert.equal(pausedApplied.tickets[0].detail, "Original detail");
-
-  assert.equal(learning.deleteLearnedEntry(patEntry.id), true);
-  assert.equal(
-    learning.listLearnedEntries().find((e) => e.id === patEntry.id),
-    undefined
-  );
-
-  // 3. asset_fact: approved -> proposed -> delete
-  const factRule = learning.createManualLearnedFact({
-    unitName: "Lindenhof Garden Flat 02",
-    scopeType: "unit",
-    kind: "asset_fact",
-    title: "Dehumidifier stored in bathroom alcove",
-    summary: "Portable dehumidifier sits in the bathroom alcove.",
-  });
-  learning.setLearnedEntryStatus(factRule.id, "approved");
-  const matchedFact = learning.retrieveLearnedMemories({
-    unitName: "Lindenhof Garden Flat 02",
-    messageText: "dehumidifier bathroom alcove",
-    onlyApproved: true,
-  });
-  assert.ok(matchedFact.matched.some((e) => e.id === factRule.id));
-  if (factRule.kind === "asset_fact") {
-    assert.equal(matchedFact.bestAutoReply, null);
-  }
-
-  learning.setLearnedEntryStatus(factRule.id, "proposed");
-  assert.equal(
-    learning
-      .retrieveLearnedMemories({
-        unitName: "Lindenhof Garden Flat 02",
-        messageText: "dehumidifier bathroom alcove",
-        onlyApproved: true,
-      })
-      .matched.some((e) => e.id === factRule.id),
-    false
-  );
-
-  assert.equal(learning.deleteLearnedEntry(factRule.id), true);
-  assert.equal(
-    learning.listLearnedEntries().find((e) => e.id === factRule.id),
-    undefined
-  );
+  assert.equal(learning.deleteLearnedEntry(note.id), true);
+  assert.equal(learning.listLearnedEntries().find((e) => e.id === note.id), undefined);
 });
 
-test("State machines: dispatch approval, pending guest drafts (brought/internal/dismiss/schedule/resolved), and guest confirm/reopen transitions", async () => {
-  process.env.ARBIO_LEARNING_IN_MEMORY = "1";
-  process.env.USE_FIXTURE = "1";
-  const loadTs = createTranspiledModuleCache();
-  const store = await loadTs("lib/live-demo-store.ts");
-  const learning = await loadTs("lib/learning-memory.ts");
-
-  learning.resetLearningStoreToBootstrap();
-  store.resetLiveCases();
-
-  // 1. approve_dispatch keeps Guest Experience AFTER FIX CONFIRMED ticket queued while dispatching bridge/repair/comms
-  const c1 = store.recordDemoChatTurn({
-    sessionId: "s-sm-1",
-    unitName: "Lindenhof Loft 31",
-    userText: "Boiler F.28 cold again",
-    assistantReply: "Handover",
-    handover: true,
-    sources: [],
-  });
-  // Add an explicit Guest Experience AFTER FIX CONFIRMED ticket before dispatch
-  const withGe = store.addLiveTicket(c1.id, {
-    title: "Prepare stay compensation after heating fix",
-    detail: "Confirm only after guest is warm",
-    track: "internal",
-    team: "Guest Experience",
-    owner: "Priya Menon",
-    dueLabel: "AFTER FIX CONFIRMED",
-  });
-  // Ensure queued status before dispatch
-  store.updateLiveTicketStatus(
-    c1.id,
-    withGe.tickets.find((t) => t.team === "Guest Experience").id,
-    "queued"
-  );
-
-  const dispatched = store.approveLiveDispatch(c1.id);
-  assert.equal(dispatched.dispatchApproved, true);
-  assert.equal(
-    dispatched.tickets.find((t) => t.id === "tkt-bridge-heater")?.status,
-    "in_progress"
-  );
-  assert.equal(
-    dispatched.tickets.find((t) => t.id === "tkt-repair-tech")?.status,
-    "in_progress"
-  );
-  assert.equal(
-    dispatched.tickets.find((t) => t.team === "Guest Experience")?.status,
-    "queued",
-    "AFTER FIX CONFIRMED Guest Experience ticket must remain queued on dispatch"
-  );
-
-  // 2. draft_heater_brought × approve_draft marks bridge heater ticket done
-  const rBrought = store.submitLiveDepartmentReply(
-    c1.id,
-    "tkt-bridge-heater",
-    "Brought a second portable heater to Loft 31"
-  );
-  const afterBrought = store.approveLiveGuestDraft(
-    c1.id,
-    rBrought.pendingGuestUpdates[0].id
-  );
-  assert.equal(
-    afterBrought.tickets.find((t) => t.id === "tkt-bridge-heater")?.status,
-    "done",
-    "Heater reply using 'brought' must mark bridge heater ticket done"
-  );
-  assert.equal(afterBrought.repairedAt, undefined);
-
-  // 3. draft_internal_done_note × approve_draft does NOT stamp repairedAt or awaitingGuestConfirmation while repair tickets are open
-  const rBackupDone = store.submitLiveDepartmentReply(
-    c1.id,
-    "tkt-bridge-backup",
-    "Backup apartment hold done until 18:00"
-  );
-  const afterInternalDone = store.approveLiveGuestDraft(
-    c1.id,
-    rBackupDone.pendingGuestUpdates[0].id,
-    "We placed a warm backup apartment on hold for tonight."
-  );
-  assert.equal(
-    afterInternalDone.repairedAt,
-    undefined,
-    "Internal/Plan-B done note must not mark case repaired while repair ticket is open"
-  );
-  assert.equal(afterInternalDone.progress.awaitingGuestConfirmation, false);
-
-  // 4. draft_schedule_update × dismiss_draft leaves zero unapproved mem-ops rules behind
-  learning.resetLearningStoreToBootstrap();
-  const cDismiss = store.recordDemoChatTurn({
-    sessionId: "s-sm-dismiss",
-    unitName: "Lindenhof Balcony 21",
-    userText: "Cold shower and radiators",
-    assistantReply: "Handover",
-    handover: true,
-    sources: [],
-  });
-  const rSched = store.submitLiveDepartmentReply(
-    cDismiss.id,
-    cDismiss.tickets[0].id,
-    "Central heating maintenance extended until Monday."
-  );
-  store.dismissLiveGuestDraft(cDismiss.id, rSched.pendingGuestUpdates[0].id);
-  assert.equal(
-    learning.listLearnedEntries().filter((e) => e.learnedFromCaseId === cDismiss.id).length,
-    0,
-    "Dismissing a pending guest draft must not leave an unapproved mem-ops rule behind"
-  );
-
-  // 5. draft_repair_resolved × approve_draft marks repair done and sets repairedAt + awaitingGuestConfirmation
-  const rResolved = store.submitLiveDepartmentReply(
-    c1.id,
-    "tkt-repair-tech",
-    "Boiler ignition electrode replaced and heating restored"
-  );
-  const afterRepairResolved = store.approveLiveGuestDraft(
-    c1.id,
-    rResolved.pendingGuestUpdates[0].id
-  );
-  assert.ok(afterRepairResolved.repairedAt);
-  assert.equal(afterRepairResolved.progress.awaitingGuestConfirmation, true);
-
-  // 6. bridge_and_repair_case × guest_confirm marks guest-visible repair AND bridge tickets done
-  const cConfirm = store.recordDemoChatTurn({
-    sessionId: "s-sm-confirm",
-    unitName: "Lindenhof Loft 31",
-    userText: "Boiler F.28 cold",
-    assistantReply: "Handover",
-    handover: true,
-    sources: [],
-  });
-  store.approveLiveDispatch(cConfirm.id);
-  const confirmed = store.confirmLiveGuestResolution(cConfirm.id);
-  assert.equal(confirmed.resolved, true);
-  assert.equal(
-    confirmed.tickets.find((t) => t.track === "repair")?.status,
-    "done",
-    "confirmLiveGuestResolution must close open repair tickets alongside bridge tickets"
-  );
-
-  // 7. bridge_and_repair_case × guest_not_yet reopens primary repair ticket while keeping completed bridge heater done
-  const reopened1 = store.reopenLiveGuestResolution(cConfirm.id);
-  assert.equal(reopened1.resolved, false);
-  assert.equal(
-    reopened1.tickets.find((t) => t.id === "tkt-repair-tech")?.status,
-    "in_progress",
-    "reopenLiveGuestResolution must reopen the primary repair ticket"
-  );
-  assert.equal(
-    reopened1.tickets.find((t) => t.id === "tkt-bridge-heater")?.status,
-    "done",
-    "Completed bridge heater ticket should remain done when reopening repair"
-  );
-
-  // 8. non_bridge_first_ticket_case × guest_not_yet reopens repair even when tickets[0] is internal
-  const cReopen2 = store.recordDemoChatTurn({
-    sessionId: "s-sm-reopen2",
-    unitName: "Lindenhof Loft 31",
-    userText: "Boiler F.28 cold",
-    assistantReply: "Handover",
-    handover: true,
-    sources: [],
-  });
-  const internalFirst = [
-    ...cReopen2.tickets.filter((t) => t.track === "internal"),
-    ...cReopen2.tickets.filter((t) => t.track !== "internal"),
-  ].map((t) => ({ ...t, status: "done" }));
-  store.replaceLiveTickets(cReopen2.id, internalFirst);
-  const reopened2 = store.reopenLiveGuestResolution(cReopen2.id);
-  assert.ok(
-    reopened2.tickets.some(
-      (t) => (t.track === "repair" || t.track === "bridge") && t.status === "in_progress"
-    ),
-    "reopenLiveGuestResolution must reopen a repair/bridge ticket even when tickets[0] is internal"
-  );
-
-  // 9. non_bridge_first_ticket_case × guest_confirm marks guest-visible tickets done and closes case
-  const confirmed2 = store.confirmLiveGuestResolution(cReopen2.id);
-  assert.equal(confirmed2.resolved, true);
-  assert.ok(confirmed2.guestConfirmedAt);
-  assert.equal(confirmed2.progress.awaitingGuestConfirmation, false);
-  assert.ok(
-    confirmed2.tickets
-      .filter((t) => !t.isPlanB && t.guestVisible !== false && (t.track === "bridge" || t.track === "repair"))
-      .every((t) => t.status === "done")
-  );
-
-  // 10. Remaining draft kinds × (approve_draft, dismiss_draft) + comms approve_dispatch + 4 ticket kinds × delete_ticket
-  const cFull = store.recordDemoChatTurn({
-    sessionId: "s-sm-full",
-    unitName: "Lindenhof Loft 31",
-    userText: "Boiler F.28 cold again",
-    assistantReply: "Handover",
-    handover: true,
-    sources: [],
-  });
-  store.addLiveTicket(cFull.id, {
-    title: "Send proactive guest check-in message",
-    detail: "Comms ticket",
-    track: "comms",
-    team: "Guest Communication",
-    owner: "Lena Hartmann",
-    dueLabel: "IN 15 MIN",
-  });
-  const withAllTracks = store.addLiveTicket(cFull.id, {
-    title: "Post-fix stay compensation review",
-    detail: "Internal GE ticket",
-    track: "internal",
-    team: "Guest Experience",
-    owner: "Priya Menon",
-    dueLabel: "AFTER FIX CONFIRMED",
-  });
-  const geTicket = withAllTracks.tickets.find((t) => t.team === "Guest Experience");
-  store.updateLiveTicketStatus(cFull.id, geTicket.id, "queued");
-
-  const dispFull = store.approveLiveDispatch(cFull.id);
-  assert.equal(
-    dispFull.tickets.find((t) => t.track === "comms")?.status,
-    "in_progress",
-    "comms_ticket × approve_dispatch transitions comms ticket to in_progress"
-  );
-
-  // draft_heater_delivered × approve_draft & dismiss_draft
-  const dDeliv1 = store.submitLiveDepartmentReply(
-    cFull.id,
-    "tkt-bridge-heater",
-    "Portable heater delivered to hallway"
-  );
-  const afterDelivApprove = store.approveLiveGuestDraft(
-    cFull.id,
-    dDeliv1.pendingGuestUpdates[0].id
-  );
-  assert.equal(
-    afterDelivApprove.tickets.find((t) => t.id === "tkt-bridge-heater")?.status,
-    "done"
-  );
-  const dDeliv2 = store.submitLiveDepartmentReply(
-    cFull.id,
-    "tkt-bridge-heater",
-    "Second heater delivered outside door"
-  );
-  const afterDelivDismiss = store.dismissLiveGuestDraft(
-    cFull.id,
-    dDeliv2.pendingGuestUpdates[0].id
-  );
-  assert.equal(afterDelivDismiss.pendingGuestUpdates.length, 0);
-
-  // draft_heater_brought × dismiss_draft
-  const dBroughtDis = store.submitLiveDepartmentReply(
-    cFull.id,
-    "tkt-bridge-heater",
-    "Brought extra heater to apartment"
-  );
-  assert.equal(
-    store.dismissLiveGuestDraft(cFull.id, dBroughtDis.pendingGuestUpdates[0].id)
-      .pendingGuestUpdates.length,
-    0
-  );
-
-  // draft_schedule_update × approve_draft
-  const dSchedApp = store.submitLiveDepartmentReply(
-    cFull.id,
-    "tkt-repair-tech",
-    "Technician slot confirmed for 16:00 today"
-  );
-  const afterSchedApp = store.approveLiveGuestDraft(
-    cFull.id,
-    dSchedApp.pendingGuestUpdates[0].id
-  );
-  assert.equal(
-    afterSchedApp.tickets.find((t) => t.id === "tkt-repair-tech")?.windowLabel,
-    "Today 16:00 to 16:30"
-  );
-
-  // draft_repair_resolved × dismiss_draft & draft_internal_done_note × dismiss_draft
-  const dRepDis = store.submitLiveDepartmentReply(
-    cFull.id,
-    "tkt-repair-tech",
-    "Boiler fixed and restored"
-  );
-  const afterRepDis = store.dismissLiveGuestDraft(
-    cFull.id,
-    dRepDis.pendingGuestUpdates[0].id
-  );
-  assert.equal(afterRepDis.repairedAt, undefined);
-
-  const dIntDis = store.submitLiveDepartmentReply(
-    cFull.id,
-    "tkt-bridge-backup",
-    "Backup hold done"
-  );
-  const afterIntDis = store.dismissLiveGuestDraft(
-    cFull.id,
-    dIntDis.pendingGuestUpdates[0].id
-  );
-  assert.equal(afterIntDis.repairedAt, undefined);
-
-  // delete_ticket across bridge_ticket, repair_ticket, comms_ticket, internal_after_fix_ticket
-  const commsId = afterIntDis.tickets.find((t) => t.track === "comms").id;
-  assert.equal(
-    store.deleteLiveTicket(cFull.id, "tkt-bridge-heater").tickets.find((t) => t.id === "tkt-bridge-heater"),
-    undefined
-  );
-  assert.equal(
-    store.deleteLiveTicket(cFull.id, "tkt-repair-tech").tickets.find((t) => t.id === "tkt-repair-tech"),
-    undefined
-  );
-  assert.equal(
-    store.deleteLiveTicket(cFull.id, commsId).tickets.find((t) => t.id === commsId),
-    undefined
-  );
-  assert.equal(
-    store.deleteLiveTicket(cFull.id, geTicket.id).tickets.find((t) => t.id === geTicket.id),
-    undefined
-  );
-});
-
-test("Security isolation: toGuestSafeLiveCase strips internalNote/pendingGuestUpdates, edited 1-on-1 drafts stay proposed, and operator auth blocks unauthenticated requests", async () => {
-  process.env.ARBIO_LEARNING_IN_MEMORY = "1";
-  process.env.USE_FIXTURE = "1";
-  const loadTs = createTranspiledModuleCache();
-  const store = await loadTs("lib/live-demo-store.ts");
-  const learning = await loadTs("lib/learning-memory.ts");
-  const auth = await loadTs("lib/operator-auth.ts");
-
-  learning.resetLearningStoreToBootstrap();
-  store.resetLiveCases();
-
-  const c = store.recordDemoChatTurn({
-    sessionId: "s-sec-1",
-    unitName: "Lindenhof Loft 31",
-    userText: "Boiler F.28 cold",
-    assistantReply: "Handover",
-    handover: true,
-    sources: [],
-  });
-  store.approveLiveDispatch(c.id);
-  const withReply = store.submitLiveDepartmentReply(
-    c.id,
-    "tkt-repair-tech",
-    "Haustechnik Kowalczyk 180 EUR weekend surcharge approved by Frau Weiss; slot 16:00."
-  );
-
-  // 1. Guest-safe projection never exposes internalNote, pendingGuestUpdates, or internal owner tickets
-  const safe = store.toGuestSafeLiveCase(withReply);
-  const serialized = JSON.stringify(safe);
-  assert.ok(!serialized.includes("180 EUR"));
-  assert.ok(!serialized.includes("Frau Weiss"));
-  assert.equal("pendingGuestUpdates" in safe, false);
-  assert.equal(
-    safe.tickets.some((t) => t.track === "internal" || t.track === "comms"),
-    false
-  );
-
-  // 2. Editing a 1-on-1 guest draft keeps distilled learning rule status='proposed' (never autoApprove=true)
-  learning.resetLearningStoreToBootstrap();
-  store.approveLiveGuestDraft(
-    c.id,
-    withReply.pendingGuestUpdates[0].id,
-    "Custom tailored reply for Anna: specialist arrives between 16:00 and 16:30."
-  );
-  const distilled = learning
-    .listLearnedEntries()
-    .find((e) => e.learnedFromCaseId === c.id);
-  assert.ok(distilled);
-  assert.equal(
-    distilled.status,
-    "proposed",
-    "Edited 1-on-1 guest drafts must remain proposed until explicitly approved"
-  );
-
-  // 3. Operator auth helper rejects unauthenticated & spoofed static header requests, and accepts HMAC server token
-  const unauthReq = new Request("http://localhost/api/learning", {
-    method: "POST",
-  });
-  assert.equal(auth.isAuthorizedOperatorRequest(unauthReq), false);
-
-  const spoofedStaticHeaderReq = new Request("http://localhost/api/learning", {
-    method: "POST",
-    headers: { "x-arbio-operator": "1" },
-  });
-  assert.equal(auth.isAuthorizedOperatorRequest(spoofedStaticHeaderReq), false);
-
-  const opReq = new Request("http://localhost/api/learning", {
-    method: "POST",
-    headers: { "x-arbio-operator-token": auth.issueServerOperatorToken() },
-  });
-  assert.equal(auth.isAuthorizedOperatorRequest(opReq), true);
-});
-
-test("Learning memory: bootstrap entries can be edited, deleted individually, cleared per unit or globally, and restored", async () => {
-  process.env.ARBIO_LEARNING_IN_MEMORY = "1";
-  process.env.USE_FIXTURE = "1";
-  const loadTs = createTranspiledModuleCache();
-  const learning = await loadTs("lib/learning-memory.ts");
-
-  learning.resetLearningStoreToBootstrap();
+test("Bootstrap entries can be edited (back to proposed), deleted, cleared per unit or globally, and restored", async () => {
+  const learning = await loadLearning();
   const initialCount = learning.listLearnedEntries().length;
-  assert.ok(initialCount >= 4);
+  assert.equal(initialCount, 4);
 
-  // Edit content of a bootstrap rule
   const updated = learning.updateLearnedEntryContent("mem-boot-kb12-fritzbox", {
-    title: "Updated FRITZBox 5590 note",
-    summary: "Router is on top shelf of hallway cupboard.",
+    title: "Updated FRITZ!Box 5590 note",
+    summary: "Router is on the top shelf of the hallway cupboard.",
   });
   assert.ok(updated);
-  assert.equal(updated.title, "Updated FRITZBox 5590 note");
-  assert.equal(updated.autoReply.replyEn, "Router is on top shelf of hallway cupboard.");
+  assert.equal(updated.title, "Updated FRITZ!Box 5590 note");
+  assert.equal(updated.status, "proposed");
+  assert.equal(
+    updated.sourceCitation,
+    "cleaning_and_repairs #31906841 · edited by operator"
+  );
 
-  // Delete an individual bootstrap rule
   assert.equal(learning.deleteLearnedEntry("mem-boot-kb12-fritzbox"), true);
   assert.equal(learning.listLearnedEntries().length, initialCount - 1);
 
-  // Clear rules scoped to a single unit
   const removedUnit = learning.clearLearnedEntries({ unitName: "Lindenhof Loft 31" });
   assert.ok(removedUnit >= 1);
   assert.equal(learning.listLearnedEntries({ unitName: "Lindenhof Loft 31" }).length, 0);
-  assert.ok(learning.listLearnedEntries().length >= 1, "Other units keep their rules");
+  assert.ok(learning.listLearnedEntries().length >= 1, "Other units keep their entries");
 
-  // Clear all remaining rules globally
   const removedAll = learning.clearLearnedEntries();
   assert.ok(removedAll >= 1);
   assert.equal(learning.listLearnedEntries().length, 0);
 
-  // Restore defaults brings bootstrap rules back
   learning.resetLearningStoreToBootstrap();
   assert.equal(learning.listLearnedEntries().length, initialCount);
+});
+
+test("Persisted version-1 stores (auto-approved replies) are discarded and rebuilt", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "arbio-learning-"));
+  const file = path.join(dir, "learning-memory.json");
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      version: 1,
+      bootstrapped: true,
+      events: [],
+      entries: [
+        {
+          id: "mem-ops-old",
+          kind: "auto_reply_rule",
+          status: "approved",
+          scopeType: "unit",
+          resourceId: "unt-a80ad179fd0b",
+          scopeLabel: "Lindenhof Loft 31",
+          title: "old",
+          summary: "zweiter Heizlüfter sowie eine warme Ersatzwohnung",
+          keywords: ["heizung"],
+          sourceCitation: "LEARNED:OLD",
+          origin: "human_decision",
+          autoReply: { replyEn: "x", replyDe: "y", handover: true, skipWizard: true },
+          hitCount: 0,
+          createdAt: "2026-11-28T10:00:00Z",
+          updatedAt: "2026-11-28T10:00:00Z",
+        },
+      ],
+    }),
+    "utf8"
+  );
+  const prevPath = process.env.ARBIO_LEARNING_STORE_PATH;
+  const prevMem = process.env.ARBIO_LEARNING_IN_MEMORY;
+  process.env.ARBIO_LEARNING_STORE_PATH = file;
+  process.env.ARBIO_LEARNING_IN_MEMORY = "0";
+  delete globalThis.__arbioLearningMemoryStore__;
+  try {
+    const learning = await loadTs("lib/learning-memory.ts");
+    const entries = learning.listLearnedEntries();
+    assert.equal(entries.some((e) => e.id === "mem-ops-old"), false);
+    assert.equal(entries.length, 4);
+    const onDisk = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.equal(onDisk.version, 2);
+  } finally {
+    if (prevPath === undefined) delete process.env.ARBIO_LEARNING_STORE_PATH;
+    else process.env.ARBIO_LEARNING_STORE_PATH = prevPath;
+    process.env.ARBIO_LEARNING_IN_MEMORY = prevMem ?? "1";
+    delete globalThis.__arbioLearningMemoryStore__;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Operator auth: rejects missing and spoofed credentials, accepts session token and secret, expires, fails closed in production", async () => {
+  const auth = await loadTs("lib/operator-auth.ts");
+  const env = { node: process.env.NODE_ENV, token: process.env.ARBIO_OPERATOR_TOKEN };
+  const origWarn = console.warn;
+  console.warn = () => {};
+  const req = (headers = {}) =>
+    new Request("http://localhost/api/learning", { method: "POST", headers });
+
+  try {
+    // Development without a secret: open via issued token, never via static header
+    delete process.env.ARBIO_OPERATOR_TOKEN;
+    process.env.NODE_ENV = "test";
+    assert.equal(auth.getOperatorAuthMode(), "dev-open");
+    assert.equal(auth.isAuthorizedOperatorRequest(req()), false);
+    assert.equal(auth.isAuthorizedOperatorRequest(req({ "x-arbio-operator": "1" })), false);
+    assert.equal(
+      auth.isAuthorizedOperatorRequest(
+        req({ "x-arbio-operator-token": auth.issueServerOperatorToken() })
+      ),
+      true
+    );
+    assert.equal(
+      auth.isAuthorizedOperatorRequest(
+        req({ cookie: `${auth.OPERATOR_SESSION_COOKIE}=${auth.issueServerOperatorToken()}` })
+      ),
+      true
+    );
+
+    // Placeholder values count as not configured
+    process.env.ARBIO_OPERATOR_TOKEN = "your_operator_token_here";
+    assert.equal(auth.isOperatorSecretConfigured(), false);
+
+    // Configured secret
+    process.env.ARBIO_OPERATOR_TOKEN = "s3cret-operator-token-for-tests";
+    assert.equal(auth.getOperatorAuthMode(), "configured");
+    assert.equal(
+      auth.isAuthorizedOperatorRequest(req({ authorization: "Bearer s3cret-operator-token-for-tests" })),
+      true
+    );
+    assert.equal(auth.isAuthorizedOperatorRequest(req({ authorization: "Bearer wrong" })), false);
+    assert.equal(auth.verifyRawOperatorSecret("s3cret-operator-token-for-tests"), true);
+
+    // Expiry: valid in its window and the next, not later
+    const w = auth.OPERATOR_SESSION_WINDOW_MS;
+    const t0 = 1000 * w;
+    const token = auth.issueServerOperatorToken(t0);
+    assert.equal(auth.verifyOperatorSessionToken(token, t0 + 1000), true);
+    assert.equal(auth.verifyOperatorSessionToken(token, t0 + w + 1000), true);
+    assert.equal(auth.verifyOperatorSessionToken(token, t0 + 2 * w + 1000), false);
+    assert.equal(auth.verifyOperatorSessionToken("", t0), false);
+
+    // Production without a secret: fail closed, even with a minted token
+    delete process.env.ARBIO_OPERATOR_TOKEN;
+    process.env.NODE_ENV = "production";
+    assert.equal(auth.getOperatorAuthMode(), "unavailable");
+    const minted = auth.issueServerOperatorToken();
+    assert.equal(auth.verifyOperatorSessionToken(minted), false);
+    assert.equal(
+      auth.isAuthorizedOperatorRequest(req({ "x-arbio-operator-token": minted })),
+      false
+    );
+
+    // Production with a secret works
+    process.env.ARBIO_OPERATOR_TOKEN = "s3cret-operator-token-for-tests";
+    assert.equal(
+      auth.isAuthorizedOperatorRequest(
+        req({ "x-arbio-operator-token": auth.issueServerOperatorToken() })
+      ),
+      true
+    );
+  } finally {
+    console.warn = origWarn;
+    if (env.node === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = env.node;
+    if (env.token === undefined) delete process.env.ARBIO_OPERATOR_TOKEN;
+    else process.env.ARBIO_OPERATOR_TOKEN = env.token;
+  }
+});
+
+test("Tavily: operator opt-in only, personal data stripped from queries", async () => {
+  const tavily = await loadTs("lib/tavily-search.ts");
+  const prevKey = process.env.TAVILY_API_KEY;
+  process.env.TAVILY_API_KEY = "tvly-test-key-123";
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, body: JSON.parse(init.body) });
+    return new Response(
+      JSON.stringify({
+        answer: "Check the ignition.",
+        results: [{ title: "Manual", url: "https://example.com/m", content: "Reset once." }],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  };
+
+  try {
+    const scrubbed = tavily.scrubPersonalDataForSearch(
+      "Anna Zielińska (anna.z@example.com, +48 601 234 567) says the boiler shows F.28, door code 4471#, wifi Neukoelln2020, booking rsv-3eeb36b503f1. My name is Tom Hartley."
+    );
+    for (const leaked of ["Anna", "Zielińska", "anna.z@", "+48", "601 234", "4471", "Neukoelln2020", "rsv-3eeb", "Tom", "Hartley"]) {
+      assert.equal(scrubbed.includes(leaked), false, `query must not contain ${leaked}: ${scrubbed}`);
+    }
+    assert.match(scrubbed, /boiler shows F\.28/);
+
+    // Guest path: no opt-in, no network call
+    const guest = await tavily.searchTavilyForGuestSupport({
+      message: "The washing machine is broken",
+      unitCity: "Berlin",
+      fetchImpl,
+    });
+    assert.equal(guest.used, false);
+    const noOptIn = await tavily.searchTavilyForOperator({
+      operatorOptIn: false,
+      text: "Vaillant F.28 after reset",
+      fetchImpl,
+    });
+    assert.equal(noOptIn.used, false);
+    assert.equal(calls.length, 0);
+
+    // Operator opt-in: one call, scrubbed query, labelled result
+    const op = await tavily.searchTavilyForOperator({
+      operatorOptIn: true,
+      text: "Anna Zielińska reports Vaillant boiler error F.28 after reset",
+      unitTechSummary: "Vaillant ecoTEC, installed 2009",
+      fetchImpl,
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].body.query.includes("Anna"), false);
+    assert.equal(calls[0].body.query.includes("Zielińska"), false);
+    assert.equal(op.used, true);
+    assert.equal(op.label, "Web search (unverified)");
+    assert.equal(tavily.WEB_SEARCH_LABEL, "Web search (unverified)");
+    assert.match(tavily.formatTavilyContextForPrompt(op), /^Web search \(unverified\):/);
+  } finally {
+    if (prevKey === undefined) delete process.env.TAVILY_API_KEY;
+    else process.env.TAVILY_API_KEY = prevKey;
+  }
 });

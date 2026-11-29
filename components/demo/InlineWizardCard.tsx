@@ -25,6 +25,14 @@ export function InlineWizardCard({
   onSkip,
 }: InlineWizardCardProps) {
   const currentStep = Math.min(wizard.stepIndex + 1, wizard.totalSteps);
+  // The API sends a ready label when it knows whether the total is exact
+  // ("STEP 2/2" or "STEP 1"). Older payloads fall back to index/total.
+  const stepLabel =
+    typeof wizard.stepLabel === "string" && wizard.stepLabel.trim()
+      ? wizard.stepLabel.trim()
+      : wizard.totalStepsExact === false
+        ? `STEP ${currentStep}`
+        : `STEP ${currentStep}/${wizard.totalSteps}`;
 
   return (
     <section
@@ -40,7 +48,7 @@ export function InlineWizardCard({
           {wizard.title}
         </span>
         <span className="font-mono text-label-s uppercase text-fg-muted tabular-nums">
-          STEP {currentStep}/{wizard.totalSteps}
+          {stepLabel}
         </span>
       </div>
 

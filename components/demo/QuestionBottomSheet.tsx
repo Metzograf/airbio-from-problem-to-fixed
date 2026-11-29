@@ -16,23 +16,43 @@ export interface DiagnosticQuestion {
 
 interface QuestionBottomSheetProps {
   questions: DiagnosticQuestion[];
+  /** Internal model confidence. Never shown to guests. */
   confidence?: number;
+  /** Internal handover threshold. Never shown to guests. */
   confidenceThreshold?: number;
   disabled?: boolean;
   onSubmitAnswers: (formattedText: string) => void;
   onDismiss: () => void;
+  /**
+   * Controlled HIDE state. When given, the parent keeps (and persists) it,
+   * so a hidden sheet stays hidden across reloads and the composer stays
+   * available below the hidden bar.
+   */
+  minimized?: boolean;
+  onMinimizedChange?: (minimized: boolean) => void;
 }
 
 export function QuestionBottomSheet({
   questions,
-  confidence,
-  confidenceThreshold,
   disabled = false,
   onSubmitAnswers,
   onDismiss,
+  minimized: controlledMinimized,
+  onMinimizedChange,
 }: QuestionBottomSheetProps) {
   const [stepIdx, setStepIdx] = useState(0);
-  const [minimized, setMinimized] = useState(false);
+  const [uncontrolledMinimized, setUncontrolledMinimized] = useState(false);
+  const minimized =
+    typeof controlledMinimized === "boolean"
+      ? controlledMinimized
+      : uncontrolledMinimized;
+  const setMinimized = (next: boolean) => {
+    if (onMinimizedChange) {
+      onMinimizedChange(next);
+    } else {
+      setUncontrolledMinimized(next);
+    }
+  };
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [freeText, setFreeText] = useState("");
 
@@ -91,11 +111,12 @@ export function QuestionBottomSheet({
 
   if (minimized) {
     return (
-      <div className="shrink-0 border-t border-divider bg-bg-secondary px-4 pt-2.5 pb-[max(0.875rem,env(safe-area-inset-bottom))]">
+      <div className="shrink-0 border-t border-divider bg-bg-secondary px-4 py-2">
         <div className="mx-auto flex w-full max-w-xl items-center justify-between gap-2">
           <button
             type="button"
             onClick={() => setMinimized(false)}
+            aria-label="Show follow-up questions"
             className="flex min-h-11 flex-1 items-center gap-2 rounded-[var(--radius-xl)] bg-bg px-3.5 text-left transition-colors hover:bg-bg-soft"
           >
             <span
@@ -103,13 +124,13 @@ export function QuestionBottomSheet({
               className="h-2 w-2 shrink-0 rounded-full border border-inverse bg-brand"
             />
             <span className="truncate font-mono text-label-s uppercase text-fg">
-              QUICK QUESTIONS ({safeIdx + 1}/{questions.length}) · TAP TO OPEN
+              QUESTIONS {safeIdx + 1}/{questions.length}
             </span>
           </button>
           <button
             type="button"
             onClick={onDismiss}
-            className="min-h-11 shrink-0 rounded-[var(--radius-pill)] px-3 font-mono text-label-s uppercase text-fg-muted hover:text-fg"
+            className="min-h-11 min-w-11 shrink-0 rounded-[var(--radius-pill)] px-3 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-tint hover:text-fg"
           >
             SKIP
           </button>
@@ -117,13 +138,6 @@ export function QuestionBottomSheet({
       </div>
     );
   }
-
-  const confPct =
-    typeof confidence === "number" ? Math.round(confidence * 100) : null;
-  const threshPct =
-    typeof confidenceThreshold === "number"
-      ? Math.round(confidenceThreshold * 100)
-      : null;
 
   return (
     <section
@@ -141,27 +155,22 @@ export function QuestionBottomSheet({
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="inline-flex items-center gap-1.5 rounded-[var(--radius-lg)] bg-brand px-2 py-0.5 font-mono text-label-s uppercase text-[var(--text-on-brand)]">
-                QUESTION {safeIdx + 1} OF {questions.length}
+                QUESTION {safeIdx + 1}/{questions.length}
               </span>
-              {confPct !== null && threshPct !== null ? (
-                <span className="font-mono text-label-s uppercase tabular-nums text-fg-muted">
-                  CLARITY {confPct}% / {threshPct}%
-                </span>
-              ) : null}
             </div>
 
             <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => setMinimized(true)}
-                className="min-h-9 rounded-[var(--radius-pill)] px-2.5 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-tint hover:text-fg"
+                className="min-h-11 min-w-11 rounded-[var(--radius-pill)] px-3 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-tint hover:text-fg"
               >
                 HIDE
               </button>
               <button
                 type="button"
                 onClick={onDismiss}
-                className="min-h-9 rounded-[var(--radius-pill)] px-2.5 font-mono text-label-s uppercase text-fg-muted hover:bg-bg-tint hover:text-fg"
+                className="min-h-11 min-w-11 rounded-[var(--radius-pill)] px-3 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-tint hover:text-fg"
               >
                 SKIP
               </button>
@@ -237,7 +246,7 @@ export function QuestionBottomSheet({
             </button>
           ) : null}
 
-          <div className="flex min-h-11 flex-1 items-center gap-1.5 rounded-[var(--radius-2xl)] border border-[var(--divider-medium)] bg-bg px-3 py-1 focus-within:border-[var(--divider-strong)]">
+          <div className="flex min-h-11 flex-1 items-center gap-1.5 rounded-[var(--radius-2xl)] border border-[var(--divider-medium)] bg-bg py-0.5 pl-3 pr-0.5 focus-within:border-[var(--divider-strong)]">
             <input
               type="text"
               value={freeText}
@@ -257,7 +266,7 @@ export function QuestionBottomSheet({
               type="button"
               disabled={disabled || !freeText.trim()}
               onClick={() => commitAnswer(freeText)}
-              className="min-h-9 shrink-0 rounded-[var(--radius-pill)] bg-inverse px-3.5 font-mono text-label-s uppercase text-fg-inverse transition-opacity disabled:cursor-not-allowed disabled:opacity-35"
+              className="min-h-11 min-w-11 shrink-0 rounded-[var(--radius-pill)] bg-inverse px-3.5 font-mono text-label-s uppercase text-fg-inverse transition-opacity disabled:cursor-not-allowed disabled:opacity-35"
             >
               {isLast ? "SEND" : "NEXT"}
             </button>

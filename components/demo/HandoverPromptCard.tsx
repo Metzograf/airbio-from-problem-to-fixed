@@ -19,15 +19,14 @@ export function HandoverPromptCard({
   onConfirmHandover,
   onDismiss,
 }: HandoverPromptCardProps) {
-  const confPct = Math.round(prompt.confidence * 100);
-  const threshPct = Math.round(prompt.confidenceThreshold * 100);
-
+  // The model confidence stays internal: guests see a plain question, not a
+  // score. `prompt.confidence` is kept in the type for the team view.
   return (
     <section
       aria-label="Forward to human team"
       className="flex w-full flex-col gap-3.5 rounded-[var(--radius-card)] bg-bg-raised p-5 text-fg"
     >
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex items-center gap-2">
         <span className="inline-flex items-center gap-1.5 rounded-[var(--radius-lg)] bg-brand px-2.5 py-1 font-mono text-label-s uppercase text-[var(--text-on-brand)]">
           <span
             aria-hidden="true"
@@ -36,9 +35,6 @@ export function HandoverPromptCard({
           READY FOR TEAM
         </span>
 
-        <span className="font-mono text-label-s uppercase tabular-nums text-fg-muted">
-          CLARITY {confPct}% · MIN {threshPct}%
-        </span>
       </div>
 
       <div>
@@ -46,8 +42,8 @@ export function HandoverPromptCard({
           Forward this to a team member?
         </h2>
         <p className="mt-1 text-sm leading-5 text-fg-subtle">
-          We gathered enough details to hand your case directly to our local
-          team without repeating any questions.
+          We have the details we need. A team member can take over from here,
+          so you do not need to repeat anything.
         </p>
       </div>
 

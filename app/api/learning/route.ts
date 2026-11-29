@@ -16,6 +16,13 @@ import {
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+/*
+ * Operator-only API for learned memory (merge decision 5). Every request needs
+ * operator authorization. Edits and new notes are stored as "proposed";
+ * `set_status` with "approved" is the explicit approve action, "proposed"
+ * pauses an entry. Nothing here reaches a guest.
+ */
+
 const ActionSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("set_status"),
@@ -33,19 +40,19 @@ const ActionSchema = z.discriminatedUnion("action", [
   }),
   z.object({
     action: z.literal("update_entry"),
-    entryId: z.string().min(1),
-    title: z.string().min(1),
-    summary: z.string().min(1),
+    entryId: z.string().min(1).max(120),
+    title: z.string().min(1).max(160),
+    summary: z.string().min(1).max(1000),
   }),
   z.object({
     action: z.literal("create_rule"),
-    unitName: z.string().min(1),
+    unitName: z.string().min(1).max(120),
     scopeType: z.enum(["unit", "building", "equipment"]),
-    title: z.string().min(1),
-    summary: z.string().min(1),
-    replyEn: z.string().optional(),
+    title: z.string().min(1).max(160),
+    summary: z.string().min(1).max(1000),
+    replyEn: z.string().max(1000).optional(),
     handover: z.boolean().optional(),
-    caseId: z.string().optional(),
+    caseId: z.string().max(120).optional(),
   }),
   z.object({
     action: z.literal("reset_bootstrap"),
@@ -142,8 +149,9 @@ export async function POST(request: Request) {
         }
         break;
       }
-      case "create_rule":
-        createManualLearnedFact({
+      case "create_rule": {
+        // New notes start as "proposed"; set_status "approved" activates them.
+        const created = createManualLearnedFact({
           unitName: data.unitName,
           scopeType: data.scopeType,
           title: data.title,
@@ -152,7 +160,14 @@ export async function POST(request: Request) {
           handover: data.handover,
           caseId: data.caseId,
         });
+        if (!created) {
+          return NextResponse.json(
+            { error: "Unknown unit name or empty note." },
+            { status: 400 }
+          );
+        }
         break;
+      }
       case "reset_bootstrap":
         resetLearningStoreToBootstrap();
         break;

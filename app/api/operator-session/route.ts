@@ -1,9 +1,10 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import {
-  isOperatorSecretConfigured,
+  getOperatorAuthMode,
   issueServerOperatorToken,
   OPERATOR_SESSION_COOKIE,
+  OPERATOR_SESSION_MAX_AGE_S,
   verifyRawOperatorSecret,
 } from "@/lib/operator-auth";
 
@@ -14,7 +15,21 @@ const UnlockSchema = z.object({
   secret: z.string().min(1).max(512),
 });
 
+/**
+ * Exchanges the operator secret for a signed, expiring session token.
+ * - "configured": the secret must match ARBIO_OPERATOR_TOKEN (constant time).
+ * - "dev-open": any non-empty secret unlocks (local demo only, logged).
+ * - "unavailable" (production without ARBIO_OPERATOR_TOKEN): 503, fail closed.
+ */
 export async function POST(request: Request) {
+  const mode = getOperatorAuthMode();
+  if (mode === "unavailable") {
+    return NextResponse.json(
+      { error: "Operator access is not configured on this server." },
+      { status: 503 }
+    );
+  }
+
   let raw: unknown;
   try {
     raw = await request.json();
@@ -33,10 +48,16 @@ export async function POST(request: Request) {
     );
   }
 
-  if (isOperatorSecretConfigured() && !verifyRawOperatorSecret(parsed.data.secret)) {
+  if (mode === "configured" && !verifyRawOperatorSecret(parsed.data.secret)) {
     return NextResponse.json(
       { error: "Invalid operator token." },
       { status: 403 }
+    );
+  }
+
+  if (mode === "dev-open") {
+    console.warn(
+      "[operator-auth] Operator session issued without ARBIO_OPERATOR_TOKEN (development only)."
     );
   }
 
@@ -44,13 +65,14 @@ export async function POST(request: Request) {
   const response = NextResponse.json({
     ok: true,
     operatorToken: sessionToken,
+    expiresInSeconds: OPERATOR_SESSION_MAX_AGE_S,
   });
   response.cookies.set(OPERATOR_SESSION_COOKIE, sessionToken, {
     httpOnly: true,
     sameSite: "strict",
     secure: process.env.NODE_ENV === "production",
     path: "/",
-    maxAge: 60 * 60 * 12,
+    maxAge: OPERATOR_SESSION_MAX_AGE_S,
   });
   return response;
 }

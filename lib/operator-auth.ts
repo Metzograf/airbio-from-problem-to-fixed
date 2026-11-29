@@ -1,7 +1,38 @@
 import crypto from "node:crypto";
 
+/**
+ * Operator (team) authorization for the live `/company` views and the
+ * operator APIs (`/api/live-cases` writes, `/api/learning`,
+ * `/api/live-cases/refine`).
+ *
+ * Modes (see `getOperatorAuthMode`):
+ * - "configured": `ARBIO_OPERATOR_TOKEN` is set. An operator unlocks once via
+ *   `POST /api/operator-session` and then holds a signed session token
+ *   (HttpOnly cookie, also returned for the `x-arbio-operator-token` header).
+ *   The raw secret is also accepted as a bearer token for scripts.
+ * - "dev-open": no secret and NODE_ENV is not "production". Access is open for
+ *   local demos, and the server logs a warning once.
+ * - "unavailable": no secret and NODE_ENV is "production". Fail closed:
+ *   nothing is authorized and the unlock endpoint answers 503.
+ *
+ * Session tokens expire: a token is an HMAC over a 12 hour time window and is
+ * accepted in that window and the next one, so it lives 12 to 24 hours.
+ * `issueServerOperatorToken()` always returns the token of the current window,
+ * so comparing a cookie against it stays valid for code that does that, but
+ * `verifyOperatorSessionToken()` is the preferred check (it also accepts the
+ * previous window). All comparisons are constant time.
+ */
+
 const GLOBAL_OPERATOR_SECRET_KEY = "__arbioOperatorBootSecret__";
+const GLOBAL_DEV_WARNING_KEY = "__arbioOperatorDevWarned__";
 export const OPERATOR_SESSION_COOKIE = "arbio_operator_session";
+
+/** Length of one session window. A token is valid in its window and the next. */
+export const OPERATOR_SESSION_WINDOW_MS = 12 * 60 * 60 * 1000;
+/** Cookie lifetime in seconds (one window). */
+export const OPERATOR_SESSION_MAX_AGE_S = OPERATOR_SESSION_WINDOW_MS / 1000;
+
+export type OperatorAuthMode = "configured" | "dev-open" | "unavailable";
 
 function getBootSecret(): string {
   const g = globalThis as Record<string, unknown>;
@@ -19,21 +50,47 @@ function getConfiguredOperatorSecret(): string {
   return raw;
 }
 
+function isProduction(): boolean {
+  return process.env.NODE_ENV === "production";
+}
+
 export function isOperatorSecretConfigured(): boolean {
   return getConfiguredOperatorSecret().length > 0;
 }
 
-/**
- * Mints the server-signed operator session token for SSR `/company` pages
- * or verified `/api/operator-session` unlocks.
- */
-export function issueServerOperatorToken(): string {
-  const secret = getBootSecret();
-  const scope = getConfiguredOperatorSecret() || "arbio-local-operator-session";
+export function getOperatorAuthMode(): OperatorAuthMode {
+  if (isOperatorSecretConfigured()) return "configured";
+  return isProduction() ? "unavailable" : "dev-open";
+}
+
+function warnDevOpenOnce(): void {
+  const g = globalThis as Record<string, unknown>;
+  if (g[GLOBAL_DEV_WARNING_KEY]) return;
+  g[GLOBAL_DEV_WARNING_KEY] = true;
+  console.warn(
+    "[operator-auth] ARBIO_OPERATOR_TOKEN is not set. Operator access is open because NODE_ENV is not production. Set ARBIO_OPERATOR_TOKEN before deploying; production fails closed without it."
+  );
+}
+
+function windowIndex(nowMs: number): number {
+  return Math.floor(nowMs / OPERATOR_SESSION_WINDOW_MS);
+}
+
+function signWindow(index: number): string {
+  const key = getConfiguredOperatorSecret() || getBootSecret();
   return crypto
-    .createHmac("sha256", secret)
-    .update(`operator:${scope}`)
+    .createHmac("sha256", key)
+    .update(`arbio-operator-session-v2:${index}`)
     .digest("hex");
+}
+
+/**
+ * Mints the server-signed operator session token for the current window.
+ * Hand it to a client only when the caller is already authorized (dev-open,
+ * or after a verified unlock); never in "unavailable" mode.
+ */
+export function issueServerOperatorToken(nowMs: number = Date.now()): string {
+  return signWindow(windowIndex(nowMs));
 }
 
 export function constantTimeMatches(a: string, b: string): boolean {
@@ -41,6 +98,22 @@ export function constantTimeMatches(a: string, b: string): boolean {
   const digestA = crypto.createHash("sha256").update(a).digest();
   const digestB = crypto.createHash("sha256").update(b).digest();
   return crypto.timingSafeEqual(digestA, digestB);
+}
+
+/**
+ * True when `token` is a session token of the current or the previous window.
+ * Always false in "unavailable" mode.
+ */
+export function verifyOperatorSessionToken(
+  token: string,
+  nowMs: number = Date.now()
+): boolean {
+  if (!token || getOperatorAuthMode() === "unavailable") return false;
+  const current = windowIndex(nowMs);
+  // Evaluate both on purpose so timing does not reveal which window matched.
+  const matchesCurrent = constantTimeMatches(token, signWindow(current));
+  const matchesPrevious = constantTimeMatches(token, signWindow(current - 1));
+  return matchesCurrent || matchesPrevious;
 }
 
 export function verifyRawOperatorSecret(candidate: string): boolean {
@@ -54,21 +127,27 @@ function readCookieValue(cookieHeader: string | null, name: string): string {
   for (const part of cookieHeader.split(";")) {
     const [k, ...rest] = part.trim().split("=");
     if (k === name) {
-      return decodeURIComponent(rest.join("=").trim());
+      try {
+        return decodeURIComponent(rest.join("=").trim());
+      } catch {
+        return "";
+      }
     }
   }
   return "";
 }
 
 /**
- * Verifies operator requests using constant-time digest comparison against either
- * the server-minted HMAC session token (via `x-arbio-operator-token` or HttpOnly cookie)
- * or an explicitly configured `ARBIO_OPERATOR_TOKEN` bearer/header secret.
+ * Verifies operator requests with constant-time comparison against the
+ * server-signed session token (via `x-arbio-operator-token`, bearer header or
+ * the HttpOnly cookie) or the configured `ARBIO_OPERATOR_TOKEN` itself.
  * Static headers alone (`x-arbio-operator: 1`) never grant access.
+ * Production without `ARBIO_OPERATOR_TOKEN` always answers false.
  */
 export function isAuthorizedOperatorRequest(request: Request): boolean {
-  const expectedSessionToken = issueServerOperatorToken();
-  const configuredSecret = getConfiguredOperatorSecret();
+  const mode = getOperatorAuthMode();
+  if (mode === "unavailable") return false;
+  if (mode === "dev-open") warnDevOpenOnce();
 
   const headerToken =
     request.headers.get("x-arbio-operator-token")?.trim() ||
@@ -79,19 +158,15 @@ export function isAuthorizedOperatorRequest(request: Request): boolean {
     "";
 
   if (headerToken) {
-    if (constantTimeMatches(headerToken, expectedSessionToken)) {
-      return true;
-    }
-    if (configuredSecret && constantTimeMatches(headerToken, configuredSecret)) {
-      return true;
-    }
+    if (verifyOperatorSessionToken(headerToken)) return true;
+    if (verifyRawOperatorSecret(headerToken)) return true;
   }
 
   const cookieToken = readCookieValue(
     request.headers.get("cookie"),
     OPERATOR_SESSION_COOKIE
   );
-  if (cookieToken && constantTimeMatches(cookieToken, expectedSessionToken)) {
+  if (cookieToken && verifyOperatorSessionToken(cookieToken)) {
     return true;
   }
 

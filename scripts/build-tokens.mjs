@@ -9,17 +9,31 @@ const designPath = path.join(rootDir, "DESIGN.md");
 const outputPath = path.join(rootDir, "app", "tokens.generated.css");
 
 function extractCssFromDesign(markdown) {
-  // Locate the "## 8. Code" section
-  const sectionMatch = markdown.match(/^##\s+8\.\s+Code[^\n]*\n([\s\S]*?)(?=^##\s+\d+\.|\Z)/m);
-  if (!sectionMatch) {
-    // Fallback: slice from "## 8. Code" to EOF
-    const idx = markdown.search(/^##\s+8\.\s+Code/m);
-    if (idx === -1) {
-      throw new Error('Could not find "## 8. Code" section in DESIGN.md');
-    }
-    return extractBlocks(markdown.slice(idx));
+  // Take everything after the "## 8. Code" heading up to the next top-level
+  // ("## ") heading or end of file. JavaScript regex has no end-of-input
+  // anchor like `\Z`, so the section is sliced by scanning lines instead.
+  // Lines inside fenced code blocks are skipped so a "## " inside a fence
+  // cannot end the section early.
+  const lines = markdown.split("\n");
+  const start = lines.findIndex((line) => /^##\s+8\.\s+Code\b/.test(line));
+  if (start === -1) {
+    throw new Error('Could not find "## 8. Code" section in DESIGN.md');
   }
-  return extractBlocks(sectionMatch[1]);
+
+  let end = lines.length;
+  let inFence = false;
+  for (let i = start + 1; i < lines.length; i++) {
+    if (/^\s*```/.test(lines[i])) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence && /^##\s/.test(lines[i])) {
+      end = i;
+      break;
+    }
+  }
+
+  return extractBlocks(lines.slice(start + 1, end).join("\n"));
 }
 
 function extractBlocks(sectionText) {
