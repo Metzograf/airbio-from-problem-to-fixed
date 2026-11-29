@@ -32,7 +32,11 @@ export async function GET(request: Request) {
     ? Math.max(1, Math.min(90, Math.round(rawDays)))
     : 7;
 
-  const fqTable = `${config.database}.${config.table}`;
+  const queryParams = {
+    db: config.database,
+    table: config.table,
+    days,
+  };
 
   const [overviewRes, inputModesRes, frictionRes, wizardRes] = await Promise.all([
     queryClickHouse<{
@@ -56,9 +60,9 @@ export async function GET(request: Request) {
         countIf(event_name = 'chat_turn_processed' AND safety = 1) AS safety_turns,
         countIf(event_name = 'chat_resolution_confirmed') AS resolution_confirmed,
         countIf(event_name = 'chat_resolution_not_yet') AS resolution_not_yet
-      FROM ${fqTable}
-      WHERE event_time >= now() - INTERVAL ${days} DAY`,
-      { config }
+      FROM {db:Identifier}.{table:Identifier}
+      WHERE event_time >= now() - INTERVAL {days:UInt16} DAY`,
+      { config, queryParams }
     ),
     queryClickHouse<{
       input_method: string;
@@ -67,12 +71,12 @@ export async function GET(request: Request) {
       `SELECT
         input_method,
         count() AS events
-      FROM ${fqTable}
-      WHERE event_time >= now() - INTERVAL ${days} DAY
+      FROM {db:Identifier}.{table:Identifier}
+      WHERE event_time >= now() - INTERVAL {days:UInt16} DAY
         AND event_name = 'chat_message_sent'
       GROUP BY input_method
       ORDER BY events DESC`,
-      { config }
+      { config, queryParams }
     ),
     queryClickHouse<{
       event_name: string;
@@ -83,8 +87,8 @@ export async function GET(request: Request) {
         event_name,
         error_code,
         count() AS events
-      FROM ${fqTable}
-      WHERE event_time >= now() - INTERVAL ${days} DAY
+      FROM {db:Identifier}.{table:Identifier}
+      WHERE event_time >= now() - INTERVAL {days:UInt16} DAY
         AND event_name IN (
           'chat_message_failed',
           'chat_message_retried',
@@ -100,7 +104,7 @@ export async function GET(request: Request) {
       GROUP BY event_name, error_code
       ORDER BY events DESC
       LIMIT 30`,
-      { config }
+      { config, queryParams }
     ),
     queryClickHouse<{
       wizard_id: string;
@@ -115,13 +119,13 @@ export async function GET(request: Request) {
         countIf(event_name = 'chat_wizard_option_selected') AS selected,
         countIf(event_name = 'chat_wizard_back_clicked') AS back_clicks,
         countIf(event_name = 'chat_wizard_skipped') AS skipped
-      FROM ${fqTable}
-      WHERE event_time >= now() - INTERVAL ${days} DAY
+      FROM {db:Identifier}.{table:Identifier}
+      WHERE event_time >= now() - INTERVAL {days:UInt16} DAY
         AND wizard_id != ''
       GROUP BY wizard_id
       ORDER BY shown DESC
       LIMIT 20`,
-      { config }
+      { config, queryParams }
     ),
   ]);
 

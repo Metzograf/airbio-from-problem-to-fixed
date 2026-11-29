@@ -138,15 +138,24 @@ test("insertClickHouseRows formats JSONEachRow payload and handles HTTP failures
   assert.equal(parsedUrl.searchParams.get("database"), "default");
   assert.equal(parsedUrl.searchParams.get("async_insert"), "1");
   assert.equal(parsedUrl.searchParams.get("wait_for_async_insert"), "0");
+  assert.equal(parsedUrl.searchParams.get("param_db"), "default");
+  assert.equal(parsedUrl.searchParams.get("param_table"), "chat_usability_events");
   assert.equal(
     parsedUrl.searchParams.get("query"),
-    "INSERT INTO default.chat_usability_events FORMAT JSONEachRow"
+    "INSERT INTO {db:Identifier}.{table:Identifier} FORMAT JSONEachRow"
   );
   assert.equal(capturedInit.headers["X-ClickHouse-User"], "default");
   assert.equal(capturedInit.headers["X-ClickHouse-Key"], "pw");
   const lines = String(capturedInit.body).trim().split("\n");
   assert.equal(lines.length, 2);
   assert.equal(JSON.parse(lines[0]).event_name, "chat_message_sent");
+
+  const invalidDbRes = await ch.insertClickHouseRows(
+    [{ event_name: "chat_message_sent" }],
+    { config: { ...config, database: "bad;db" }, fetchImpl: mockFetch }
+  );
+  assert.equal(invalidDbRes.ok, false);
+  assert.equal(invalidDbRes.error, "INVALID_TABLE_NAME");
 
   const failRes = await ch.insertClickHouseRows(
     [{ event_name: "chat_message_sent" }],
@@ -179,8 +188,9 @@ test("queryClickHouse sends readonly JSON query and returns rows", async () => {
 
   let capturedUrl = "";
   let capturedBody = "";
-  const res = await ch.queryClickHouse("SELECT count() AS c FROM chat_usability_events;", {
+  const res = await ch.queryClickHouse("SELECT count() AS c FROM {table:Identifier};", {
     config,
+    queryParams: { table: "chat_usability_events" },
     fetchImpl: async (url, init) => {
       capturedUrl = String(url);
       capturedBody = String(init.body);
@@ -193,8 +203,11 @@ test("queryClickHouse sends readonly JSON query and returns rows", async () => {
 
   assert.equal(res.ok, true);
   assert.deepEqual(res.rows, [{ c: "42" }]);
-  assert.equal(new URL(capturedUrl).searchParams.get("readonly"), "1");
-  assert.match(capturedBody, /FORMAT JSON$/);
+  const queryUrl = new URL(capturedUrl);
+  assert.equal(queryUrl.searchParams.get("readonly"), "1");
+  assert.equal(queryUrl.searchParams.get("default_format"), "JSON");
+  assert.equal(queryUrl.searchParams.get("param_table"), "chat_usability_events");
+  assert.equal(capturedBody, "SELECT count() AS c FROM {table:Identifier}");
 });
 
 test("buildChatEventsTableDdl generates MergeTree DDL and rejects unsafe identifiers", async () => {
