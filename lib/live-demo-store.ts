@@ -140,6 +140,18 @@ export interface LivePendingGuestDraft {
   createdAt: string;
   /** Set for an event draft whose event established the cause (provider outage, building notice). */
   establishesCause?: boolean;
+  /** The draft withdraws a time the guest was told (lib/guest-safe-draft RETRACTION). */
+  retractsWindow?: boolean;
+  /**
+   * Who wrote the guest wording: "model" (lib/guest-draft-writer, checked)
+   * or "rules" (lib/guest-safe-draft). Either way it is a draft that Guest
+   * Communication can edit before approving.
+   */
+  draftSource?: "model" | "rules";
+  /** The rule-based draft, kept when the model wording replaced it. */
+  ruleDraft?: string;
+  /** Operator-only: why the model wording was not used. */
+  draftNote?: string;
 }
 
 export interface LiveCaseState {
@@ -429,15 +441,32 @@ function guestOnlyText(messages: LiveChatMessage[], extra = ""): string {
 function classifySeverity(text: string): CaseSeverity {
   if (detectSafetySignal(text)) return "urgent";
   const lower = text.toLowerCase();
+  // Guest stands at the door and cannot get in (HOW_WE_WORK 6): urgent.
   if (
-    /(\bf\.?\s?2[89]\b|no heating|keine heizung|bed ?bugs?|bettwanze|asthma|mould|mold|schimmel|\bchild\b|\bkind\b|\bson\b|\bsohn\b|\bbaby\b|15 degrees|15 grad)/i.test(
+    /(locked out|can'?t get in|cannot get in|keypad|blinks red|blinkt rot|code (?:does ?n[o']t|doesn't|geht nicht|funktioniert nicht)|(?:stehe|stehen) vor der t[üu]r|kommen? nicht (?:rein|in die wohnung)|porte ne s'ouvre pas|no podemos entrar)/i.test(
       lower
     )
   ) {
     return "urgent";
   }
   if (
-    /(\bwifi\b|wi-fi|\bwlan\b|internet|cold shower|\bkalt\b|hot water|warmwasser|not clean|dirty|nicht sauber|dreckig|smoke detector|rauchmelder|piept|broken|defekt|heizung|heating)/i.test(
+    /(\bf\.?\s?2[89]\b|no heating|keine heizung|bed ?bugs?|bettwanze|asthma|mould|mold|schimmel|15 degrees|15 grad)/i.test(
+      lower
+    )
+  ) {
+    return "urgent";
+  }
+  // A child is a reason for urgency only together with cold, illness or
+  // injury ("the flat is cold and we have a baby"); a request for a baby cot
+  // is a normal stay request (HOW_WE_WORK 5).
+  if (
+    /(\bchild\b|\bkind\b|\bson\b|\bsohn\b|\bbaby\b)/i.test(lower) &&
+    /(\bcold\b|\bkalt\b|freez\w*|heating|heizung|\bsick\b|\bill\b|krank|fever|fieber|hurt|verletzt|no water|kein wasser)/i.test(lower)
+  ) {
+    return "urgent";
+  }
+  if (
+    /(\bwifi\b|wi-fi|\bwlan\b|internet|cold shower|\bkalt\b|hot water|warmwasser|not clean|dirty|nicht sauber|dreckig|smoke detector|rauchmelder|piept|broken|defekt|heizung|heating|leak\w*|dripping|tropft|eau chaude|chauffage|agua caliente|acqua calda|beds? (?:are |is )?not made|not made up|other guests|previous guests?|not cleaned|air ?con\w*|klimaanlage)/i.test(
       lower
     )
   ) {
@@ -525,6 +554,41 @@ function stampTicketDueTimes(
           ? new Date(baseMs + t.dueOffsetMin * 60_000).toISOString()
           : t.dueAt,
   }));
+}
+
+/**
+ * Minutes until a ticket is due, for tickets whose plan gives only a label.
+ * Without a due time a silent team never shows up as overdue in NEEDS
+ * ATTENTION (lib/case-attention.ts). Sources:
+ * - The label itself: "AT ONCE" / "WITHIN 5 MIN" (HOW_WE_WORK 11.1, 11.3),
+ *   "FEW MINUTES" (11.2), "WITHIN 2 H" / "WITHIN n MIN|H".
+ * - Otherwise HOW_WE_WORK Rules, "How fast": urgent at once (5 min, the same
+ *   limit case-attention uses for a first answer), high within 2 hours,
+ *   medium the same working day (here 6 hours), low within 24 hours. A later
+ *   step ("THEN") gets twice the time of a first step.
+ * Conditional steps ("IF ...", "AFTER FIX ...") and internal follow-ups get
+ * no due time: they may never be needed.
+ */
+const HOW_FAST_MIN: Record<CaseSeverity, number> = {
+  urgent: 5,
+  high: 120,
+  medium: 6 * 60,
+  low: 24 * 60,
+  unclear: 120,
+};
+
+export function dueOffsetForTicket(t: ParallelTicket, severity: CaseSeverity): number | undefined {
+  if (typeof t.dueOffsetMin === "number") return t.dueOffsetMin;
+  const label = (t.dueLabel ?? "").toUpperCase().trim();
+  if (/^(IF\b|AFTER\b)|AFTER FIX/.test(label)) return undefined;
+  if (t.track === "internal" || t.internalOnly) return undefined;
+  if (/AT ONCE|IMMEDIATELY|NOW\b/.test(label)) return 5;
+  if (/FEW MINUTES/.test(label)) return 10;
+  const within = /WITHIN\s+(\d+)\s*(MIN|H)/.exec(label);
+  if (within) return Number(within[1]) * (within[2] === "H" ? 60 : 1);
+  if (/SAME DAY/.test(label)) return HOW_FAST_MIN.medium;
+  const base = HOW_FAST_MIN[severity] ?? HOW_FAST_MIN.unclear;
+  return /THEN/.test(label) ? base * 2 : base;
 }
 
 /** Internal and comms tickets are never guest-visible, whatever the flag says. */
@@ -672,7 +736,8 @@ export function toGuestSafeLiveCase(liveCase: LiveCaseState | null): GuestSafeLi
       id: m.id,
       text: m.text,
       timestamp: m.timestamp,
-      author: m.author,
+      // Guests see the first name only ("Lena"), as in the chat UI.
+      author: m.author ? m.author.trim().split(/\s+/)[0] : m.author,
     })),
     updatedAt: liveCase.updatedAt,
   };
@@ -775,11 +840,12 @@ function heatingTypeOfUnit(unitId: string | undefined): HeatingType | null {
  * and nothing is written per case. The model plan (lib/live-plan.ts) can
  * replace this plan before dispatch.
  */
-function blueprintFor(
+/** Single-concern plan: a playbook, else the HOW_WE_WORK section that fits. */
+function singleBlueprintFor(
   existing: Pick<LiveCaseState, "guestFirstName" | "unitName"> &
     Partial<Pick<LiveCaseState, "unitId" | "cityName">>,
   guestText: string
-): PatternBlueprint {
+): PatternBlueprint & { concernKey: string | null } {
   const blueprint = createPatternBlueprint(
     "LIVE",
     guestText.slice(0, 80),
@@ -788,20 +854,131 @@ function blueprintFor(
     existing.unitName,
     { heatingType: heatingTypeOfUnit(existing.unitId) }
   );
-  if (blueprint.patternId !== "general_triage") return blueprint;
+  if (blueprint.patternId !== "general_triage") {
+    return { ...blueprint, concernKey: blueprint.patternId };
+  }
   const section = matchPlanSection(guestText);
-  if (!section) return blueprint;
+  if (!section) return { ...blueprint, concernKey: null };
   const hhmm = nowHHMM();
+  const city = existing.cityName ?? cityForUnit(existing.unitName);
+  const offDuty = new Set<ArbioTeam>(
+    (["Guest Experience", "Central Ops"] as ArbioTeam[]).filter(
+      (team) => !ownerForTeamAt(team, city, hhmm).onShift
+    )
+  );
   const plan = buildSectionPlan(
     section,
-    (team) => ownerForTeamAt(team, existing.cityName ?? cityForUnit(existing.unitName), hhmm).owner
+    (team) => ownerForTeamAt(team, city, hhmm).owner,
+    // Central Ops off shift is carried by the roster (withShiftOwners); only
+    // Guest Experience is handed to Guest Communication here.
+    new Set([...offDuty].filter((t) => t === "Guest Experience"))
   );
-  if (plan.tickets.length === 0) return blueprint;
+  if (plan.tickets.length === 0) return { ...blueprint, concernKey: null };
   return {
     ...blueprint,
     patternLabel: plan.title,
     initialTickets: plan.tickets,
     operatorSummary: plan.summary,
+    concernKey: `section-${section.id}`,
+  };
+}
+
+/**
+ * Parts of a guest message that may each be a request of their own
+ * ("the heating is cold and the wifi keeps dropping", "... Also, can I check
+ * out at 13:00?"). Only used to find further requests; the full text still
+ * decides the main plan.
+ */
+function concernFragments(guestText: string): string[] {
+  return guestText
+    .split(/(?<=[.!?])\s+|\s+(?:and also|and|also|plus|außerdem|und auch|und|et aussi|et|y también|y)\s+|,\s*(?:also|and|außerdem)\s+/i)
+    .map((f) => f.trim())
+    .filter((f) => f.length >= 8);
+}
+
+const SEVERITY_ORDER = { urgent: 0, high: 1, medium: 2, low: 3 } as const;
+
+/**
+ * Rule-based plan for a live case. The playbook comes from the guest text
+ * and the unit's own data (heating type). When no specific playbook fits,
+ * the tickets come from the steps of the HOW_WE_WORK section that fits the
+ * request (lib/section-plan.ts), so every section is planned by its rules
+ * and nothing is written per case. The model plan (lib/live-plan.ts) can
+ * replace this plan before dispatch.
+ *
+ * One message can hold several requests. Each part of the message that
+ * fits another playbook or section adds that plan's tickets (marked
+ * "Further request"), so no team is left out because the guest wrote two
+ * things at once. The most severe request leads the guest card. In a safety
+ * emergency the other requests become one internal follow-up ticket.
+ */
+function blueprintFor(
+  existing: Pick<LiveCaseState, "guestFirstName" | "unitName"> &
+    Partial<Pick<LiveCaseState, "unitId" | "cityName">>,
+  guestText: string
+): PatternBlueprint {
+  const whole = singleBlueprintFor(existing, guestText);
+  const parts = concernFragments(guestText)
+    .map((f) => ({ text: f, plan: singleBlueprintFor(existing, f) }))
+    .filter((p) => p.plan.concernKey !== null);
+  const byKey = new Map<string, { text: string; plan: ReturnType<typeof singleBlueprintFor> }>();
+  if (whole.concernKey) byKey.set(whole.concernKey, { text: guestText, plan: whole });
+  for (const p of parts) if (!byKey.has(p.plan.concernKey as string)) byKey.set(p.plan.concernKey as string, p);
+  if (byKey.size <= 1) {
+    const { concernKey: _k, ...rest } = whole.concernKey || parts.length === 0 ? whole : parts[0].plan;
+    return rest;
+  }
+
+  const concerns = [...byKey.values()].sort(
+    (a, b) => SEVERITY_ORDER[a.plan.severity] - SEVERITY_ORDER[b.plan.severity]
+  );
+  const [lead, ...others] = concerns;
+  const { concernKey: _lead, ...leadPlan } = lead.plan;
+
+  if (leadPlan.patternId === "safety_emergency") {
+    const labels = others.map((o) => o.plan.patternLabel).join("; ");
+    return {
+      ...leadPlan,
+      initialTickets: [
+        ...leadPlan.initialTickets,
+        {
+          id: "tkt-further-requests",
+          track: "internal",
+          team: "Guest Communication",
+          owner: leadPlan.initialTickets.find((t) => t.team === "Guest Communication")?.owner ?? "",
+          title: `Further request in the same message: ${labels}`,
+          detail: `The guest also wrote: "${others.map((o) => o.text).join(" / ").slice(0, 300)}". Pick this up once the emergency is contained (HOW_WE_WORK 11.1: safety first).`,
+          status: "queued",
+          dueLabel: "AFTER SAFETY",
+          rule: "HOW_WE_WORK 11.1",
+          guestMilestoneEffect: "Internal step (hidden from guest)",
+          internalOnly: true,
+          guestVisible: false,
+        },
+      ],
+    };
+  }
+
+  const extraTickets: ParallelTicket[] = [];
+  others.forEach((o, i) => {
+    for (const t of o.plan.initialTickets) {
+      extraTickets.push({
+        ...t,
+        id: `c${i + 2}-${t.id}`,
+        title: `Further request (${o.plan.patternLabel}): ${t.title}`,
+        status: t.status === "done" ? t.status : "queued",
+        internalNote: [`Further request in the same message: "${o.text.slice(0, 160)}".`, t.internalNote]
+          .filter(Boolean)
+          .join(" "),
+      });
+    }
+  });
+  return {
+    ...leadPlan,
+    initialTickets: [...leadPlan.initialTickets, ...extraTickets],
+    operatorSummary: `${leadPlan.operatorSummary ?? leadPlan.patternLabel}. Further request${others.length > 1 ? "s" : ""}: ${others
+      .map((o) => o.plan.patternLabel)
+      .join("; ")}.`,
   };
 }
 
@@ -1420,14 +1597,19 @@ export function approveLiveDispatch(caseKey: string): LiveCaseState | null {
         t.team === "Guest Experience" ||
         /AFTER FIX/i.test(t.dueLabel) ||
         (t.track === "internal" && t.status === "queued" && /compensat/i.test(t.title));
-      const shouldStartNow = t.status === "queued" && !gatedOnFix;
+      // "If that fails ...", "If there is still no way in ...": only when needed.
+      const conditional = /^IF\b/i.test(t.dueLabel ?? "");
+      const shouldStartNow = t.status === "queued" && !gatedOnFix && !conditional;
       return {
         ...t,
         status: shouldStartNow ? ("in_progress" as const) : t.status,
-        dueAt:
-          typeof t.dueOffsetMin === "number"
-            ? new Date(nowMs + t.dueOffsetMin * 60_000).toISOString()
-            : t.dueAt,
+        dueOffsetMin: dueOffsetForTicket(t, existing.severity),
+        dueAt: (() => {
+          const offset = dueOffsetForTicket(t, existing.severity);
+          return typeof offset === "number"
+            ? new Date(nowMs + offset * 60_000).toISOString()
+            : t.dueAt;
+        })(),
         adaptedReason: shouldStartNow
           ? `Approved & dispatched by Guest Communication (${time})`
           : t.adaptedReason,
@@ -1493,12 +1675,18 @@ export function submitLiveDepartmentReply(
     department: ticket.team,
     author: ticket.owner,
     authorTeam: ticket.team,
-    internalReply: `${internalReply}${timeGuard.hint}`,
+    internalReply: `${internalReply}${timeGuard.hint}${
+      formatted.retractsWindow
+        ? ` The guest was told ${ticket.windowLabel}. This draft withdraws that time; send it before anything else.`
+        : ""
+    }`,
     guestMessageDraft: draft,
     targetStep,
     targetTimeWindow,
     learnedEntryId: distilled && distilled.status === "proposed" ? distilled.id : undefined,
     createdAt: time,
+    draftSource: "rules",
+    ...(formatted.retractsWindow ? { retractsWindow: true } : {}),
   };
 
   return saveCase({
@@ -1513,6 +1701,56 @@ export function submitLiveDepartmentReply(
         : t
     ),
     pendingGuestUpdates: [newDraft, ...existing.pendingGuestUpdates],
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+/**
+ * Replaces the wording of a pending draft with the checked model wording
+ * (lib/guest-draft-writer). The rule draft is kept so Guest Communication can
+ * switch back; the time guard runs again on the new text.
+ */
+export function applyModelGuestDraft(
+  caseKey: string,
+  draftId: string,
+  text: string
+): LiveCaseState | null {
+  const existing = findCase(caseKey);
+  if (!existing) return null;
+  const draft = existing.pendingGuestUpdates.find((d) => d.id === draftId);
+  if (!draft || !text.trim()) return existing;
+  const guarded = guardDraftTimes(text.trim(), draft.targetTimeWindow, nowHHMM());
+  return saveCase({
+    ...existing,
+    pendingGuestUpdates: existing.pendingGuestUpdates.map((d) =>
+      d.id === draftId
+        ? {
+            ...d,
+            guestMessageDraft: guarded.draft,
+            ruleDraft: d.guestMessageDraft,
+            draftSource: "model" as const,
+            draftNote: undefined,
+          }
+        : d
+    ),
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+/** Keeps the rule draft and records why (operator-only note). */
+export function noteRuleGuestDraft(
+  caseKey: string,
+  draftId: string,
+  reason: string
+): LiveCaseState | null {
+  const existing = findCase(caseKey);
+  if (!existing) return null;
+  if (!existing.pendingGuestUpdates.some((d) => d.id === draftId)) return existing;
+  return saveCase({
+    ...existing,
+    pendingGuestUpdates: existing.pendingGuestUpdates.map((d) =>
+      d.id === draftId ? { ...d, draftSource: "rules" as const, draftNote: reason } : d
+    ),
     updatedAt: new Date().toISOString(),
   });
 }
@@ -1601,8 +1839,11 @@ export function approveLiveGuestDraft(
         ? {
             ...t,
             status: ticketDone ? ("done" as const) : t.status === "done" ? t.status : ("in_progress" as const),
-            windowLabel: windowLabel ?? t.windowLabel,
-            adaptedReason: `Guest update approved & sent (${time})`,
+            // A withdrawn visit leaves no confirmed time behind.
+            windowLabel: draft.retractsWindow ? undefined : (windowLabel ?? t.windowLabel),
+            adaptedReason: draft.retractsWindow
+              ? `Time ${t.windowLabel ?? ""} withdrawn and the guest told (${time})`.replace("  ", " ")
+              : `Guest update approved & sent (${time})`,
           }
         : t
     ),

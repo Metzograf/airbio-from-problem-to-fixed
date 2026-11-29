@@ -5,6 +5,9 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import {
   addLiveTicket,
+  applyModelGuestDraft,
+  noteRuleGuestDraft,
+  nowHHMM,
   applyLiveOperationalEvent,
   approveLiveDispatch,
   approveLiveGuestDraft,
@@ -29,6 +32,8 @@ import {
 } from "@/lib/live-demo-store";
 import { findDataBackedEvent, listDataBackedEvents } from "@/lib/case-replanner";
 import { isAuthorizedOperatorRequest } from "@/lib/operator-auth";
+import { writeGuestDraft } from "@/lib/guest-draft-writer";
+import { detectReplyLanguage } from "@/lib/demo-wizards";
 
 /*
  * Live demo case API, one in-memory case per guest session (no persistence;
@@ -340,12 +345,39 @@ export async function POST(request: Request) {
         );
       case "approve_dispatch":
         return NextResponse.json(operatorPayload(approveLiveDispatch(target)));
-      case "department_reply":
-        return NextResponse.json(
-          operatorPayload(
-            submitLiveDepartmentReply(target, data.ticketId, data.internalReply)
-          )
+      case "department_reply": {
+        const before = getLiveCaseBySessionId(target);
+        const ticket = before?.tickets.find((t) => t.id === data.ticketId);
+        const told = ticket?.windowLabel;
+        const afterReply = submitLiveDepartmentReply(target, data.ticketId, data.internalReply);
+        const draft = afterReply?.pendingGuestUpdates.find(
+          (d) => d.ticketId === data.ticketId && !before?.pendingGuestUpdates.some((p) => p.id === d.id)
         );
+        // Internal tickets (compensation, owner) keep the neutral rule line:
+        // their content must not be worded for the guest.
+        const internal = !ticket || ticket.track === "internal" || ticket.internalOnly;
+        if (afterReply && draft && ticket && !internal) {
+          const guestText = afterReply.messages
+            .filter((m) => m.role === "user")
+            .map((m) => m.text)
+            .join(" ");
+          const result = await writeGuestDraft({
+            internalReply: data.internalReply,
+            team: ticket.team,
+            ticketLabel: ticket.guestText ?? ticket.guestMilestoneEffect ?? ticket.title,
+            guestRequest: guestText.slice(-400),
+            guestFirstName: afterReply.guestFirstName,
+            language: detectReplyLanguage(guestText),
+            toldWindow: told,
+            nowHHMM: nowHHMM(),
+          });
+          const updated = result.ok
+            ? applyModelGuestDraft(target, draft.id, result.draft)
+            : noteRuleGuestDraft(target, draft.id, result.reason);
+          return NextResponse.json(operatorPayload(updated));
+        }
+        return NextResponse.json(operatorPayload(afterReply));
+      }
       case "approve_draft": {
         // Dispatch before send: the guest hears about a step only once the
         // plan is approved. A first message without the plan (HOW_WE_WORK

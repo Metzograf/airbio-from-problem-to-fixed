@@ -995,7 +995,10 @@ function redactSecrets(raw: string): string {
     .replace(
       /\b(password|passwort|kennwort|pin|code|wlan-?key)\b(\s*(?:is|ist|:|=)?\s*)(?=[^\s,.;]*\d)[^\s,.;]+/gi,
       "$1$2[removed]"
-    );
+    )
+    // A person named with a title ("Herr Novak", "Mrs Smith"): the note is
+    // about the place, not about people who are not in data/.
+    .replace(/(?<![\p{L}])(Herr|Frau|Hr\.|Fr\.|Mr\.?|Mrs\.?|Ms\.?)\s+\p{Lu}[\p{L}-]+/gu, "$1 [name removed]");
 }
 
 /**
@@ -1380,6 +1383,9 @@ export function learnFromOperationalUpdate(params: {
   const reply = (params.approvedGuestReply ?? "").trim();
   const combined = `${note} ${reply}`.trim();
   if (combined.length < 12) return null;
+  // "???", "ok", a thumbs up: nothing to learn from the team's own words.
+  const noteWords = note.split(/\s+/).filter((w) => /\p{L}{2,}/u.test(w));
+  if (note.replace(/[^\p{L}]/gu, "").length < 10 || noteWords.length < 3) return null;
 
   const hierarchy = resolveUnitStrict({ unitName: params.unitName });
   if (!hierarchy) return null;

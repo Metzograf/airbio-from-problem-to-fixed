@@ -49,6 +49,37 @@ export interface GuestSafeDraft {
   draft: string;
   targetStep: number;
   targetTimeWindow?: string;
+  /**
+   * The reply cancels or moves a time the guest was already told. On approval
+   * the store clears that time from the ticket and the guest card, so a
+   * withdrawn visit never stays on screen as confirmed.
+   */
+  retractsWindow?: boolean;
+}
+
+/**
+ * Cancelled, moved or "not before" wording. Checked only when the ticket
+ * already carries a confirmed time for the guest (`windowLabel`).
+ */
+const RETRACTION_REGEX =
+  /\b(cancel\w*|call(?:ed)? off|postpon\w*|reschedul\w*|moved?|not before|can(?:no|')t come|won't come|no longer|abgesagt|absagen|storniert|verschoben|verschieben|nicht vor|kommt nicht|kann nicht kommen|fällt aus|entfällt)\b/i;
+
+/** "Today 16:00" -> "today at 16:00"; anything else as written, lower-cased day. */
+function windowPhrase(label: string): string {
+  const m = /^(Today|Tomorrow|Mon|Tue|Wed|Thu|Fri|Sat|Sun) ([0-2]\d:[0-5]\d)$/.exec(label.trim());
+  if (!m) return label.trim();
+  const days: Record<string, string> = {
+    Today: "today",
+    Tomorrow: "tomorrow",
+    Mon: "on Monday",
+    Tue: "on Tuesday",
+    Wed: "on Wednesday",
+    Thu: "on Thursday",
+    Fri: "on Friday",
+    Sat: "on Saturday",
+    Sun: "on Sunday",
+  };
+  return `${days[m[1]]} at ${m[2]}`;
 }
 
 /** Only HH:MM with a colon, so dates like "12.11." are never read as times. */
@@ -168,6 +199,18 @@ export function formatGuestSafeDraft(
 ): GuestSafeDraft {
   const text = internalReply.trim();
   const lower = text.toLowerCase();
+
+  // 0. A time the guest was already told is cancelled or moved: say so,
+  //    never leave the old time standing. No new time is taken from the reply.
+  const toldWindow = ticket.windowLabel?.trim();
+  if (toldWindow && !isInternal(ticket) && text && RETRACTION_REGEX.test(text)) {
+    return {
+      draft: `The visit we confirmed for ${windowPhrase(toldWindow)} cannot take place as planned. We are arranging a new time and will confirm it with you here. Nobody will enter the apartment without your go-ahead.`,
+      targetStep: 2,
+      targetTimeWindow: "CONFIRMING TIME",
+      retractsWindow: true,
+    };
+  }
 
   // 1. Internal tickets, internal topics and negations: neutral line only.
   if (
@@ -472,9 +515,11 @@ export function isConfirmedWindowLabel(text: string): boolean {
  * ("Monday at 08:00", "tomorrow 09:00") counts as future, because the case
  * clock has no date to compare it with.
  */
-const SAME_DAY_WORD = /\b(today|tonight|heute|this (afternoon|evening|morning))\b/i;
+const SAME_DAY_WORD =
+  /(?<![\p{L}])(today|tonight|heute|this (afternoon|evening|morning)|aujourd'hui|ce soir|hoy|esta (tarde|noche)|oggi|stasera)(?![\p{L}])/iu;
+// Day words in the five guest languages (drafts written by lib/guest-draft-writer).
 const OTHER_DAY_WORD =
-  /\b(tomorrow|morgen|monday|montag|tuesday|dienstag|wednesday|mittwoch|thursday|donnerstag|friday|freitag|saturday|samstag|sunday|sonntag|mon|tue|wed|thu|fri|sat|sun)\b/i;
+  /(?<![\p{L}])(tomorrow|morgen|monday|montag|tuesday|dienstag|wednesday|mittwoch|thursday|donnerstag|friday|freitag|saturday|samstag|sunday|sonntag|mon|tue|wed|thu|fri|sat|sun|demain|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche|mañana|lunes|martes|miércoles|jueves|viernes|sábado|domingo|domani|lunedì|martedì|mercoledì|giovedì|venerdì|sabato|domenica)(?![\p{L}])/iu;
 function toMinutes(hhmm: string): number | null {
   const m = /^\s*([01]?\d|2[0-3])[:.]([0-5]\d)\s*$/.exec(hhmm);
   return m ? Number(m[1]) * 60 + Number(m[2]) : null;

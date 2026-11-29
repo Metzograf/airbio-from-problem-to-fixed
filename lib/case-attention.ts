@@ -66,7 +66,7 @@ export function evaluateAttention(input: AttentionInput): AttentionItem[] {
       items.push({
         id: `overdue-${t.id}`,
         level: "urgent",
-        label: `Overdue since ${formatTime(dueMs)}${lateMin > 0 ? ` (${lateMin} min)` : ""}: ${t.title}. Owner ${t.owner}, ${t.team}.`,
+        label: `Overdue since ${formatTime(dueMs)}${lateMin > 0 ? ` (${lateMin} min)` : ""}: ${t.title.replace(/[.…]+$/, "")}. Owner ${t.owner}, ${t.team}.`,
         source: t.rule || "Ticket due time",
       });
     }

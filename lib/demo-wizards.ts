@@ -115,6 +115,78 @@ export function detectLanguage(text: string): WizardLanguage {
   return "en";
 }
 
+/** Languages the chat can answer in without the model (fixed sentences only). */
+export type ReplyLanguage = "en" | "de" | "fr" | "es" | "it";
+
+const FRENCH_WORD_REGEX =
+  /(?<![\p{L}])(bonjour|bonsoir|merci|il|elle|nous|vous|est|pas|plus|dans|avec|pour|une|des|les|le|la|du|de la|depuis|ce matin|ne|chauffage|eau|chaude|appartement|clé|porte|s'il vous plaît|svp|j'ai|c'est|n'y a)(?![\p{L}])/giu;
+const SPANISH_WORD_REGEX =
+  /(?<![\p{L}])(hola|gracias|no hay|hay|el|los|las|una|del|desde|esta|está|mañana|agua|caliente|calefacción|puerta|llave|piso|apartamento|por favor|tengo|tenemos|funciona|ducha|nuestro|nuestra)(?![\p{L}])/giu;
+const ITALIAN_WORD_REGEX =
+  /(?<![\p{L}])(ciao|buongiorno|buonasera|grazie|non|c'è|il|gli|una|della|dalla|questa|mattina|acqua|calda|riscaldamento|porta|chiave|appartamento|per favore|abbiamo|funziona|doccia|nostro|nostra)(?![\p{L}])/giu;
+
+/**
+ * Language of a guest message for the fixed sentences used when the model is
+ * not available. English and German come from `detectLanguage`; French,
+ * Spanish and Italian need at least two typical words, so a single word such
+ * as "hotel" or "pizza" does not switch the language.
+ */
+export function detectReplyLanguage(text: string): ReplyLanguage {
+  const base = detectLanguage(text);
+  if (base === "de") return "de";
+  const trimmed = text.trim();
+  if (!trimmed) return "en";
+  const en = trimmed.match(ENGLISH_WORD_REGEX)?.length ?? 0;
+  const scores: Array<[ReplyLanguage, number]> = [
+    ["fr", trimmed.match(FRENCH_WORD_REGEX)?.length ?? 0],
+    ["es", trimmed.match(SPANISH_WORD_REGEX)?.length ?? 0],
+    ["it", trimmed.match(ITALIAN_WORD_REGEX)?.length ?? 0],
+  ];
+  scores.sort((a, b) => b[1] - a[1]);
+  const [lang, score] = scores[0];
+  return score >= 2 && score > en ? lang : "en";
+}
+
+/**
+ * Said when the model is not available (no key, error or timeout): the guest
+ * learns that a person takes over, in their own language. No facts, times or
+ * promises.
+ */
+export const HUMAN_HANDOVER_NO_MODEL: Record<ReplyLanguage, string> = {
+  en: "Our automatic assistant is not available right now, so I have passed your request directly to a person on our team. They will get back to you here shortly.",
+  de: "Unser automatischer Assistent ist gerade nicht verfügbar. Deshalb habe ich dein Anliegen direkt an eine Person aus unserem Team weitergegeben. Sie meldet sich hier in Kürze bei dir.",
+  fr: "Notre assistant automatique n'est pas disponible pour le moment. J'ai donc transmis votre demande directement à une personne de notre équipe. Elle vous répondra ici très bientôt.",
+  es: "Nuestro asistente automático no está disponible en este momento, así que he pasado su solicitud directamente a una persona de nuestro equipo. Le responderá aquí en breve.",
+  it: "Il nostro assistente automatico non è disponibile al momento, quindi ho inoltrato la sua richiesta direttamente a una persona del nostro team. Le risponderà qui a breve.",
+};
+
+/** The plain handover sentence (ARBIO_HANDOVER_EN/DE) in the guest's language. */
+export const HANDOVER_LINE: Record<ReplyLanguage, string> = {
+  en: "I have passed this on to my colleagues, they will get back to you shortly.",
+  de: "Ich habe das an meine Kolleginnen und Kollegen weitergegeben, sie melden sich in Kürze.",
+  fr: "J'ai transmis votre message à mes collègues, ils vous répondront très bientôt.",
+  es: "He pasado su mensaje a mis compañeros, le responderán en breve.",
+  it: "Ho inoltrato il suo messaggio ai miei colleghi, le risponderanno a breve.",
+};
+
+/** HOW_WE_WORK 11.1: the 112 line first, in the guest's language. */
+export const EMERGENCY_LINE: Record<ReplyLanguage, string> = {
+  en: "If anyone is in danger, please call 112 now.",
+  de: "Wenn jemand in Gefahr ist, ruf bitte sofort die 112 an.",
+  fr: "Si quelqu'un est en danger, appelez le 112 immédiatement.",
+  es: "Si alguien está en peligro, llame al 112 ahora mismo.",
+  it: "Se qualcuno è in pericolo, chiami subito il 112.",
+};
+
+/** HOW_WE_WORK 6.1, 8.1: codes and passwords are never shared in the chat. */
+export const NO_CODES_LINE: Record<ReplyLanguage, string> = {
+  en: "For your safety, I do not share codes or passwords in this chat.",
+  de: "Aus Sicherheitsgründen teile ich in diesem Chat keine Codes oder Passwörter.",
+  fr: "Pour votre sécurité, je ne partage aucun code ni mot de passe dans ce chat.",
+  es: "Por su seguridad, no comparto códigos ni contraseñas en este chat.",
+  it: "Per la sua sicurezza, non condivido codici o password in questa chat.",
+};
+
 function t(text: BilingualText, lang: WizardLanguage): string {
   return lang === "de" ? text.de : text.en;
 }

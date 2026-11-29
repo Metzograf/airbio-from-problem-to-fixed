@@ -482,7 +482,9 @@ export function loadLinkedKnowledge(
 }
 
 export function loadActiveReservationForUnit(
-  unitId: string = S01_UNIT_ID
+  unitId: string = S01_UNIT_ID,
+  /** Berlin clock time "HH:MM" on the snapshot day; defaults to the real Berlin time of day. */
+  atHHMM: string = berlinClockHHMM()
 ): Reservation | null {
   const reservations = readJsonFile<Reservation[]>("reservations.json");
   const snapshotDate = "2026-11-28";
@@ -493,6 +495,16 @@ export function loadActiveReservationForUnit(
       r.lifecycleState !== "cancelled" &&
       r.lifecycleState !== "completed"
   );
+
+  // 0. Changeover day: one guest leaves, the next arrives. Once the check-out
+  //    time of the leaving guest has passed, the flat belongs to the arriving
+  //    guest (a guest at the door with a red keypad is the arriving one).
+  const leaving = forUnit.find((r) => r.departureDate === snapshotDate);
+  const arriving = forUnit.find((r) => r.arrivalDate === snapshotDate);
+  if (leaving && arriving && leaving !== arriving) {
+    const checkOut = /^\d{2}:\d{2}$/.test(leaving.checkOutTime ?? "") ? leaving.checkOutTime : "10:00";
+    return atHHMM >= checkOut ? arriving : leaving;
+  }
 
   // 1. Prefer active in-house stay covering 2026-11-28 (e.g. S01 rsv-3eeb36b503f1 Anna Zielińska)
   const duringStay = forUnit.find(
@@ -509,6 +521,16 @@ export function loadActiveReservationForUnit(
   if (sameDay) return sameDay;
 
   return forUnit[0] ?? null;
+}
+
+/** Current time of day in Berlin, "HH:MM". */
+function berlinClockHHMM(date: Date = new Date()): string {
+  return new Intl.DateTimeFormat("en-GB", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+    timeZone: "Europe/Berlin",
+  }).format(date);
 }
 
 const SHORT_DATE_FMT = new Intl.DateTimeFormat("en-GB", {
@@ -806,10 +828,10 @@ const HOW_WE_WORK_TRIGGERS: Array<{ id: string; pattern: RegExp }> = [
   { id: "3", pattern: /\b(stay longer|one more (?:week|night)|extend(?:ed|ing)?|extension)\b/i },
   { id: "4", pattern: /\b(parking|park (?:the|a|our|my) car|garage|by car|rental car)\b/i },
   { id: "5", pattern: /\b(cot|travel cot|baby cot|crib|high chair|washing machine|towels|missing item)\b/i },
-  { id: "6", pattern: /\b(cannot get in|can't get in|locked out|does not open|doesn't open|keypad|key ?box|backup key|door code|smart lock|blinks red)\b/i },
-  { id: "7", pattern: /\b(broken|not working|does not work|doesn't work|out of order|defect(?:ive)?|boiler|gastherme|heating|hot water|cold shower|ice cold|radiators?|smoke detector|beeps?|beeping|mou?ld|leak(?:s|ing)?|repair|technician|F\.?\d{2})\b/i },
+  { id: "6", pattern: /\b(code (?:does ?n[o']t|doesn't|is not|isn't|won't) work|(?:we are|i am|i'm|we're|standing) at the door|code geht nicht|code funktioniert nicht|vor der tür|cannot get in|can't get in|locked out|does not open|doesn't open|keypad|key ?box|backup key|door code|smart lock|blinks red)\b/i },
+  { id: "7", pattern: /\b(eau chaude|chauffage|agua caliente|calefacci[oó]n|acqua calda|riscaldamento|air ?con\w*|a\/c|ac unit|klimaanlage|klima|kaputt|defekt|broken|not working|does not work|doesn't work|out of order|defect(?:ive)?|boiler|gastherme|heating|hot water|cold shower|ice cold|radiators?|smoke detector|beeps?|beeping|mou?ld|leak(?:s|ing)?|repair|technician|F\.?\d{2})\b/i },
   { id: "8", pattern: /\b(wi-?fi|internet|router|wlan|fritz!?box|vodafone)\b/i },
-  { id: "9", pattern: /\b(not clean|dirty|unclean|stains?)\b/i },
+  { id: "9", pattern: /\b(not clean|dirty|unclean|stains?|not cleaned|has(?:n't| not) been cleaned|beds? (?:are |is )?not made|not made up|(?:luggage|things|belongings) (?:from|of) (?:the )?(?:other|previous|last) guests?|nicht sauber|nicht geputzt|schmutzig|dreckig|nicht gemacht|pas propre|sucio|sporco)\b/i },
   { id: "10", pattern: /\b(move to another|another (?:flat|apartment)|relocat\w*|double[- ]?book\w*|doppelbuchung|hotel|move us|moving out|other (?:guests|people) (?:are )?(?:already )?in|someone (?:else )?(?:is )?(?:already )?(?:in|staying in) (?:the|our|my) (?:flat|apartment)|already occupied)\b/i },
   { id: "11", pattern: /\b(no heating|heating|hot water|radiators?|no water|power cut|power outage|lift|elevator|house door|whole building|water from the ceiling|central heating)\b/i },
   { id: "Not covered here", pattern: /\b(bed ?bugs?|bites|pests?|insects?|cockroach(?:es)?|mice|noise|loud|music|party|police|dogs?|pets?)\b/i },

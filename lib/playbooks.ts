@@ -18,6 +18,7 @@
 
 import {
   classifySafetyTier,
+  isPlainLeakOnly,
   containsAnyKeyword,
   normalizeForMatch,
 } from "@/lib/keyword-match";
@@ -659,7 +660,14 @@ function detectSafetySignalByKeywords(text: string): SafetySignal | null {
   if (tier.tier === "access") return "access";
   if (tier.tier === "possible") {
     const onlyPolice = tier.matches.every((m) => POLICE_KEYWORDS.includes(m));
-    return onlyPolice ? "other" : "danger";
+    if (onlyPolice) return "other";
+    // A leak or drip with no sign of danger (an AC unit or a dishwasher
+    // dripping onto the floor) is a repair (HOW_WE_WORK 7), not the section 11
+    // emergency plan, also without the model. HOW_WE_WORK 11 names "water from
+    // the ceiling"; a flood, a burst pipe or water near electricity is in the
+    // danger tier or in lib/keyword-match.ts isPlainLeakOnly and stays a danger report.
+    if (isPlainLeakOnly(cleaned, tier.matches)) return null;
+    return "danger";
   }
   return null;
 }
@@ -704,13 +712,22 @@ export function detectPatternForCase(
   if (has("mould", "mold", "schimmel", "bed bug", "bedbug", "bites", "bettwanzen", "asthma")) {
     return "health_or_relocation";
   }
-  if (has("internet", "wifi", "wi-fi", "wlan", "router", "fritz")) {
+  // A request for the wifi password or a code is not an outage: it is
+  // answered by the team over a verified channel (HOW_WE_WORK 6.1), and a
+  // repair job or compensation would be wrong.
+  const credentialOnly =
+    /\b(password|passwort|kennwort|mot de passe|contraseña|code|pin)\b/.test(text) &&
+    !WIFI_PROBLEM_RE.test(text);
+  if (has("internet", "wifi", "wi-fi", "wlan", "router", "fritz") && !credentialOnly) {
     return "connectivity_outage";
   }
   if (
     has(
       "f.28", "f.29", "boiler", "gastherme", "therme", "heating", "heizung", "radiator",
-      "heizkörper", "hot water", "warmwasser", "cold shower", "kalte dusche"
+      "heizkörper", "hot water", "warmwasser", "cold shower", "kalte dusche",
+      // French, Spanish, Italian (guests write in their own language).
+      "chauffage", "radiateur", "eau chaude", "calefacción", "calefaccion", "agua caliente",
+      "riscaldamento", "termosifon", "acqua calda"
     )
   ) {
     // With the unit's heating type from its data, the type decides the way.
@@ -735,8 +752,11 @@ export function detectPatternForCase(
  * Something in the flat is broken (HOW_WE_WORK 7). Word boundaries so that
  * "flight" or "delight" do not match "light".
  */
+const WIFI_PROBLEM_RE =
+  /\b(down|not working|doesn't work|does not work|no internet|no connection|drops?|dropping|keeps|slow|offline|disconnect\w*|weak|unstable|geht nicht|funktioniert nicht|kein\w*|langsam|bricht|abbricht|instabil|ne marche pas|ne fonctionne pas|no funciona|non funziona)\b/i;
+
 const APPLIANCE_RE =
-  /\b(waschmaschine|washing machine|washer|spülmaschine|geschirrspüler|dishwasher|trockner|dryer|lampe|lamp|licht|light|lights|herd|ofen|oven|stove|kühlschrank|fridge|refrigerator|fernseher|tv|steckdose|socket|sicherung|fuse|kaffeemaschine|coffee machine)\b/i;
+  /\b(ac|a\/c|air ?con\w*|aircon|klimaanlage|klima|leak\w*|dripping|tropft|undicht|waschmaschine|washing machine|washer|spülmaschine|geschirrspüler|dishwasher|trockner|dryer|lampe|lamp|licht|light|lights|herd|ofen|oven|stove|kühlschrank|fridge|refrigerator|fernseher|tv|steckdose|socket|sicherung|fuse|kaffeemaschine|coffee machine)\b/i;
 
 // ---------------------------------------------------------------------------
 // Blueprints

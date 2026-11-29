@@ -245,6 +245,37 @@ const SAFETY_NOISE_PATTERNS: readonly RegExp[] = [
   /\b(es )?brennt (noch |immer noch )?(das )?licht\b|\blicht brennt\b|\bthe light is (still )?on\b/giu,
 ];
 
+/**
+ * "Possible danger" leak words that alone describe a repair (HOW_WE_WORK 7):
+ * an AC unit or a dishwasher dripping onto the floor. HOW_WE_WORK 11 names
+ * water from the ceiling; that, flooding and burst pipes are in the danger
+ * tier, and water near electricity, sockets or gas keeps the leak a
+ * possible danger (`SEVERE_WATER_RE`).
+ */
+export const PLAIN_LEAK_KEYWORDS: readonly string[] = [
+  "leak*",
+  "undicht",
+  "leck",
+  "fuite d'eau",
+  "fuga de agua",
+  "perdita d'acqua",
+];
+const SEVERE_WATER_RE =
+  /(?<![\p{L}\p{N}])(ceiling|decke|plafond|techo|soffitto|flood\p{L}*|überschwemm\p{L}*|inond\p{L}*|burst|rohrbruch|everywhere|überall|partout|socket|steckdose|prise|enchufe|presa|electric\p{L}*|strom\p{L}*|électri\p{L}*|eléctri\p{L}*|elettric\p{L}*|fuse|sicherung|sparks?|funken|gas|gaz)(?![\p{L}\p{N}])/iu;
+
+/**
+ * True when the only safety words are plain leak words and nothing points to
+ * danger (no ceiling, flood, electricity or gas): a repair, also without the
+ * model.
+ */
+export function isPlainLeakOnly(text: string, matches: readonly string[]): boolean {
+  return (
+    matches.length > 0 &&
+    matches.every((m) => PLAIN_LEAK_KEYWORDS.includes(m)) &&
+    !SEVERE_WATER_RE.test(normalizeForMatch(text))
+  );
+}
+
 export type SafetyTier = "danger" | "access" | "possible";
 
 export interface SafetyTierResult {
