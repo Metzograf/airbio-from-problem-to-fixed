@@ -43,8 +43,7 @@ export function buttonClasses({
   const paddingClass =
     variant === "pill" ? (size === "sm" ? "h-8" : "h-10") : sizeClasses[size];
   return [
-    "inline-flex items-center justify-center gap-2 font-mono text-label-l uppercase whitespace-nowrap cursor-pointer",
-    "transition-colors duration-[var(--duration)] ease-[var(--ease)]",
+    "arbio-btn inline-flex items-center justify-center gap-2 font-mono text-label-l uppercase whitespace-nowrap cursor-pointer",
     "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--divider-strong)]",
     "disabled:bg-[var(--bg-soft)] disabled:text-[var(--text-disabled)] disabled:cursor-not-allowed disabled:hover:bg-[var(--bg-soft)]",
     variantClasses[variant],

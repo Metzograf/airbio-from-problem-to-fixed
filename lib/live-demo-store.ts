@@ -155,6 +155,7 @@ export interface LiveCaseState {
   updateIntervalMin: number;
   unitId?: string;
   unitName: string;
+  unitAddress?: string;
   cityName: string;
   reservationId: string;
   guestName: string;
@@ -968,6 +969,9 @@ export function recordDemoChatTurn(params: {
     unitName: existing?.unitName || params.unitName || DEFAULT_LIVE_UNIT_NAME,
   });
   const resolvedUnitName = resolvedHierarchy.unit.profile.name;
+  const resolvedUnitAddress =
+    existing?.unitAddress ??
+    (resolvedHierarchy.unit.inherited.fullAddress || undefined);
   const resolvedCityName = resolvedHierarchy.unit.inherited.cityName;
 
   const activeRsv = loadActiveReservationForUnit(resolvedHierarchy.unitId);
@@ -1056,6 +1060,7 @@ export function recordDemoChatTurn(params: {
     updateIntervalMin: existing?.updateIntervalMin ?? 30,
     unitId: resolvedHierarchy.unitId,
     unitName: resolvedUnitName,
+    unitAddress: resolvedUnitAddress,
     cityName: resolvedCityName,
     reservationId,
     guestName: guestFullName,

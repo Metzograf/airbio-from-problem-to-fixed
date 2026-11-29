@@ -363,54 +363,32 @@ function teamInitials(team: ArbioTeam | undefined): string {
 }
 
 /**
- * Operator summary of the plan for the dark plan card. Never the guest text:
- * the store writes every approved guest update into
- * `progress.guestStatusLine`, so that line is only used while it is still
- * the summary of the plan itself. `planSummary` is used when the store has it.
+ * One-sentence operator problem statement for the case headline. Uses the
+ * latest safety check summary when present (a factual 1-sentence summary of
+ * the guest report), otherwise the plan summary or first/latest guest message.
+ * Never invents facts.
  */
-function operatorPlanSummary(c: LiveCaseState): string {
-  const explicit = c.planSummary;
-  if (explicit && explicit.trim()) return explicit.trim();
-
-  if (!c.planActivated && !c.handover) {
-    return (
-      c.messages.filter((m) => m.role === "user").slice(-1)[0]?.text ??
-      "Conversation active."
-    );
+function operatorProblemSentence(c: LiveCaseState): string {
+  const lastCheck = c.safetyChecks?.[c.safetyChecks.length - 1];
+  if (lastCheck?.summary && lastCheck.summary.trim()) {
+    return lastCheck.summary.trim();
   }
-
-  const guestTexts = new Set([
-    ...[
-      ...(c.approvedTeamMessages ?? []),
-      ...c.messages.filter((m) => m.role === "team"),
-    ].map((m) => m.text.trim()),
-    ...(c.pendingGuestUpdates ?? []).map((d) => d.guestMessageDraft.trim()),
-  ]);
-  const statusLine = c.progress?.guestStatusLine?.trim();
-  if (statusLine && !guestTexts.has(statusLine)) return statusLine;
-
-  // Fallback built only from the tickets of this case.
-  const open = c.tickets.filter((t) => t.status !== "done");
-  if (c.tickets.length === 0) return "No sub-tickets yet.";
-  if (open.length === 0) return "All sub-tickets are done.";
-  const byTrack = (track: TicketTrack) =>
-    open.find((t) => t.track === track)?.title;
-  const parts = [
-    byTrack("bridge") ? `Bridge: ${byTrack("bridge")}.` : null,
-    byTrack("repair") ? `Repair: ${byTrack("repair")}.` : null,
-  ].filter(Boolean);
-  return parts.length > 0
-    ? parts.join(" ")
-    : `Open: ${open[0].title}.`;
+  const explicit = c.planSummary?.trim();
+  if (explicit) return explicit;
+  const guestMsgs = c.messages.filter((m) => m.role === "user");
+  if (guestMsgs.length > 0) {
+    return guestMsgs[0].text.trim();
+  }
+  return c.patternLabel;
 }
 
 function SeverityDot({ severity }: { severity: CaseSeverity }) {
   const styles: Record<CaseSeverity, string> = {
     urgent: "bg-[var(--status-urgent-fg)]",
     high: "bg-[var(--status-high-fg)]",
-    medium: "bg-[var(--status-medium-dot)]",
-    low: "border-2 border-[var(--text-muted)] bg-transparent",
-    unclear: "bg-[var(--text-muted)]",
+    medium: "bg-[var(--text-subtle)]",
+    low: "border border-[var(--divider-emphasis)] bg-transparent",
+    unclear: "border border-[var(--divider-emphasis)] bg-transparent",
   };
 
   const known = safeSeverity(severity);
@@ -418,7 +396,7 @@ function SeverityDot({ severity }: { severity: CaseSeverity }) {
     <span
       aria-label={known}
       title={known.toUpperCase()}
-      className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${styles[known]}`}
+      className={`inline-block h-2 w-2 shrink-0 rounded-full ${styles[known]}`}
     />
   );
 }
@@ -521,20 +499,19 @@ function CollapsibleCategory({
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-2">
                       <span className="truncate text-xs font-medium text-fg">
-                        {item.id} · {item.guestName} · {item.unitName}
+                        {item.unitName}
                       </span>
                       <span className="font-mono text-label-s tabular-nums text-fg-muted shrink-0">
                         {item.messages.slice(-1)[0]?.timestamp ?? ""}
                       </span>
                     </div>
-                    {isEmergencyCase(item) ||
-                    safeSeverity(item.severity) === "urgent" ? (
+                    {isEmergencyCase(item) ? (
                       <span className="mt-0.5 block font-mono text-label-s uppercase text-[var(--status-urgent-fg)]">
-                        {isEmergencyCase(item) ? "EMERGENCY · URGENT" : "URGENT"}
+                        EMERGENCY
                       </span>
                     ) : null}
                     <p className="mt-0.5 truncate text-xs text-fg-subtle">
-                      {latestGuestMsg}
+                      {item.guestName} · {latestGuestMsg}
                     </p>
                   </div>
                 </button>
@@ -635,16 +612,17 @@ function CollapsibleSubTicket({
   return (
     <div
       className={[
-        "rounded-[var(--radius-xl)] border border-divider bg-bg transition-colors",
+        "bg-bg transition-colors",
         ticket.adaptedReason ? "border-l-[3px] border-l-brand" : "",
       ].join(" ")}
     >
       <button
         type="button"
         onClick={() => setExpanded((prev) => !prev)}
-        className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left cursor-pointer hover:bg-bg-tint rounded-[var(--radius-xl)]"
+        aria-expanded={expanded}
+        className="flex w-full items-center justify-between gap-3 px-4 py-3.5 text-left transition-colors hover:bg-bg-tint focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--divider-strong)] cursor-pointer"
       >
-        <div className="flex min-w-0 items-center gap-2.5">
+        <div className="flex min-w-0 items-center gap-3">
           <TrackLabel track={ticket.track} />
           <div className="min-w-0">
             <p className="truncate text-sm font-medium text-fg">
@@ -655,13 +633,26 @@ function CollapsibleSubTicket({
             </p>
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2.5">
           <Badge variant="status" status={statusMeta.tone}>
             {statusMeta.label}
           </Badge>
-          <span className="font-mono text-label-s uppercase text-fg-muted">
-            {expanded ? "HIDE" : "OPEN"}
-          </span>
+          <svg
+            width="12"
+            height="12"
+            viewBox="0 0 12 12"
+            fill="none"
+            aria-hidden="true"
+            className={`text-fg-muted transition-transform duration-[var(--duration)] ${expanded ? "rotate-90" : ""}`}
+          >
+            <path
+              d="M4.25 2.5L7.75 6L4.25 9.5"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
         </div>
       </button>
 
@@ -1051,10 +1042,13 @@ export function CompanyInboxWorkspace({
   const [roleView, setRoleView] = useState<RoleView>("Guest Communication");
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
 
-  // Restore saved role from localStorage on reload
-  // Restore saved role & persisted chat collapse preferences from localStorage on reload
-  const [chatOpen, setChatOpen] = useState(true);
+  // Restore saved role & persisted chat collapse preferences from localStorage on reload.
+  // Chat history starts collapsed by default so the main case plan has full width.
+  const [chatOpen, setChatOpen] = useState(false);
   const [operatorCardCollapsed, setOperatorCardCollapsed] = useState(false);
+  const [debugToolsOpen, setDebugToolsOpen] = useState(false);
+  const [showCaseEvents, setShowCaseEvents] = useState(false);
+  const [refineOpen, setRefineOpen] = useState(false);
 
   useEffect(() => {
     try {
@@ -1065,8 +1059,8 @@ export function CompanyInboxWorkspace({
       const savedChatOpen = window.localStorage.getItem(
         "arbio:company:chat-open"
       );
-      if (savedChatOpen === "false") {
-        setChatOpen(false);
+      if (savedChatOpen === "true") {
+        setChatOpen(true);
       }
       const savedCardCollapsed = window.localStorage.getItem(
         "arbio:company:status-card-collapsed"
@@ -1973,32 +1967,20 @@ export function CompanyInboxWorkspace({
             />
           </div>
 
-          {/* Priority Legend */}
-          <div
-            className="flex flex-wrap items-center gap-x-2.5 gap-y-1 px-1 text-[10px] font-mono uppercase text-fg-muted"
-            aria-label="Priority legend"
-          >
-            <span className="inline-flex items-center gap-1">
-              <SeverityDot severity="urgent" /> Urgent
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <SeverityDot severity="high" /> High
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <SeverityDot severity="medium" /> Med
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <SeverityDot severity="low" /> Low
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <SeverityDot severity="unclear" /> Unclear
-            </span>
-          </div>
+          {/* Collapsible Categories: AI Handled quietly on top, Inbox as primary queue */}
+          <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto pr-0.5">
+            <div className="border-b border-divider pb-2">
+              <CollapsibleCategory
+                label="AI Handled"
+                items={categorized.aiHandled}
+                selectedId={activeCase?.sessionId ?? null}
+                defaultOpen={false}
+                onSelect={handleSelectCase}
+              />
+            </div>
 
-          {/* Collapsible Categories with Priority + FCFS Sorted Chats */}
-          <div className="flex flex-1 flex-col gap-3 overflow-y-auto pr-0.5">
             <CollapsibleCategory
-              label="New Cases"
+              label="Inbox"
               items={categorized.newCases}
               selectedId={activeCase?.sessionId ?? null}
               defaultOpen
@@ -2011,14 +1993,6 @@ export function CompanyInboxWorkspace({
               items={categorized.inProgress}
               selectedId={activeCase?.sessionId ?? null}
               defaultOpen
-              onSelect={handleSelectCase}
-            />
-
-            <CollapsibleCategory
-              label="AI Handled"
-              items={categorized.aiHandled}
-              selectedId={activeCase?.sessionId ?? null}
-              defaultOpen={false}
               onSelect={handleSelectCase}
             />
 
@@ -2056,45 +2030,143 @@ export function CompanyInboxWorkspace({
               {learnedEntries.length}
             </span>
           </button>
-          {allCases.length > 0 ? (
-            <button
-              type="button"
-              disabled={busy}
-              onBlur={() => setConfirmClearAll(false)}
-              onClick={() => {
-                if (!confirmClearAll) {
-                  setConfirmClearAll(true);
-                  return;
-                }
-                setConfirmClearAll(false);
-                void postAction({ action: "reset" }, "All chats cleared.");
-              }}
-              className={[
-                "flex w-full items-center justify-between rounded-[var(--radius-lg)] px-2.5 py-2 font-mono text-label-s uppercase transition-colors cursor-pointer",
-                confirmClearAll
-                  ? "bg-inverse text-fg-inverse"
-                  : "text-fg-muted hover:bg-bg-tint hover:text-fg",
-              ].join(" ")}
-            >
-              <span>
-                {confirmClearAll ? "CONFIRM CLEAR" : "CLEAR CHATS"}
-              </span>
-              <span>{allCases.length}</span>
-            </button>
-          ) : null}
-          <Link
-            href={
-              activeCase
-                ? `/guest/${encodeURIComponent(activeCase.sessionId)}`
-                : "/stays"
-            }
-            className="flex items-center justify-between rounded-[var(--radius-lg)] border border-divider bg-bg px-3 py-2 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-tint hover:text-fg"
+
+          {/* Collapsible Debug Tools: Reset, Clear, Guest Chat, Case Events, Gemini Plan */}
+          <button
+            type="button"
+            onClick={() => setDebugToolsOpen((prev) => !prev)}
+            aria-expanded={debugToolsOpen}
+            className="flex w-full items-center justify-between rounded-[var(--radius-lg)] px-2.5 py-1.5 font-mono text-label-s uppercase text-fg-muted transition-colors hover:bg-bg-tint hover:text-fg cursor-pointer"
           >
-            <span>GUEST CHAT</span>
-            <span className="truncate max-w-[110px]">
-              {activeCase ? activeCase.sessionId : "/STAYS"}
+            <span className="flex items-center gap-1.5">
+              <svg
+                width="10"
+                height="10"
+                viewBox="0 0 10 10"
+                fill="none"
+                aria-hidden="true"
+                className={`transition-transform duration-[var(--duration)] ${debugToolsOpen ? "rotate-90" : ""}`}
+              >
+                <path
+                  d="M3.25 2L6.75 5L3.25 8"
+                  stroke="currentColor"
+                  strokeWidth="1.4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              <span>DEBUG TOOLS</span>
             </span>
-          </Link>
+          </button>
+
+          {debugToolsOpen ? (
+            <div className="flex flex-col gap-1 rounded-[var(--radius-xl)] border border-divider bg-bg p-1.5">
+              {activeCase && canSendToGuest ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onBlur={() => setConfirmResetCase(false)}
+                  onClick={() => {
+                    if (!confirmResetCase) {
+                      setConfirmResetCase(true);
+                      return;
+                    }
+                    setConfirmResetCase(false);
+                    void handleResetCase();
+                  }}
+                  className={[
+                    "flex w-full items-center justify-between rounded-[var(--radius-lg)] px-2.5 py-1.5 font-mono text-label-s uppercase transition-colors cursor-pointer",
+                    confirmResetCase
+                      ? "bg-inverse text-fg-inverse"
+                      : "text-fg-subtle hover:bg-bg-tint hover:text-fg",
+                  ].join(" ")}
+                >
+                  <span>
+                    {confirmResetCase ? "CONFIRM RESET" : "RESET CASE"}
+                  </span>
+                  <span>{activeCase.id}</span>
+                </button>
+              ) : null}
+
+              {activeCase &&
+              activeCase.planActivated &&
+              !activeCase.dispatchApproved &&
+              activeCase.planSource !== "model" &&
+              !isEmergencyCase(activeCase) ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void postAction(
+                      { action: "model_plan", caseKey: activeCase.sessionId },
+                      "Plan generated with Gemini from HOW_WE_WORK and apartment data."
+                    )
+                  }
+                  className="flex w-full items-center justify-between rounded-[var(--radius-lg)] px-2.5 py-1.5 font-mono text-label-s uppercase text-fg-subtle transition-colors hover:bg-bg-tint hover:text-fg disabled:opacity-50 cursor-pointer"
+                >
+                  <span>PLAN WITH GEMINI</span>
+                  <span>AI</span>
+                </button>
+              ) : null}
+
+              {activeCase && availableEvents.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => setShowCaseEvents((prev) => !prev)}
+                  className={[
+                    "flex w-full items-center justify-between rounded-[var(--radius-lg)] px-2.5 py-1.5 font-mono text-label-s uppercase transition-colors cursor-pointer",
+                    showCaseEvents
+                      ? "bg-bg-secondary text-fg"
+                      : "text-fg-subtle hover:bg-bg-tint hover:text-fg",
+                  ].join(" ")}
+                >
+                  <span>CASE EVENTS</span>
+                  <span>{showCaseEvents ? "ON" : availableEvents.length}</span>
+                </button>
+              ) : null}
+
+              {allCases.length > 0 ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onBlur={() => setConfirmClearAll(false)}
+                  onClick={() => {
+                    if (!confirmClearAll) {
+                      setConfirmClearAll(true);
+                      return;
+                    }
+                    setConfirmClearAll(false);
+                    void postAction({ action: "reset" }, "All chats cleared.");
+                  }}
+                  className={[
+                    "flex w-full items-center justify-between rounded-[var(--radius-lg)] px-2.5 py-1.5 font-mono text-label-s uppercase transition-colors cursor-pointer",
+                    confirmClearAll
+                      ? "bg-inverse text-fg-inverse"
+                      : "text-fg-subtle hover:bg-bg-tint hover:text-fg",
+                  ].join(" ")}
+                >
+                  <span>
+                    {confirmClearAll ? "CONFIRM CLEAR" : "CLEAR CHATS"}
+                  </span>
+                  <span>{allCases.length}</span>
+                </button>
+              ) : null}
+
+              <Link
+                href={
+                  activeCase
+                    ? `/guest/${encodeURIComponent(activeCase.sessionId)}`
+                    : "/stays"
+                }
+                className="flex items-center justify-between rounded-[var(--radius-lg)] px-2.5 py-1.5 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-tint hover:text-fg"
+              >
+                <span>GUEST CHAT</span>
+                <span className="truncate max-w-[100px]">
+                  {activeCase ? activeCase.sessionId : "/STAYS"}
+                </span>
+              </Link>
+            </div>
+          ) : null}
         </div>
       </aside>
 
@@ -2170,7 +2242,7 @@ export function CompanyInboxWorkspace({
               <p className="text-sm leading-[21px] text-fg-subtle">
                 Every conversation started in /guest appears here automatically.
                 AI-resolved chats stay tucked under AI Handled; escalated cases
-                land in New Cases sorted by priority.
+                land in Inbox sorted by priority.
               </p>
               <div className="flex items-center gap-2 pt-2">
                 <Link href="/stays">
@@ -2468,7 +2540,11 @@ export function CompanyInboxWorkspace({
           ].join(" ")}
         >
           {/* CENTER: OPERATOR ROOM */}
-          <main className="flex min-w-0 flex-col gap-5 p-6 xl:h-full xl:overflow-y-auto">
+          <main className="min-w-0 p-6 lg:px-10 lg:py-8 xl:h-full xl:overflow-y-auto">
+            <div
+              key={activeCase.id}
+              className="case-enter mx-auto flex w-full max-w-[840px] flex-col gap-6"
+            >
             {feedback ? (
               <div
                 role="status"
@@ -2513,365 +2589,279 @@ export function CompanyInboxWorkspace({
                 </button>
               </div>
             ) : null}
-            <div className="flex items-start justify-between gap-3 flex-wrap">
-              <div className="flex items-center gap-3">
-                <SeverityDot severity={activeCase.severity} />
-                <div>
-                  <h1 className="font-display text-h2 font-normal text-fg">
-                    {activeCase.id} · {activeCase.unitName}
-                  </h1>
-                  <p className="text-sm text-fg-subtle">
-                    {activeCase.guestName} · {activeCase.reservationId} ·{" "}
-                    {activeCase.stayDatesLabel} · {activeCase.partySizeLabel} ·{" "}
-                    {activeCase.cityName}
-                  </p>
-                </div>
-              </div>
-              <div className="flex items-center gap-2 flex-wrap">
-                {activeGuestView?.isLate ? (
-                  <Badge variant="status" status="high">
-                    GUEST DELAY
-                  </Badge>
-                ) : null}
-                {activeGuestView?.isUpdateOverdue ? (
-                  <Badge variant="status" status="high">
-                    UPDATE OVERDUE
-                  </Badge>
-                ) : null}
-                {!activeCase.handover && !activeCase.planActivated ? (
-                  <Badge variant="neutral">AI HANDLED</Badge>
-                ) : null}
-                {isEmergencyCase(activeCase) ? (
-                  <Badge variant="status" status="urgent">
-                    EMERGENCY PLAN
-                  </Badge>
-                ) : null}
-                <Badge
-                  variant="status"
-                  status={
-                    safeSeverity(activeCase.severity) === "unclear"
-                      ? "low"
-                      : (safeSeverity(activeCase.severity) as Exclude<
-                          CaseSeverity,
-                          "unclear"
-                        >)
-                  }
-                >
-                  {safeSeverity(activeCase.severity)}
-                </Badge>
-                {canSendToGuest ? (
-                  <Button
-                    variant={confirmResetCase ? "primary" : "tertiary"}
-                    size="sm"
-                    disabled={busy}
-                    onBlur={() => setConfirmResetCase(false)}
-                    onClick={() => {
-                      if (!confirmResetCase) {
-                        setConfirmResetCase(true);
-                        return;
-                      }
-                      setConfirmResetCase(false);
-                      void handleResetCase();
-                    }}
-                  >
-                    {confirmResetCase ? "Confirm reset" : "Reset case"}
-                  </Button>
-                ) : null}
-              </div>
-            </div>
-
-            {/* Dark Arbio Summary Card */}
-            <div className="flex flex-col gap-4 rounded-[var(--radius-card)] bg-inverse p-5 text-fg-inverse">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5">
-                  <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-brand font-mono text-label-s text-[var(--text-on-brand)]">
-                    A
+            {/* 1. CASE HEADER: 1-SENTENCE PROBLEM + KEY CONTEXT */}
+            <header className="flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-mono text-label-s uppercase text-fg-muted">
+                    {activeCase.id}
                   </span>
-                  <span className="font-display text-lead font-normal">
-                    {activeCase.patternLabel}
-                  </span>
-                </div>
-                <span className="font-mono text-label-s uppercase opacity-75 tabular-nums">
-                  {activeCase.tickets.filter((t) => t.status === "done").length}
-                  /{activeCase.tickets.length} DONE
-                </span>
-              </div>
-
-              {/* Operator plan summary, never the guest draft or sent update */}
-              <p className="text-sm leading-[21px] opacity-85">
-                {operatorPlanSummary(activeCase)}
-              </p>
-
-              {activeCase.planActivated ? (
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <span className="font-mono text-label-s uppercase opacity-75">
-                    {activeCase.planSource === "model"
-                      ? `PLAN · ${(activeCase.planModel ?? "MODEL").toUpperCase()}`
-                      : "PLAN · RULES"}
-                  </span>
-                  {!activeCase.dispatchApproved &&
-                  activeCase.planSource !== "model" &&
-                  !isEmergencyCase(activeCase) ? (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={busy}
-                      onClick={() =>
-                        void postAction(
-                          { action: "model_plan", caseKey: activeCase.sessionId },
-                          "Plan made by Gemini from HOW_WE_WORK and the apartment data."
-                        )
+                  {isEmergencyCase(activeCase) ? (
+                    <Badge variant="status" status="urgent">
+                      EMERGENCY
+                    </Badge>
+                  ) : safeSeverity(activeCase.severity) === "urgent" ||
+                    safeSeverity(activeCase.severity) === "high" ? (
+                    <Badge
+                      variant="status"
+                      status={
+                        safeSeverity(activeCase.severity) as "urgent" | "high"
                       }
                     >
-                      Plan with Gemini
-                    </Button>
+                      {safeSeverity(activeCase.severity)}
+                    </Badge>
+                  ) : null}
+                  {!activeCase.handover && !activeCase.planActivated ? (
+                    <Badge variant="neutral">AI HANDLED</Badge>
+                  ) : !activeCase.dispatchApproved ? (
+                    <Badge variant="neutral">NEEDS REVIEW</Badge>
+                  ) : activeCase.resolved ? (
+                    <Badge variant="status" status="done">
+                      RESOLVED
+                    </Badge>
+                  ) : (
+                    <Badge variant="neutral">IN PROGRESS</Badge>
+                  )}
+                  {activeGuestView?.isLate ? (
+                    <Badge variant="status" status="high">
+                      GUEST DELAY
+                    </Badge>
+                  ) : null}
+                  {activeGuestView?.isUpdateOverdue ? (
+                    <Badge variant="status" status="high">
+                      UPDATE OVERDUE
+                    </Badge>
                   ) : null}
                 </div>
-              ) : null}
+                {activeCase.pendingGuestUpdates.length > 0 && !chatOpen ? (
+                  <button
+                    type="button"
+                    onClick={handleToggleChatOpen}
+                    className="inline-flex items-center gap-1.5 rounded-[var(--radius-pill)] bg-brand px-2.5 py-1 font-mono text-label-s uppercase text-[var(--text-on-brand)] cursor-pointer"
+                  >
+                    <span>
+                      {activeCase.pendingGuestUpdates.length} GUEST{" "}
+                      {activeCase.pendingGuestUpdates.length === 1
+                        ? "DRAFT"
+                        : "DRAFTS"}
+                    </span>
+                  </button>
+                ) : null}
+              </div>
 
-              {activeCase.safetyChecks && activeCase.safetyChecks.length > 0 ? (
-                (() => {
-                  const check = activeCase.safetyChecks[activeCase.safetyChecks.length - 1];
-                  const pct = check.probability === null ? null : Math.round(check.probability * 100);
+              <h1 className="max-w-[42ch] font-display text-h1 font-normal tracking-[-0.015em] leading-[1.2] text-fg">
+                {operatorProblemSentence(activeCase)}
+              </h1>
+
+              {/* Architectural Hairline 4-field Context Strip: Apartment, Address, Guest, Stay */}
+              <dl className="grid grid-cols-1 gap-x-6 gap-y-3 border-y border-divider py-3.5 sm:grid-cols-2 lg:grid-cols-4">
+                <div className="flex flex-col gap-0.5 min-w-0">
+                  <dt className="font-mono text-label-s uppercase text-fg-muted">
+                    APARTMENT
+                  </dt>
+                  <dd className="truncate text-sm font-medium text-fg">
+                    {activeCase.unitName}
+                  </dd>
+                </div>
+                <div className="flex flex-col gap-0.5 min-w-0">
+                  <dt className="font-mono text-label-s uppercase text-fg-muted">
+                    ADDRESS
+                  </dt>
+                  <dd className="truncate text-sm text-fg">
+                    {activeCase.unitAddress || activeCase.cityName}
+                  </dd>
+                </div>
+                <div className="flex flex-col gap-0.5 min-w-0">
+                  <dt className="font-mono text-label-s uppercase text-fg-muted">
+                    GUEST
+                  </dt>
+                  <dd className="truncate text-sm text-fg">
+                    {activeCase.guestName}
+                  </dd>
+                  <dd className="truncate text-xs text-fg-subtle">
+                    {activeCase.partySizeLabel}
+                  </dd>
+                </div>
+                <div className="flex flex-col gap-0.5 min-w-0">
+                  <dt className="font-mono text-label-s uppercase text-fg-muted">
+                    STAY
+                  </dt>
+                  <dd className="truncate text-sm text-fg">
+                    {activeCase.stayDatesLabel}
+                  </dd>
+                  <dd className="truncate font-mono text-label-s text-fg-muted">
+                    {activeCase.reservationId}
+                  </dd>
+                </div>
+              </dl>
+            </header>
+
+            {/* Only surface safety alerts when a risk was actually detected (never clutter on CLEAR) */}
+            {activeCase.safetyChecks && activeCase.safetyChecks.length > 0
+              ? (() => {
+                  const check =
+                    activeCase.safetyChecks[activeCase.safetyChecks.length - 1];
+                  if (check.verdict === "clear") return null;
+                  const pct =
+                    check.probability === null
+                      ? null
+                      : Math.round(check.probability * 100);
                   return (
-                    <div className="flex flex-col gap-1 rounded-[var(--radius-lg)] bg-[var(--color-dark-60)] px-3 py-2">
-                      <span className="font-mono text-label-s uppercase opacity-75">
-                        {`SAFETY CHECK · ${check.verdict.toUpperCase()}${pct === null ? "" : ` · ${pct}%`} · ${
-                          check.source === "rules"
-                            ? "KEYWORDS"
-                            : check.source === "model"
-                              ? "MODEL"
-                              : "NO MODEL, FAIL CLOSED"
-                        }`}
+                    <div
+                      role="status"
+                      className="flex flex-col gap-1 rounded-[var(--radius-xl)] bg-[var(--status-urgent-bg)] px-4 py-3 text-[var(--status-urgent-fg)]"
+                    >
+                      <span className="font-mono text-label-s uppercase">
+                        {`SAFETY ALERT · ${check.verdict.toUpperCase()}${pct === null ? "" : ` · ${pct}%`}`}
                       </span>
-                      <span className="text-xs leading-4 opacity-85">
+                      <span className="text-xs leading-5">
                         {check.summary ??
                           (check.matches.length > 0
                             ? `Matched: ${check.matches.slice(0, 4).join(", ")}`
-                            : "No safety words in the message.")}
+                            : "Potential safety risk detected.")}
                       </span>
                     </div>
                   );
                 })()
-              ) : null}
+              : null}
 
-              {activeCase.planUpdatedReason ? (
-                <div className="rounded-[var(--radius-lg)] bg-brand px-3 py-2 text-xs leading-4 text-[var(--text-on-brand)]">
-                  <span className="font-mono text-label-s uppercase">
-                    PLAN UPDATED:{" "}
+            {isEmergencyCase(activeCase) &&
+            activeCase.planActivated &&
+            !activeCase.dispatchApproved ? (
+              <div
+                role="status"
+                className="flex flex-col gap-2 rounded-[var(--radius-xl)] bg-[var(--status-urgent-bg)] px-4 py-3 text-[var(--status-urgent-fg)]"
+              >
+                <span className="font-mono text-label-s uppercase">
+                  EMERGENCY FIRST MESSAGE
+                </span>
+                <p className="text-xs leading-5">
+                  Do not wait for dispatch before replying to the guest. Send
+                  the first message within 5 minutes saying what happens next
+                  (HOW_WE_WORK 11.3)
+                  {activeCase.safetyEscalatedAt
+                    ? `. Reported at ${berlinTimeOf(activeCase.safetyEscalatedAt)}, due by ${berlinTimeOf(activeCase.safetyEscalatedAt + 5 * 60_000)}.`
+                    : "."}
+                </p>
+                {canSendToGuest ? (
+                  <div>
+                    <Button
+                      variant="tertiary"
+                      size="sm"
+                      onClick={() => {
+                        if (!chatOpen) handleToggleChatOpen();
+                        setTimeout(() => directInputRef.current?.focus(), 50);
+                      }}
+                    >
+                      Write first message
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            {activeCase.planUpdatedReason ? (
+              <div className="rounded-[var(--radius-xl)] bg-brand px-3.5 py-2 text-xs leading-4 text-[var(--text-on-brand)]">
+                <span className="font-mono text-label-s uppercase">
+                  PLAN UPDATED ·{" "}
+                </span>
+                <span>{activeCase.planUpdatedReason}</span>
+              </div>
+            ) : null}
+
+            {activeCase.appliedLearnings &&
+            activeCase.appliedLearnings.length > 0 ? (
+              <div className="flex items-center justify-between gap-2 rounded-[var(--radius-xl)] border border-divider bg-bg-secondary px-3.5 py-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Badge variant="brand">MEMORY</Badge>
+                  <span className="truncate text-xs text-fg">
+                    {activeCase.appliedLearnings[0]}
                   </span>
-                  <span>{activeCase.planUpdatedReason}</span>
                 </div>
-              ) : null}
-
-              {isEmergencyCase(activeCase) &&
-              activeCase.planActivated &&
-              !activeCase.dispatchApproved ? (
-                <div
-                  role="status"
-                  className="flex flex-col gap-2 rounded-[var(--radius-lg)] bg-[var(--status-urgent-bg)] px-3 py-2.5 text-[var(--status-urgent-fg)]"
+                <button
+                  type="button"
+                  onClick={() => setMemoryDrawerOpen(true)}
+                  className="shrink-0 font-mono text-label-s uppercase text-fg-subtle underline hover:text-fg cursor-pointer"
                 >
-                  <span className="font-mono text-label-s uppercase">
-                    EMERGENCY PLAN WAITS
-                  </span>
-                  <p className="text-xs leading-4">
-                    Emergency plan waits for dispatch: its tickets start only
-                    after Approve &amp; dispatch all. Do not wait for it with
-                    the guest. Send the first message within 5 minutes as a
-                    direct team message, saying what happens next (HOW_WE_WORK
-                    11.3)
-                    {activeCase.safetyEscalatedAt
-                      ? `. Safety report at ${berlinTimeOf(activeCase.safetyEscalatedAt)}, first message due by ${berlinTimeOf(activeCase.safetyEscalatedAt + 5 * 60_000)}.`
-                      : "."}
-                  </p>
-                  {canSendToGuest ? (
-                    <div>
-                      <Button
-                        variant="tertiary"
-                        size="sm"
-                        onClick={() => {
-                          if (!chatOpen) handleToggleChatOpen();
-                          setTimeout(() => directInputRef.current?.focus(), 50);
-                        }}
-                      >
-                        Write first message
-                      </Button>
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
+                  VIEW NOTES
+                </button>
+              </div>
+            ) : null}
 
-              {activeCase.appliedLearnings &&
-              activeCase.appliedLearnings.length > 0 ? (
-                <div className="flex items-center justify-between gap-2 rounded-[var(--radius-lg)] bg-[var(--color-dark-60)] px-3 py-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <Badge variant="brand">MEMORY NOTE</Badge>
-                    <span className="truncate text-xs opacity-90">
-                      {activeCase.appliedLearnings[0]}
+            {/* 2. ACTION PLAN BAR: IMMEDIATELY ABOVE THE PLAN STEPS */}
+            <div className="flex flex-col gap-3 rounded-[var(--radius-card)] bg-inverse p-4 text-fg-inverse">
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-brand font-mono text-label-s text-[var(--text-on-brand)]">
+                    A
+                  </span>
+                  <div className="min-w-0">
+                    <span className="block truncate font-display text-lead font-normal">
+                      {activeCase.patternLabel}
+                    </span>
+                    <span className="font-mono text-label-s uppercase opacity-70 tabular-nums">
+                      {!activeCase.planActivated
+                        ? "NO PLAN YET"
+                        : !activeCase.dispatchApproved
+                          ? `${activeCase.tickets.length} STEPS TO REVIEW`
+                          : `${activeCase.tickets.filter((t) => t.status === "done").length}/${activeCase.tickets.length} DONE`}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setMemoryDrawerOpen(true)}
-                    className="shrink-0 font-mono text-label-s uppercase underline opacity-85 hover:opacity-100 cursor-pointer"
-                  >
-                    VIEW NOTES
-                  </button>
                 </div>
-              ) : null}
 
-              <div className="flex items-center justify-between gap-2 rounded-[var(--radius-xl)] bg-[var(--color-dark-60)] px-3.5 py-2.5 flex-wrap">
-                <span className="font-mono text-label-s uppercase opacity-80">
-                  {!activeCase.planActivated
-                    ? "AI ASSISTANT"
-                    : !activeCase.dispatchApproved
-                      ? isEmergencyCase(activeCase)
-                        ? "WAITS FOR DISPATCH"
-                        : "READY FOR APPROVAL"
-                      : "DISPATCHED"}
-                </span>
-                {!activeCase.planActivated ? (
-                  canSendToGuest ? (
-                    <Button
-                      variant="highlight"
-                      size="sm"
-                      disabled={busy}
-                      onClick={() =>
-                        void postAction(
-                          {
-                            action: "generate_plan",
-                            caseKey: activeCase.sessionId,
-                          },
-                          "Draft sub-tickets generated."
-                        )
-                      }
-                    >
-                      Create tickets
-                    </Button>
-                  ) : (
-                    <span className="font-mono text-label-s uppercase opacity-75">
-                      GC APPROVAL NEEDED
-                    </span>
-                  )
-                ) : !activeCase.dispatchApproved ? (
-                  canSendToGuest ? (
-                    <Button
-                      variant="highlight"
-                      size="sm"
-                      disabled={busy}
-                      onClick={() =>
-                        void postAction(
-                          {
-                            action: "approve_dispatch",
-                            caseKey: activeCase.sessionId,
-                          },
-                          "Sub-tickets dispatched to departments."
-                        )
-                      }
-                    >
-                      Approve & dispatch all
-                    </Button>
-                  ) : (
-                    <span className="font-mono text-label-s uppercase opacity-75">
-                      AWAITING APPROVAL
-                    </span>
-                  )
-                ) : (
-                  <Badge variant="brand">IN PROGRESS</Badge>
-                )}
-              </div>
-            </div>
-
-            {(() => {
-              const view = liveClosureAndAttention(activeCase, activeDataSignals, Date.now());
-              return <CaseClosureCard closure={view.closure} attention={view.attention} />;
-            })()}
-
-            {/* Data-backed events (data/situations.json): replay what happened.
-                Rendered from the first payload for this case. An event that
-                needs an earlier one stays disabled with the reason. */}
-            {activeCase.planActivated && availableEvents.length > 0 ? (
-              <section className="flex flex-col gap-2.5 rounded-[var(--radius-card)] bg-bg-secondary p-4">
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <span className="font-mono text-label-m uppercase text-fg">
-                    CASE EVENTS
-                  </span>
-                  <span className="text-xs text-fg-muted">
-                    From data/situations.json. Updates ticket status and notes;
-                    guest text waits as a draft.
-                  </span>
-                </div>
-                <div className="flex flex-col gap-1.5">
-                  {availableEvents.map((ev) => {
-                    // Server view (applied, missingEventIds) first; the
-                    // local check covers an older payload without them.
-                    const appliedIds = activeCase.appliedEventIds ?? [];
-                    const applied = ev.applied ?? appliedIds.includes(ev.id);
-                    const missing =
-                      ev.missingEventIds ??
-                      (ev.requiresEventIds ?? []).filter(
-                        (id) => !appliedIds.includes(id)
-                      );
-                    const missingTimes = missing.map(
-                      (id) =>
-                        availableEvents.find((e) => e.id === id)?.timeShort ??
-                        "an earlier event"
-                    );
-                    const blockedReason =
-                      missing.length > 0
-                        ? (ev.requiresNote?.trim() ||
-                          `Apply ${missingTimes.join(" and ")} first.`)
-                        : null;
-                    const disabled = busy || applied || Boolean(blockedReason);
-                    return (
-                      <button
-                        key={ev.id}
-                        type="button"
-                        disabled={disabled}
-                        aria-describedby={
-                          blockedReason ? `event-reason-${ev.id}` : undefined
-                        }
+                <div className="flex items-center gap-2 shrink-0">
+                  {!activeCase.planActivated ? (
+                    canSendToGuest ? (
+                      <Button
+                        variant="highlight"
+                        size="sm"
+                        disabled={busy}
                         onClick={() =>
                           void postAction(
                             {
-                              action: "apply_event",
+                              action: "generate_plan",
                               caseKey: activeCase.sessionId,
-                              eventId: ev.id,
                             },
-                            "Event applied. Tickets updated from data."
+                            "Draft plan generated."
                           )
                         }
-                        className="flex w-full items-start gap-3 rounded-[var(--radius-lg)] bg-bg px-3 py-2 text-left text-sm text-fg transition-colors hover:bg-bg-tint disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-bg cursor-pointer"
                       >
-                        <span className="shrink-0 font-mono text-label-s uppercase tabular-nums text-fg-muted pt-0.5">
-                          {ev.timeShort}
-                        </span>
-                        <span className="min-w-0 flex-1">
-                          <span className="block">{ev.label}</span>
-                          {blockedReason && !applied ? (
-                            <span
-                              id={`event-reason-${ev.id}`}
-                              className="mt-0.5 block text-xs leading-4 text-fg-muted"
-                            >
-                              {blockedReason}
-                            </span>
-                          ) : null}
-                        </span>
-                        {applied ? (
-                          <span className="shrink-0 pt-0.5 font-mono text-label-s uppercase text-fg-muted">
-                            APPLIED
-                          </span>
-                        ) : blockedReason ? (
-                          <span className="shrink-0 pt-0.5 font-mono text-label-s uppercase text-fg-muted">
-                            NEEDS EARLIER EVENT
-                          </span>
-                        ) : null}
-                      </button>
-                    );
-                  })}
+                        Create plan
+                      </Button>
+                    ) : (
+                      <span className="font-mono text-label-s uppercase opacity-75">
+                        GC APPROVAL NEEDED
+                      </span>
+                    )
+                  ) : !activeCase.dispatchApproved ? (
+                    canSendToGuest ? (
+                      <Button
+                        variant="highlight"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() =>
+                          void postAction(
+                            {
+                              action: "approve_dispatch",
+                              caseKey: activeCase.sessionId,
+                            },
+                            "Plan approved and dispatched to teams."
+                          )
+                        }
+                      >
+                        Approve & dispatch all
+                      </Button>
+                    ) : (
+                      <span className="font-mono text-label-s uppercase opacity-75">
+                        AWAITING APPROVAL
+                      </span>
+                    )
+                  ) : (
+                    <Badge variant="brand">DISPATCHED</Badge>
+                  )}
                 </div>
-              </section>
-            ) : null}
+              </div>
+            </div>
 
             {/* Learned Memory Panel (Proposed 1-Click Approval + Active Building/Unit/Equipment Rules) */}
             {memoryDrawerOpen ||
@@ -3217,13 +3207,13 @@ export function CompanyInboxWorkspace({
               </section>
             ) : null}
 
-            {/* Collapsible Sub-Tickets + AI Refine + Manual Add */}
+            {/* 3. PLAN STEPS (SUB-TICKETS) + TOGGLEABLE AI REFINE + MANUAL ADD */}
             {activeCase.planActivated ? (
               <section className="flex flex-col gap-3">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-2 flex-wrap">
                     <h2 className="font-display text-h3 font-normal text-fg">
-                      Sub-tickets ({visibleTickets.length})
+                      Plan steps ({visibleTickets.length})
                     </h2>
                     {isFilteredByRole ? (
                       <div className="flex items-center gap-1.5">
@@ -3240,48 +3230,59 @@ export function CompanyInboxWorkspace({
                       </div>
                     ) : null}
                   </div>
-                  <Button
-                    variant="tertiary"
-                    size="sm"
-                    onClick={() => setAddingTicket((prev) => !prev)}
-                  >
-                    {addingTicket ? "Cancel" : "+ Add sub-ticket"}
-                  </Button>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      variant={refineOpen ? "secondary" : "tertiary"}
+                      size="sm"
+                      onClick={() => setRefineOpen((prev) => !prev)}
+                    >
+                      {refineOpen ? "Hide refine" : "Refine plan"}
+                    </Button>
+                    <Button
+                      variant="tertiary"
+                      size="sm"
+                      onClick={() => setAddingTicket((prev) => !prev)}
+                    >
+                      {addingTicket ? "Cancel" : "+ Add step"}
+                    </Button>
+                  </div>
                 </div>
 
-                {/* Iterative AI Prompt Bar to adjust or regenerate ticket draft */}
-                <div className="flex items-center gap-2 rounded-[var(--radius-2xl)] border border-[var(--divider-medium)] bg-bg p-1.5 pl-3 focus-within:border-[var(--divider-strong)]">
-                  <input
-                    type="text"
-                    value={refinePrompt}
-                    onChange={(e) => setRefinePrompt(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        void handleRefineSubmit();
-                      }
-                    }}
-                    placeholder="Refine plan with prompt (e.g. move the heater ticket to Central Ops, add an owner call before the repair)..."
-                    className="flex-1 bg-transparent py-1.5 text-sm text-fg placeholder:text-fg-muted focus:outline-none"
-                  />
-                  <Button
-                    variant="tertiary"
-                    size="sm"
-                    disabled={!refinePrompt.trim() || refining}
-                    title="Runs a web search for the team only. Results are not checked and never go to the guest."
-                    onClick={() => void handleRefineSubmit(true)}
-                  >
-                    Web search (unverified)
-                  </Button>
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    disabled={!refinePrompt.trim() || refining}
-                    onClick={() => void handleRefineSubmit()}
-                  >
-                    {refining ? "Refining..." : "Refine plan"}
-                  </Button>
-                </div>
+                {/* Toggleable AI Prompt Bar to adjust or regenerate ticket draft */}
+                {refineOpen || proposal || webSearchResult ? (
+                  <div className="flex items-center gap-2 rounded-[var(--radius-2xl)] border border-[var(--divider-medium)] bg-bg p-1.5 pl-3 focus-within:border-[var(--divider-strong)]">
+                    <input
+                      type="text"
+                      value={refinePrompt}
+                      onChange={(e) => setRefinePrompt(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleRefineSubmit();
+                        }
+                      }}
+                      placeholder="Adjust plan (e.g. move heater ticket to Central Ops, add owner call)..."
+                      className="flex-1 bg-transparent py-1.5 text-sm text-fg placeholder:text-fg-muted focus:outline-none"
+                    />
+                    <Button
+                      variant="tertiary"
+                      size="sm"
+                      disabled={!refinePrompt.trim() || refining}
+                      title="Runs a web search for the team only. Results are not checked and never go to the guest."
+                      onClick={() => void handleRefineSubmit(true)}
+                    >
+                      Web search
+                    </Button>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={!refinePrompt.trim() || refining}
+                      onClick={() => void handleRefineSubmit()}
+                    >
+                      {refining ? "Refining..." : "Apply"}
+                    </Button>
+                  </div>
+                ) : null}
 
                 {/* Operator-only web search result: unverified, never merged */}
                 {webSearchResult ? (
@@ -3509,64 +3510,176 @@ export function CompanyInboxWorkspace({
                   </Card>
                 ) : null}
 
-                {visibleTickets.map((ticket) => (
-                  <CollapsibleSubTicket
-                    key={ticket.id}
-                    ticket={ticket}
-                    cityName={activeCase.cityName}
-                    dispatchApproved={activeCase.dispatchApproved}
-                    presets={
-                      activeCase.unitName === S01_UNIT_NAME
-                        ? s01PresetsFor(
-                            ticket.team,
-                            activeCase.appliedEventIds ?? []
+                {visibleTickets.length > 0 ? (
+                  <div className="divide-y divide-divider overflow-hidden rounded-[var(--radius-card)] border border-divider bg-bg">
+                    {visibleTickets.map((ticket) => (
+                      <CollapsibleSubTicket
+                        key={ticket.id}
+                        ticket={ticket}
+                        cityName={activeCase.cityName}
+                        dispatchApproved={activeCase.dispatchApproved}
+                        presets={
+                          activeCase.unitName === S01_UNIT_NAME
+                            ? s01PresetsFor(
+                                ticket.team,
+                                activeCase.appliedEventIds ?? []
+                              )
+                            : []
+                        }
+                        onSetStatus={(status) =>
+                          void postAction({
+                            action: "update_ticket",
+                            caseKey: activeCase.sessionId,
+                            ticketId: ticket.id,
+                            status,
+                          })
+                        }
+                        onSubmitReply={(internalReply) =>
+                          void postAction(
+                            {
+                              action: "department_reply",
+                              caseKey: activeCase.sessionId,
+                              ticketId: ticket.id,
+                              internalReply,
+                            },
+                            "Update sent to Guest Communication for review."
                           )
-                        : []
-                    }
-                    onSetStatus={(status) =>
-                      void postAction({
-                        action: "update_ticket",
-                        caseKey: activeCase.sessionId,
-                        ticketId: ticket.id,
-                        status,
-                      })
-                    }
-                    onSubmitReply={(internalReply) =>
-                      void postAction(
-                        {
-                          action: "department_reply",
-                          caseKey: activeCase.sessionId,
-                          ticketId: ticket.id,
-                          internalReply,
-                        },
-                        "Update sent to Guest Communication for review."
-                      )
-                    }
-                    onEditTicket={(patch) =>
-                      void postAction(
-                        {
-                          action: "edit_ticket",
-                          caseKey: activeCase.sessionId,
-                          ticketId: ticket.id,
-                          patch,
-                        },
-                        "Sub-ticket updated. The change is saved as a proposed memory note for review."
-                      )
-                    }
-                    onDeleteTicket={() =>
-                      void postAction(
-                        {
-                          action: "delete_ticket",
-                          caseKey: activeCase.sessionId,
-                          ticketId: ticket.id,
-                        },
-                        "Sub-ticket deleted."
-                      )
-                    }
-                  />
-                ))}
+                        }
+                        onEditTicket={(patch) =>
+                          void postAction(
+                            {
+                              action: "edit_ticket",
+                              caseKey: activeCase.sessionId,
+                              ticketId: ticket.id,
+                              patch,
+                            },
+                            "Sub-ticket updated. The change is saved as a proposed memory note for review."
+                          )
+                        }
+                        onDeleteTicket={() =>
+                          void postAction(
+                            {
+                              action: "delete_ticket",
+                              caseKey: activeCase.sessionId,
+                              ticketId: ticket.id,
+                            },
+                            "Sub-ticket deleted."
+                          )
+                        }
+                      />
+                    ))}
+                  </div>
+                ) : null}
               </section>
             ) : null}
+
+            {/* 4. CASE CLOSURE & ATTENTION (BELOW THE PLAN) */}
+            {(() => {
+              const view = liveClosureAndAttention(
+                activeCase,
+                activeDataSignals,
+                nowMs
+              );
+              return (
+                <CaseClosureCard
+                  closure={view.closure}
+                  attention={view.attention}
+                />
+              );
+            })()}
+
+            {/* 5. DEBUG-TOGGLED CASE EVENTS (data/situations.json) */}
+            {showCaseEvents &&
+            activeCase.planActivated &&
+            availableEvents.length > 0 ? (
+              <section className="flex flex-col gap-2.5 rounded-[var(--radius-card)] bg-bg-secondary p-4">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-label-m uppercase text-fg">
+                      CASE EVENTS
+                    </span>
+                    <span className="text-xs text-fg-muted">
+                      From data/situations.json
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowCaseEvents(false)}
+                    className="font-mono text-label-s uppercase text-fg-muted hover:text-fg cursor-pointer"
+                  >
+                    HIDE
+                  </button>
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  {availableEvents.map((ev) => {
+                    const appliedIds = activeCase.appliedEventIds ?? [];
+                    const applied = ev.applied ?? appliedIds.includes(ev.id);
+                    const missing =
+                      ev.missingEventIds ??
+                      (ev.requiresEventIds ?? []).filter(
+                        (id) => !appliedIds.includes(id)
+                      );
+                    const missingTimes = missing.map(
+                      (id) =>
+                        availableEvents.find((e) => e.id === id)?.timeShort ??
+                        "an earlier event"
+                    );
+                    const blockedReason =
+                      missing.length > 0
+                        ? (ev.requiresNote?.trim() ||
+                          `Apply ${missingTimes.join(" and ")} first.`)
+                        : null;
+                    const disabled = busy || applied || Boolean(blockedReason);
+                    return (
+                      <button
+                        key={ev.id}
+                        type="button"
+                        disabled={disabled}
+                        aria-describedby={
+                          blockedReason ? `event-reason-${ev.id}` : undefined
+                        }
+                        onClick={() =>
+                          void postAction(
+                            {
+                              action: "apply_event",
+                              caseKey: activeCase.sessionId,
+                              eventId: ev.id,
+                            },
+                            "Event applied. Tickets updated from data."
+                          )
+                        }
+                        className="flex w-full items-start gap-3 rounded-[var(--radius-lg)] bg-bg px-3 py-2 text-left text-sm text-fg transition-colors hover:bg-bg-tint disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-bg cursor-pointer"
+                      >
+                        <span className="shrink-0 font-mono text-label-s uppercase tabular-nums text-fg-muted pt-0.5">
+                          {ev.timeShort}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block">{ev.label}</span>
+                          {blockedReason && !applied ? (
+                            <span
+                              id={`event-reason-${ev.id}`}
+                              className="mt-0.5 block text-xs leading-4 text-fg-muted"
+                            >
+                              {blockedReason}
+                            </span>
+                          ) : null}
+                        </span>
+                        {applied ? (
+                          <span className="shrink-0 pt-0.5 font-mono text-label-s uppercase text-fg-muted">
+                            APPLIED
+                          </span>
+                        ) : blockedReason ? (
+                          <span className="shrink-0 pt-0.5 font-mono text-label-s uppercase text-fg-muted">
+                            NEEDS EARLIER EVENT
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            ) : null}
+            </div>
           </main>
 
           {/* RIGHT COLUMN: COLLAPSIBLE CHAT HISTORY + LIVE GUEST CARD PREVIEW */}
