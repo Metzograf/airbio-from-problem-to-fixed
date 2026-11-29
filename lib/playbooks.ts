@@ -11,16 +11,17 @@
  * JSON files (units.json holds key box codes and wifi passwords that must not
  * be bundled into the browser). The few facts it needs are mirrored below with
  * their source id, so they can be checked against the data by hand.
- * The one import is lib/keyword-match.ts (pure keyword lists, no data), so
- * the safety detection is the same as the guest chat guard.
+ * Imports only lib/keyword-match.ts (pure keyword lists, no data) and
+ * lib/safety-verdicts.ts (per-message safety verdicts), so the safety
+ * detection is the same as the guest chat guard.
  */
 
 import {
-  classifyGuardReason,
+  classifySafetyTier,
   containsAnyKeyword,
-  keywordToRegExp,
   normalizeForMatch,
 } from "@/lib/keyword-match";
+import { verdictsInText } from "@/lib/safety-verdicts";
 
 export type ProblemPatternId =
   | "heating_unit_failure"
@@ -613,19 +614,6 @@ const SAFETY_NOISE_RE =
   /\b(smoke|fire)[\s-]+(detectors?|alarms?|extinguishers?|safety|blankets?|exits?|brigade)\b|\brauchmelder\w*|\bno (immediate )?danger\b|\bnobody is in danger\b|\bkeine (akute )?gefahr\b|\bniemand ist in gefahr\b/giu;
 /** The guest says someone is in danger (wizard answer "Yes, immediate danger"). */
 const DANGER_PHRASE_RE = /\b(immediate danger|in danger|akute gefahr|in gefahr)\b/iu;
-/** HOW_WE_WORK 6 (cannot get in): urgent, but not the section 11 emergency plan. */
-const ACCESS_SAFETY_KEYWORDS: readonly string[] = [
-  "locked out",
-  "cannot get in",
-  "can't get in",
-  "can not get in",
-  "door does not open",
-  "door doesn't open",
-  "ausgesperrt",
-  "komme nicht rein",
-  "kommen nicht rein",
-  "eingesperrt",
-];
 /** Police alone (a noise complaint, S10) is urgent but not a danger plan. */
 const POLICE_KEYWORDS: readonly string[] = ["police", "polizei"];
 
@@ -634,7 +622,8 @@ export type SafetySignal = "danger" | "access" | "other";
 /**
  * Safety signal in GUEST text (never pass assistant replies: they ask "is
  * anyone in danger"). Uses the chat guard of lib/keyword-match.ts
- * (`classifyGuardReason` = SAFETY_KEYWORDS plus the gas co-occurrence check):
+ * (deterministic tiers of lib/keyword-match.ts, or the verdict the chat
+ * registered for the message, lib/safety-verdicts.ts):
  * - "danger": gas smell, smoke, fire, sparks, electric shock, carbon
  *   monoxide, injury, leaks and water from the ceiling, "immediate danger".
  *   Gets the HOW_WE_WORK 11 emergency plan.
@@ -643,16 +632,36 @@ export type SafetySignal = "danger" | "access" | "other";
  */
 export function detectSafetySignal(text: string): SafetySignal | null {
   if (!text || !text.trim()) return null;
+  // A message the chat already assessed keeps its verdict (lib/safety-verdicts.ts).
+  const { verdicts, rest } = verdictsInText(text);
+  if (verdicts.includes("danger")) return "danger";
+  const fromRest = detectSafetySignalByKeywords(rest);
+  if (fromRest === "danger") return "danger";
+  if (verdicts.includes("access") || fromRest === "access") return "access";
+  if (verdicts.includes("urgent") || fromRest === "other") return "other";
+  return null;
+}
+
+/**
+ * Keyword-only safety signal (lib/keyword-match.ts classifySafetyTier):
+ * - danger tier: "danger".
+ * - access tier (locked out): "access".
+ * - possible tier: "danger" (fail closed: without an assessment an unclear
+ *   word such as "smoke" or "verletzt" is treated as danger), except police
+ *   alone (a noise complaint, S10): "other".
+ */
+function detectSafetySignalByKeywords(text: string): SafetySignal | null {
+  if (!text || !text.trim()) return null;
   const cleaned = normalizeForMatch(text).replace(SAFETY_NOISE_RE, " ");
   if (DANGER_PHRASE_RE.test(cleaned)) return "danger";
-  if (classifyGuardReason(cleaned) !== "safety") return null;
-  let rest = cleaned;
-  for (const kw of [...ACCESS_SAFETY_KEYWORDS, ...POLICE_KEYWORDS]) {
-    rest = rest.replace(new RegExp(keywordToRegExp(kw).source, "gu"), " ");
+  const tier = classifySafetyTier(cleaned);
+  if (tier.tier === "danger") return "danger";
+  if (tier.tier === "access") return "access";
+  if (tier.tier === "possible") {
+    const onlyPolice = tier.matches.every((m) => POLICE_KEYWORDS.includes(m));
+    return onlyPolice ? "other" : "danger";
   }
-  if (classifyGuardReason(rest) === "safety") return "danger";
-  if (containsAnyKeyword(cleaned, ACCESS_SAFETY_KEYWORDS)) return "access";
-  return "other";
+  return null;
 }
 
 /**
@@ -2179,9 +2188,13 @@ export function syncGuestProgressFromTicketUpdate(
     lastUpdatedAt: timeShort,
   };
 
-  const allBridgeDone = allTickets
-    .filter((t) => t.track === "bridge" && !isInternalTicket(t))
-    .every((t) => t.status === "done");
+  // Same rule as lib/case-closure.ts fixTickets: the fix is the guest-visible
+  // repair work (bridge work only when a case has no repair track). Relief
+  // alone (a heater, a backup key) does not make the problem fixed.
+  const visible = allTickets.filter((t) => !isInternalTicket(t) && !t.isPlanB);
+  const repairWork = visible.filter((t) => t.track === "repair");
+  const fixWork = repairWork.length > 0 ? repairWork : visible.filter((t) => t.track === "bridge");
+  const allBridgeDone = fixWork.length > 0 && fixWork.every((t) => t.status === "done");
 
   if (updatedTicket.status === "done") {
     next.currentStep = Math.max(next.currentStep, allBridgeDone ? 3 : 2);
