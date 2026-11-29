@@ -28,12 +28,16 @@ export function resolveGeminiModel(): string {
 }
 
 /**
- * Returns model-generation-safe provider options.
- * Gemini 2.5 Flash supports `thinkingBudget: 0`, whereas Gemini 3+ and Pro models
- * reject `thinkingBudget: 0` with HTTP 400 INVALID_ARGUMENT.
+ * Returns provider options that turn off thinking for Flash models.
+ *
+ * Flash models (2.5 and later, including the default 3.8 Flash) accept
+ * `thinkingBudget: 0`. Without it, 3.8 Flash spends several hundred thought
+ * tokens per call, which roughly doubles latency and made every structured
+ * call in this app run past its timeout. Pro models reject a zero budget with
+ * HTTP 400, so they keep their default.
  */
 export function getFastGeminiProviderOptions(modelId: string) {
-  if (/gemini-2\.5-flash/i.test(modelId)) {
+  if (/gemini-(2\.5|[3-9](\.\d+)?)-flash/i.test(modelId)) {
     return {
       google: {
         thinkingConfig: {

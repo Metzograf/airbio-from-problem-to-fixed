@@ -10,6 +10,9 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { evaluateCaseClosure } from "@/lib/case-closure";
+import { evaluateAttention, type AttentionItem } from "@/lib/case-attention";
+import { CaseClosureCard } from "@/components/CaseClosureCard";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import type { CaseSummary, ConversationMessage } from "@/lib/data";
@@ -132,9 +135,19 @@ function presetsFor(
 /** Simulated day of the predefined cases (Saturday 28.11.2026, Berlin). */
 const SIMULATED_DAY = "2026-11-28";
 
-/** Inbox bucket of a predefined case, from its stored state. */
+/**
+ * Inbox bucket of a predefined case, from its stored state. "Resolved" uses
+ * the shared closure rule (lib/case-closure.ts), the same as live sessions:
+ * a guest confirmation with repair work still open stays in progress.
+ */
 function bucketOf(state: StoredCaseState): InboxBucket {
-  if (state.guestConfirmed || state.progress?.currentStep === 4) return "resolved";
+  const closed = evaluateCaseClosure({
+    tickets: state.tickets,
+    dispatched: state.dispatchApproved,
+    guestConfirmed: state.guestConfirmed,
+    guestToldFixed: Boolean(state.progress?.awaitingGuestConfirmation),
+  }).canClose;
+  if (closed) return "resolved";
   if (state.handover || state.planActivated || state.dispatchApproved) {
     return "in_progress";
   }
@@ -596,14 +609,9 @@ function readInterpretPayload(
   const interpretation = normalizeInterpretation(p.interpretation);
   if (!interpretation) return { kind: "unavailable", reason };
 
+  // Offline interpretations are served per case (the caseId check above keeps
+  // the sample of one case off another case).
   const source = p.source === "gemini" ? "gemini" : "fixture";
-  // The offline fixture describes S01. Never show it on another case.
-  if (source === "fixture" && caseId !== S01_CASE_ID) {
-    return {
-      kind: "unavailable",
-      reason: "The offline sample interpretation covers S01 only.",
-    };
-  }
   return { kind: "ok", interpretation, source };
 }
 
@@ -921,6 +929,8 @@ export interface CompanyCaseWorkspaceProps {
   initialPredefinedMessages: ConversationMessage[];
   /** Simulation start of the case (bundle.startClockIso), Berlin offset. */
   startClockIso?: string;
+  /** Cross-checks over data/ for this unit (lib/data-signals.ts), team-only. */
+  dataSignals?: AttentionItem[];
 }
 
 /** Simulation start used by lib/data (SIMULATION_START_ISO). */
@@ -958,6 +968,43 @@ function rowFromSimulated(m: SimulatedMessage): CompanyChatRow {
     timestamp: chatTimeLabel(m.timeIso),
     sender: m.role === "team" && m.senderLabel !== "Arbio team" ? m.senderLabel : undefined,
   };
+}
+
+/** "HH:MM" in Europe/Berlin for an epoch time. */
+function berlinClock(ms: number): string {
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Europe/Berlin",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(new Date(ms));
+}
+
+/**
+ * Time of the oldest guest message that nobody has answered yet. Before the
+ * handover an automatic reply counts as an answer; after it only the team.
+ */
+function guestWaitingSince(state: StoredCaseState): number | null {
+  const msgs = state.simulatedMessages ?? [];
+  let since: number | null = null;
+  for (const m of msgs) {
+    const ms = Date.parse(m.timeIso);
+    if (!Number.isFinite(ms)) continue;
+    if (m.role === "guest") {
+      if (since === null && m.source !== "guest_confirmation") since = ms;
+    } else if (m.role === "team" || (m.role === "assistant" && !state.handover)) {
+      since = null;
+    }
+  }
+  return since;
+}
+
+/** Time of the last message the team (not the automatic reply) sent the guest. */
+function lastTeamMessageMs(state: StoredCaseState): number | null {
+  const team = (state.simulatedMessages ?? []).filter((m) => m.role === "team");
+  const last = team[team.length - 1];
+  const ms = last ? Date.parse(last.timeIso) : NaN;
+  return Number.isFinite(ms) ? ms : null;
 }
 
 /** Data history plus the simulated conversation, as sent to /api/interpret. */
@@ -998,6 +1045,7 @@ export function CompanyCaseWorkspace({
   channelName,
   initialPredefinedMessages,
   startClockIso = DEFAULT_START_CLOCK_ISO,
+  dataSignals = [],
 }: CompanyCaseWorkspaceProps) {
   const router = useRouter();
   const [roleView, setRoleView] = useState<RoleView>("Guest Communication");
@@ -1122,6 +1170,31 @@ export function CompanyCaseWorkspace({
     roleView === "All Roles" || roleView === "Guest Communication"
       ? activeTickets
       : activeTickets.filter((t) => t.team === roleView);
+
+  // One closure rule for both modes (lib/case-closure.ts) and the
+  // "needs attention" checks on the simulated case clock.
+  const closureStatus = evaluateCaseClosure({
+    tickets: activeTickets,
+    dispatched: activeDispatchApproved,
+    guestConfirmed: storedPre.guestConfirmed,
+    guestToldFixed: Boolean(activeProgress?.awaitingGuestConfirmation),
+  });
+  const simulatedNowIso =
+    getSimulatedClockIso(storedPre) ?? fallbackClockIso;
+  const attentionItems: AttentionItem[] = [
+    ...evaluateAttention({
+      tickets: activeTickets,
+      dispatched: activeDispatchApproved,
+      severity: activeSeverity ?? "unclear",
+      nowMs: Date.parse(simulatedNowIso),
+      guestWaitingSinceMs: guestWaitingSince(storedPre),
+      emergency: blueprint.patternId === "safety_emergency",
+      lastGuestUpdateMs: lastTeamMessageMs(storedPre),
+      settled: storedPre.guestConfirmed,
+      formatTime: berlinClock,
+    }),
+    ...dataSignals,
+  ];
 
   // Bucket of every case from its stored state: a handed-over case is in
   // progress, a case the guest confirmed is resolved.
@@ -1419,6 +1492,8 @@ export function CompanyCaseWorkspace({
                   )}
                 </div>
               </div>
+
+              <CaseClosureCard closure={closureStatus} attention={attentionItems} />
 
               {/* Case interpretation from /api/interpret (predefined cases) */}
               <InterpretationPanel

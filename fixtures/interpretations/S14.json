@@ -1,0 +1,42 @@
+{
+  "caseType": "Pre-arrival request for travel cot and parking",
+  "severity": "medium",
+  "scope": "reservation",
+  "summary": "Guest arriving 2026-12-02 requested a travel cot for an infant and parking for a rental car.\nArrival is scheduled at 22:30 during building quiet hours (22:00-06:00).\nCot availability and parking options need checking as neither is listed in unit amenities.",
+  "alreadyTried": [
+    "Auto-reply sent acknowledging late self check-in and advising colleagues will respond shortly"
+  ],
+  "escalate": false,
+  "escalationReasons": [],
+  "missingInfo": [
+    "Whether the baby cot from the Top 7 storage room (same building, free after 01.12) can be moved to Top 3",
+    "Availability of on-site parking spaces or parking calendar status for Hofgartengasse 12",
+    "Nearest public parking garage details and rates if on-site parking is unavailable"
+  ],
+  "mitigate": [
+    {
+      "action": "Acknowledge the cot and parking inquiries in Italian, informing the guest that cot availability and parking options are being checked and details will follow shortly, while gently noting the quiet hours starting at 22:00 for their 22:30 arrival.",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 120,
+      "rule": "HOW_WE_WORK Rules: Fix first, compensate second; HOW_WE_WORK Rules: How fast; Hofgarten Residenz: Hausordnung (Auszug)"
+    }
+  ],
+  "repair": [
+    {
+      "action": "Check whether Hofgarten Residenz has a travel cot available in storage or request the cleaning partner (Sauber & Co Wien) to supply and set up a travel cot prior to arrival on 2026-12-02.",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 240,
+      "rule": "HOW_WE_WORK 5.2; HOW_WE_WORK 5.3"
+    },
+    {
+      "action": "Hofgarten Residenz has no parking; identify the nearest public garage to provide to the guest.",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 240,
+      "rule": "HOW_WE_WORK 4.1"
+    }
+  ],
+  "guestMessageDraft": "Gentile Laura, grazie per il vostro messaggio. Stiamo verificando la disponibilità del lettino da campeggio per la vostra bambina e le opzioni di parcheggio per l'auto a noleggio. Vi invieremo un aggiornamento non appena avremo verificato tutti i dettagli. Dato che arriverete verso le 22:30, vi ricordiamo gentilmente che nel palazzo l'orario di silenzio inizia alle 22:00."
+}

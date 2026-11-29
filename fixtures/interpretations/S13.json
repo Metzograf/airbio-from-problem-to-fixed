@@ -1,0 +1,34 @@
+{
+  "caseType": "Pet request inquiry",
+  "severity": "medium",
+  "scope": "reservation",
+  "summary": "Guest Julia inquires if she can bring her small dog (6 kg) for her arrival on 3 December.\nBuilding and unit house rules strictly prohibit pets by owner lease.\nChannel listing settings on Booking.com may inaccurately state 'pets on request'.",
+  "alreadyTried": [
+    "Guest sent message inquiring about bringing a small dog based on Booking.com info",
+    "Auto-reply acknowledged message and promised follow-up from team"
+  ],
+  "escalate": false,
+  "escalationReasons": [],
+  "missingInfo": [
+    "Whether Booking.com listing configuration needs immediate channel sync update regarding pet policy"
+  ],
+  "mitigate": [
+    {
+      "action": "Inform Julia politely that pets are strictly prohibited in the entire building per owner lease agreement, and offer assistance with penalty-free cancellation or alternative arrangements if needed.",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 60,
+      "rule": "Lindenhof house manual; Operational notes: unit (unt-6afae923ccc8); HOW_WE_WORK Rules: How fast"
+    }
+  ],
+  "repair": [
+    {
+      "action": "Flag listing settings to Central Ops to verify and update the pet policy on Booking.com from 'pets on request' to 'no pets allowed' to prevent future misunderstandings.",
+      "team": "Central Ops",
+      "person": "Felix Brandt",
+      "dueInMinutes": 180,
+      "rule": "HOW_WE_WORK Not covered here; Operational notes: unit (unt-6afae923ccc8)"
+    }
+  ],
+  "guestMessageDraft": "Hallo Julia, vielen Dank für deine Nachricht. Leider sind Haustiere im gesamten Gebäude laut Hausordnung und Mietvertrag der Eigentümerin strikt untersagt, weshalb du deinen Hund nicht mitbringen kannst. Es tut uns leid, falls auf Booking.com etwas anderes stand. Bitte gib uns kurz Bescheid, ob du die Buchung trotzdem wahrnehmen möchtest oder ob wir dir bei einer Stornierung helfen sollen."
+}

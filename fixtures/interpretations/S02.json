@@ -1,0 +1,56 @@
+{
+  "caseType": "Smart lock low battery and planned heating maintenance before late check-in",
+  "severity": "high",
+  "scope": "unit",
+  "summary": "Smart lock battery is critically low at 9% before Daniel arrives around 23:30, risking a late-night lockout.\nBuilding heating and hot water are shut off today until ~16:00 for scheduled pump replacement.\nConflicting backup keybox codes exist between unit notes and knowledge base.",
+  "alreadyTried": [
+    "Automatic check-in instructions sent on 2026-11-26 with door codes.",
+    "Guest notified team of late arrival (~23:30) and received auto-confirmation of self check-in."
+  ],
+  "escalate": false,
+  "escalationReasons": [],
+  "missingInfo": [
+    "Confirmation whether the backup keybox code in the bike room is 2580 (unit note) or 1937 (knowledge entry).",
+    "Whether heating and hot water works will complete on schedule by 16:00 as planned by HV Brandl."
+  ],
+  "mitigate": [
+    {
+      "action": "Dispatch Field Ops to replace the 4x AA batteries in the smart lock inside Studio 11 before check-in time (signal sml-a8eb8ee4c426).",
+      "team": "Property Management",
+      "person": "Sophie Wendt",
+      "dueInMinutes": 120,
+      "rule": "HOW_WE_WORK Rules: How fast; HOW_WE_WORK 6.1; Studio 11: door and keypad"
+    },
+    {
+      "action": "Verify the correct code and presence of the physical backup key in the bike room keybox while on site.",
+      "team": "Property Management",
+      "person": "Sophie Wendt",
+      "dueInMinutes": 120,
+      "rule": "HOW_WE_WORK 6.2; Studio 11: door and keypad; Operational notes: unit (unt-04d1cfc2733a)"
+    },
+    {
+      "action": "Send confirmation message to guest reassuring them about their 23:30 arrival and providing arrival support contact.",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 60,
+      "rule": "HOW_WE_WORK Rules: Fix first, compensate second; HOW_WE_WORK 6.1"
+    }
+  ],
+  "repair": [
+    {
+      "action": "Create maintenance job for smart lock battery replacement and test keypad connectivity.",
+      "team": "Property Management",
+      "person": "Sophie Wendt",
+      "dueInMinutes": 180,
+      "rule": "HOW_WE_WORK 7.2; Studio 11: door and keypad"
+    },
+    {
+      "action": "Monitor email notice regarding HV Brandl heating works (08:00 to 16:00) and verify heating/hot water restored before guest's late arrival.",
+      "team": "Guest Communication",
+      "person": "Tomás Ribeiro",
+      "dueInMinutes": 360,
+      "rule": "HOW_WE_WORK 11.2; Lindenhof: heating and hot water"
+    }
+  ],
+  "guestMessageDraft": "Hello Daniel, thank you for letting us know about your arrival time. Arriving around 23:30 is perfectly fine with self check-in using your personal code. We are checking the apartment today to make sure everything is ready for your arrival tonight. If you need any assistance when you get here, our team is on duty and available to help."
+}

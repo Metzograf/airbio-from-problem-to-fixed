@@ -920,7 +920,9 @@ export function checkRuleCitation(rule: string, sources: CitationSources): Citat
   const parts = rule
     .split(";")
     .flatMap((p) => p.split(/\s*,\s*(?=HOW[_ ]WE[_ ]WORK\b)|\s+and\s+(?=HOW[_ ]WE[_ ]WORK\b)/i))
-    .map((p) => stripQuotes(normalizeWhitespace(p)))
+    // The prompt labels entries as `Knowledge entry: "<title>"`; a model that
+    // copies the label still cites the title.
+    .map((p) => stripQuotes(normalizeWhitespace(p).replace(/^knowledge entry:\s*/i, "")))
     .filter(Boolean);
 
   const normalized: string[] = [];

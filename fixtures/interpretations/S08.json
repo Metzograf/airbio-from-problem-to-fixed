@@ -1,0 +1,58 @@
+{
+  "caseType": "Double booking calendar overlap",
+  "severity": "high",
+  "scope": "unit",
+  "summary": "New Expedia booking for Robert overlaps with existing paid booking for Mei from 4 to 6 December.\nBuilding management also emailed the new building door code effective 1 December.\nWifi details in the knowledge base need updating following the 15 November router replacement.",
+  "alreadyTried": [
+    "Automatic booking confirmation message sent to Robert on 26 November"
+  ],
+  "escalate": true,
+  "escalationReasons": [
+    "Calendar conflict requires relocation assessment and inventory rebooking for Robert or Mei",
+    "Unread email from Hausverwaltung contains new entrance door code effective 1 December requiring guide updates"
+  ],
+  "missingInfo": [
+    "Availability of alternative units in the same building or nearby Berlin portfolio for the overlapping dates",
+    "Whether Robert (later booking, 26.11, Expedia) can be moved for 4 to 6 December"
+  ],
+  "mitigate": [
+    {
+      "action": "Investigate alternative relocation options across the Berlin portfolio and hold a suitable unit before contacting either guest",
+      "team": "Central Ops",
+      "person": "Felix Brandt",
+      "dueInMinutes": 120,
+      "rule": "HOW_WE_WORK 10.3; HOW_WE_WORK 10.4"
+    },
+    {
+      "action": "Acknowledge Robert's reservation and confirm that detailed check-in instructions will follow closer to arrival",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 120,
+      "rule": "HOW_WE_WORK Rules: Fix first, compensate second"
+    }
+  ],
+  "repair": [
+    {
+      "action": "Review calendar overlap between reservation rsv-e4c67947410e and rsv-35d51096e409, execute relocation or resolution protocol, and update cleaning plan",
+      "team": "Central Ops",
+      "person": "Felix Brandt",
+      "dueInMinutes": 240,
+      "rule": "HOW_WE_WORK 10.1; HOW_WE_WORK 10.6"
+    },
+    {
+      "action": "Process Hausverwaltung email 809c7b4d-424e-4c9c-a73a-828c40769c48 and update building door code for Am Kanalbogen 7 effective 01.12.2026",
+      "team": "Central Ops",
+      "person": "Felix Brandt",
+      "dueInMinutes": 240,
+      "rule": "Operational notes: property (prp-2907a8a99479); Kanalblick: building door code"
+    },
+    {
+      "action": "Update unit check-in guide with the new router network details from repair job 31906841",
+      "team": "Property Management",
+      "person": "Sophie Wendt",
+      "dueInMinutes": 1440,
+      "rule": "cleaning_and_repairs #31906841"
+    }
+  ],
+  "guestMessageDraft": "Hello Robert, thank you for booking Kanalblick Work and Stay. We will reach out with your full check-in details and arrival information closer to your check-in date. Please let us know if you have any questions in the meantime."
+}

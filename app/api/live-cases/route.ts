@@ -1,3 +1,5 @@
+import { loadDataSignalsForUnit } from "@/lib/data-signals";
+import { S01_UNIT_ID } from "@/lib/data";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import {
@@ -203,6 +205,8 @@ function operatorPayload(liveCase: LiveCaseState | null) {
           missingEventIds: missingRequiredEvents(liveCase, e),
         }))
       : [],
+    // Cross-checks over data/ for the unit of the case (team-only).
+    dataSignals: liveCase ? loadDataSignalsForUnit(liveCase.unitId ?? S01_UNIT_ID) : [],
   };
 }
 

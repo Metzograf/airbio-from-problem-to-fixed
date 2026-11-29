@@ -514,15 +514,26 @@ export function approveAllTicketsDispatch(caseId: string): void {
   const existing = store.get(caseId);
   if (!existing || !existing.planActivated) return;
 
-  const dispatchedTickets = existing.tickets.map((t) =>
-    t.status === "queued"
+  // Due times run on the simulated case clock (data-backed offsets only), so
+  // the team view can flag overdue tickets (lib/case-attention.ts).
+  const dispatchMs = existing.clockIso ? Date.parse(existing.clockIso) : NaN;
+  const dispatchedTickets = existing.tickets.map((t) => {
+    const dueAt =
+      t.dueAt ??
+      (typeof t.dueOffsetMin === "number" && Number.isFinite(dispatchMs)
+        ? new Date(dispatchMs + t.dueOffsetMin * 60_000).toISOString()
+        : undefined);
+    return t.status === "queued"
       ? {
           ...t,
           status: "in_progress" as const,
           adaptedReason: "Approved & dispatched by Guest Communication",
+          ...(dueAt ? { dueAt } : {}),
         }
-      : t
-  );
+      : dueAt
+        ? { ...t, dueAt }
+        : t;
+  });
 
   const nextProgress: GuestProgressState | null = existing.progress
     ? {

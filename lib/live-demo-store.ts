@@ -1,3 +1,4 @@
+import { evaluateCaseClosure } from "@/lib/case-closure";
 import {
   formatReservationPartySize,
   formatReservationStayDates,
@@ -1517,17 +1518,31 @@ export function confirmLiveGuestResolution(caseKey: string): LiveCaseState | nul
     timestamp: time,
   };
 
+  const confirmedTickets = existing.tickets.map((t) =>
+    !t.isPlanB && isGuestVisibleTicket(t) && t.track === "bridge"
+      ? { ...t, status: "done" as const }
+      : t
+  );
+  // Resolved only when the shared closure rule holds; otherwise the case stays
+  // in progress until the team closes the open repair work.
+  const closure = evaluateCaseClosure({
+    tickets: confirmedTickets,
+    dispatched: existing.dispatchApproved,
+    guestConfirmed: true,
+    guestToldFixed: true,
+  });
+
   return saveCase({
     ...existing,
-    resolved: true,
+    resolved: closure.canClose,
     repairedAt: existing.repairedAt ?? nowMs,
     guestConfirmedAt: nowMs,
     lastGuestUpdateAt: nowMs,
-    tickets: existing.tickets.map((t) =>
-      !t.isPlanB && isGuestVisibleTicket(t) && (t.track === "bridge" || t.track === "repair")
-        ? { ...t, status: "done" as const }
-        : t
-    ),
+    // Same rule as the predefined store (lib/case-store.ts): the guest's
+    // confirmation ends the bridge work. Repair tickets are closed by the team
+    // that did the repair (HOW_WE_WORK 7.6), so an open one stays open and
+    // shows up as a closure blocker (lib/case-closure.ts).
+    tickets: confirmedTickets,
     progress: {
       ...existing.progress,
       currentStep: 4,
@@ -1836,7 +1851,10 @@ export function updateLiveTicketStatus(
       : status !== "done"
         ? undefined
         : existing.repairedAt,
-    resolved: allGuestVisibleDone ? existing.resolved : false,
+    // A guest who already confirmed plus the last repair ticket done closes the case.
+    resolved: allGuestVisibleDone
+      ? existing.resolved || existing.guestConfirmedAt !== undefined
+      : false,
     tickets: nextTickets,
     progress: syncGuestProgressFromTicketUpdate(changed, nextTickets, existing.progress, time),
     updatedAt: new Date(nowMs).toISOString(),

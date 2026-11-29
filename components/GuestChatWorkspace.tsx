@@ -422,7 +422,7 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
         typeof result.interpretation === "object" &&
         (typeof result.caseId !== "string" || result.caseId === caseId);
       const source = result?.source === "gemini" ? "gemini" : "fixture";
-      if (!usable || (source === "fixture" && caseId !== "S01")) {
+      if (!usable) {
         markInterpretationUnavailable(caseId);
         return;
       }

@@ -39,6 +39,7 @@ import {
   shouldReplanExistingCase,
 } from "@/lib/case-replanner";
 import {
+  accessCodeRequestNote,
   accessCodeRequestReply,
   advanceWizard,
   answerEquipmentQuestion,
@@ -46,6 +47,7 @@ import {
   findWizardInHistory,
   getWizardOptionLabel,
   isAccessCodeRequestOnly,
+  splitAccessCodeRequest,
   looksLikeProblemReport,
   looksLikeQuestion,
   matchWizardForMessage,
@@ -996,7 +998,15 @@ export async function POST(request: Request) {
 
     const { sessionId, message, imageDataUrl, wizardAnswer } = parsed.data;
     const messages = verifyHistory(parsed.data.messages, sessionId);
-    const trimmedMessage = message.trim();
+    // The full text is what the guest wrote and what the team sees. Routing
+    // uses `trimmedMessage`: a code question next to another concern is split
+    // off (lib/demo-wizards.ts splitAccessCodeRequest), the other concern is
+    // answered normally and the reply gets one neutral "no codes" sentence.
+    const fullMessage = message.trim();
+    const codeSplit = wizardAnswer
+      ? { applies: false, rest: fullMessage }
+      : splitAccessCodeRequest(fullMessage);
+    const trimmedMessage = codeSplit.rest;
 
     if (imageDataUrl && imageDataUrl.length > MAX_IMAGE_DATA_URL_CHARS) {
       return NextResponse.json(
@@ -1059,7 +1069,22 @@ export async function POST(request: Request) {
       );
     }
 
-    const detectedLang = detectLanguage(trimmedMessage);
+    const detectedLang = detectLanguage(fullMessage);
+    /** guardReply plus the split-off code note (team takes over access, HOW_WE_WORK 6.1). */
+    const guardTurn = (
+      result: { reply: string; sources: string[]; handover: boolean },
+      language: WizardLanguage
+    ) => {
+      const guarded = guardReply(result, language);
+      if (!codeSplit.applies || /\bcodes?\b/i.test(guarded.reply)) return guarded;
+      return {
+        reply: `${guarded.reply} ${accessCodeRequestNote(language)}`.trim(),
+        sources: guarded.sources.includes("HOW_WE_WORK 6.1")
+          ? guarded.sources
+          : [...guarded.sources, "HOW_WE_WORK 6.1"],
+        handover: true,
+      };
+    };
     const existingCase = sessionId ? getLiveCase(sessionId) : null;
 
     // 2a. Deterministic answers that need neither the replanner, a wizard
@@ -1076,11 +1101,11 @@ export async function POST(request: Request) {
         loadAllAiEligibleKnowledge()
       );
       if (direct) {
-        const guarded = guardReply(direct, detectedLang);
+        const guarded = guardTurn(direct, detectedLang);
         const recorded = recordTurn({
           sessionId,
           unitName,
-          userText: trimmedMessage,
+          userText: fullMessage,
           hasImage,
           imageDataUrl,
           result: guarded,
@@ -1122,13 +1147,13 @@ export async function POST(request: Request) {
           guestMessage: trimmedMessage,
           detectedLanguage: detectedLang,
         });
-        const guarded = guardReply(
+        const guarded = guardTurn(
           activeCaseFollowUpReply(trimmedMessage, detectedLang, replan.reply, replan.sources),
           detectedLang
         );
         const updated = recordReplannedChatTurn({
           sessionId,
-          userText: trimmedMessage,
+          userText: fullMessage,
           hasImage,
           imageDataUrl: storableImage(hasImage, imageDataUrl),
           // The chat shows exactly the guarded reply; the replanner's guest
@@ -1188,14 +1213,14 @@ export async function POST(request: Request) {
         const wizardId = (answeringOpenWizard
           ? wizardContext.activeWizardId
           : wizardContext.recentWizardId) as string;
-        const guarded = guardReply(wizardFreeTextReply(wizardId, detectedLang), detectedLang);
+        const guarded = guardTurn(wizardFreeTextReply(wizardId, detectedLang), detectedLang);
         const handoverSummary = guardHandoverSummary(
           `${wizardTitle(wizardId) ?? "Wizard"}: guest wrote "${trimmedMessage.slice(0, 160)}"`
         );
         const recorded = recordTurn({
           sessionId,
           unitName,
-          userText: trimmedMessage,
+          userText: fullMessage,
           hasImage,
           imageDataUrl,
           result: guarded,
@@ -1222,7 +1247,7 @@ export async function POST(request: Request) {
         // Log the opening turn so the first guest message shows up in /company.
         // Locked out and building emergencies notify the team right away
         // (HOW_WE_WORK 6.1, 11.3); the wizard still runs as self-help.
-        const opening = guardReply(
+        const opening = guardTurn(
           {
             reply: wizardMatch.introReply,
             sources: wizardMatch.sources,
@@ -1234,7 +1259,7 @@ export async function POST(request: Request) {
         const recorded = recordTurn({
           sessionId,
           unitName,
-          userText: trimmedMessage,
+          userText: fullMessage,
           hasImage,
           imageDataUrl,
           result: openingIntact
@@ -1313,7 +1338,7 @@ export async function POST(request: Request) {
         }
 
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 12000);
+        const timeoutId = setTimeout(() => controller.abort(), 18_000);
 
         try {
           const { object } = await generateObject({
@@ -1328,7 +1353,7 @@ export async function POST(request: Request) {
 
           const answerLang: WizardLanguage = object.language;
           // Empty sources stay empty: no pseudo-source is invented.
-          const guarded = guardReply(
+          const guarded = guardTurn(
             {
               reply: object.reply.replace(/!/g, "."),
               sources: filterModelSources(object.sources, sampleUnit, knowledge),
@@ -1355,7 +1380,7 @@ export async function POST(request: Request) {
           const recorded = recordTurn({
             sessionId,
             unitName,
-            userText: trimmedMessage,
+            userText: fullMessage,
             hasImage,
             imageDataUrl,
             result: guarded,
@@ -1394,7 +1419,7 @@ export async function POST(request: Request) {
     }
 
     // 6. Deterministic bilingual repo-grounded fallback
-    const fallback = guardReply(
+    const fallback = guardTurn(
       runGroundedFallback(
         trimmedMessage,
         detectedLang,
@@ -1409,7 +1434,7 @@ export async function POST(request: Request) {
     const recorded = recordTurn({
       sessionId,
       unitName,
-      userText: trimmedMessage,
+      userText: fullMessage,
       hasImage,
       imageDataUrl,
       result: fallback,

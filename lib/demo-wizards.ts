@@ -1199,6 +1199,42 @@ export function isAccessCodeRequestOnly(message: string): boolean {
   return ACCESS_CONTEXT_RE.test(lower) || lower.trim().length <= 60;
 }
 
+/**
+ * Splits a message that asks for an access code next to another concern
+ * ("The wifi is down. Also what is the door code?"). Each sentence is checked
+ * on its own, so a "not working" in the wifi sentence does not turn the code
+ * question into a lock-out. `applies` is true only when at least one sentence
+ * is a plain code request and at least one other sentence remains; `rest`
+ * then holds the other sentences for normal routing.
+ */
+export function splitAccessCodeRequest(message: string): {
+  applies: boolean;
+  rest: string;
+} {
+  const sentences = message
+    .split(/(?<=[.?!])\s+|\n+|\s+(?=(?:also|and also|außerdem|ausserdem|und noch)\b)/i)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (sentences.length < 2) return { applies: false, rest: message };
+  const codeSentences = sentences.filter((s) => isAccessCodeRequestOnly(s));
+  const others = sentences.filter((s) => !codeSentences.includes(s));
+  if (codeSentences.length === 0 || others.length === 0) {
+    return { applies: false, rest: message };
+  }
+  // A lock-out anywhere in the message is handled as a lock-out, not split.
+  if (others.some((s) => LOCKOUT_RE.test(s) && ACCESS_CONTEXT_RE.test(s))) {
+    return { applies: false, rest: message };
+  }
+  return { applies: true, rest: others.join(" ") };
+}
+
+/** One sentence added to a reply when a split-off code question was answered. */
+export function accessCodeRequestNote(lang: WizardLanguage): string {
+  return lang === "de"
+    ? "Codes kann ich in diesem Chat aus Sicherheitsgründen nicht teilen, beim Zugang hilft dir unser Team."
+    : "For your safety, I cannot share codes in this chat; our team will help you with access.";
+}
+
 /** Neutral reply to a code question (HOW_WE_WORK 6.1: the team gives access after checking). */
 export function accessCodeRequestReply(lang: WizardLanguage): {
   reply: string;

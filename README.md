@@ -36,7 +36,7 @@ Two modes: **predefined** (one of the 14 situations from `data/`, no API key nee
 
    - `GOOGLE_GENERATIVE_AI_API_KEY`: Google AI Studio API key for Gemini.
    - `GEMINI_MODEL`: model id. When unset, `lib/gemini-model.ts` uses `gemini-3.8-flash`; a set value always wins (retired 1.5 and 2.0 ids fall back to the default).
-   - `USE_FIXTURE`: `1` skips Gemini. `/api/interpret` returns the checked S01 fixture for S01 and `available: false` for other cases; `/api/auto-reply`, `/api/demo/chat` and `/api/live-cases/refine` use their fixture and rule-based fallbacks.
+   - `USE_FIXTURE`: `1` skips Gemini. `/api/interpret` returns the offline interpretation of the case (see Offline interpretations); `/api/auto-reply`, `/api/demo/chat` and `/api/live-cases/refine` use their fixture and rule-based fallbacks.
    - `GRADIUM_API_KEY`, `GRADIUM_REGION`, `GRADIUM_STT_URL`: speech-to-text for the live guest chat.
    - `ARBIO_OPERATOR_TOKEN`: operator secret for `/company` and the operator APIs. Required in production (see Operator access).
    - `TAVILY_API_KEY` (optional): operator-side web search in the refine panel (see Web search).
@@ -101,7 +101,31 @@ Storage is a JSON file at `.runtime/learning-memory.json` (gitignored) plus an i
 - **Safety reports:** gas, smoke, fire, sparks, water from the ceiling and similar reports (English, German, French, Spanish, Italian) get the 112 line first, mark the live case urgent and switch it to an emergency plan built from HOW_WE_WORK 11 (first message within 5 minutes, on-call property management, updates every 30 minutes). The guest card shows the 112 line at once; the emergency tickets wait for dispatch.
 - **Shifts:** ticket owners follow the Saturday roster in `data/people.json` by Berlin time (Guest Communication Lena 07–15, Tomás 15–23, Marek night phone; Central Ops Felix 09–17, otherwise carried by Guest Communication).
 - **Refine:** `/api/live-cases/refine` returns a proposal only. Owners come from the Saturday roster (Guest Experience works Mon to Fri only, so it is never assigned on Saturday), guest-facing ticket fields are never changed, new tickets are internal, and a model proposal that adds a time, amount or promise not already in the case is replaced by the rule-based result.
-- **Tests:** `tests/` cover the design contract (no hex colors, no shadows, no emojis or exclamation marks in UI chrome), that `data/` is unchanged, that no access secret appears in guest copy, keyword recall and false positives, the draft builder, learned memory and operator auth, and that facts mirrored in `lib/playbooks.ts` match `data/`.
+- **Cross-checks:** `lib/data-signals.ts` reads other systems in `data/` for the unit of a case: a smart lock below 20% battery before the next arrival, two overlapping live stays in the unit (HOW_WE_WORK 10.1), and unread emails in the ops mailbox about the building (matched by street, building side and door number). The team view lists them under NEEDS ATTENTION with their record id, and `/api/interpret` gets them together with the neighbouring stays and the cleaning plan of the unit. Nothing from here goes to a guest.
+- **No codes in drafts:** every access code, wifi password and mailbox door code is replaced by `[code removed]` in a suggested guest draft before the team sees it.
+- **Tests:** `tests/` cover the design contract (no hex colors, no shadows, no emojis or exclamation marks in UI chrome), that `data/` is unchanged, that no access secret appears in guest copy, keyword recall and false positives, the draft builder, learned memory and operator auth, that facts mirrored in `lib/playbooks.ts` match `data/`, the closure rule, the attention checks, the data cross-checks, the code-question split, and that every situation has an offline interpretation without secrets.
+
+## When a case is done
+
+`lib/case-closure.ts` is the one closure rule for predefined cases and live sessions (HOW_WE_WORK Rules, "When a case is done"; 7.6):
+
+- The fix counts as confirmed when every guest-visible repair ticket is done (cases without a repair track use their bridge tickets). The guest confirming does not close repair work; the team does.
+- The guest counts as told when they confirmed, or when an approved update said it is fixed.
+- Internal tickets (owner, compensation) never block or close a case. They are listed as follow-ups.
+
+The CASE CLOSURE card in `/company` lists what still blocks closure. A case moves to Resolved only when the rule holds.
+
+## Needs attention
+
+`lib/case-attention.ts` flags, on the case clock (simulated in predefined mode, real time in live mode): tickets past their due time, a guest waiting for an answer longer than "How fast" allows for the severity (urgent 5 minutes, high 2 hours), and an emergency case without a guest update for 30 minutes (HOW_WE_WORK 11.4). The data cross-checks above appear in the same card.
+
+## Offline interpretations
+
+Every situation has an interpretation that is served when Gemini is off, fails or times out (`/api/interpret`, 30 s): S01 from the hand-checked `fixtures/s01-interpretation.json`, S02 to S14 from `fixtures/interpretations/`. Those were recorded with `node scripts/record-interpretations.mjs --base <dev server>` (Gemini output at the 10:00 snapshot whose citations all passed the server check), then fact-checked against `data/` and corrected by hand. Re-record and re-check them after changing the prompt or the data.
+
+## Model latency
+
+Flash models run with thinking off (`lib/gemini-model.ts`); with thinking on, 3.8 Flash took about 35 s per interpretation and every call ran past its timeout. Measured with thinking off: interpretation 5 to 18 s, auto-reply 3 to 8 s. Timeouts: interpretation 30 s, auto-reply 15 s, live chat 18 s, refine 25 s. Each falls back to the offline or rule-based path.
 
 ## Known limitations
 
@@ -111,6 +135,7 @@ Storage is a JSON file at `.runtime/learning-memory.json` (gitignored) plus an i
 - Only S01, S04 and S09 have event timelines; events are replayed by clicking. An event that answers a scripted guest message waits until that message was sent (predefined mode), and an event that depends on an earlier one waits for it (both modes). The data has no "technician came" step, so the conditional 16:45 event is gated on the 11:40 offer only.
 - Event drafts carry the scenario's clock times; a time that is already past on the case clock is removed from guest drafts and shown as "CONFIRMING TIME".
 - Live sessions use the Loft 31 unit data.
+- A guest message with a code question next to another concern is split by sentence: the other concern is answered, and the reply adds one sentence that codes are not shared in chat (live chat only; the predefined auto-reply hands such messages over).
 - Operator access is a single shared token, not per-user accounts.
 
 ## Design pipeline

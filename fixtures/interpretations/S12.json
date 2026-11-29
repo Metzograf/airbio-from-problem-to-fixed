@@ -1,0 +1,48 @@
+{
+  "caseType": "Post-stay compensation request for past heating outage",
+  "severity": "medium",
+  "scope": "reservation",
+  "summary": "Guest from completed stay (10-14 Nov) was promised a post-stay follow-up regarding compensation after a night without heating.\nHe is demanding a 40% refund today under threat of a bad review, with the review window closing today.\nNo follow-up was recorded, requiring review of compensation eligibility and approval.",
+  "alreadyTried": [
+    "Boiler reset attempted on 11 Nov (failed with F.28)",
+    "Electric heater provided on 11 Nov by Sophie Wendt (job #31370298)",
+    "Boiler repaired on 12 Nov by Haustechnik Kowalczyk (job #31360996)",
+    "Agent promised follow-up from Guest Experience after checkout, but none was sent"
+  ],
+  "escalate": true,
+  "escalationReasons": [
+    "Guest requests 40% refund which exceeds standard frontline handling and requires Guest Experience/management approval",
+    "Threat of negative review on final day of Airbnb review window",
+    "Previous team promise of follow-up was left unfulfilled for two weeks"
+  ],
+  "missingInfo": [
+    "Booking total is 585.30 EUR (40% = 234.12 EUR); confirm the Guest Communication compensation limit",
+    "Specific limits for Guest Communication compensation authority vs. Guest Experience approval threshold"
+  ],
+  "mitigate": [
+    {
+      "action": "Acknowledge Owen's message, sincerely apologize for the delay in following up after his stay, and advise that the compensation request is being reviewed today.",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 60,
+      "rule": "HOW_WE_WORK Rules: Hand over to a team, not a person; HOW_WE_WORK Rules: How fast"
+    }
+  ],
+  "repair": [
+    {
+      "action": "Decide a gesture within Guest Communication limits today; hand any amount above the limits to Guest Experience for Monday. A review threat does not change the amount.",
+      "team": "Guest Communication",
+      "person": "Tomás Ribeiro",
+      "dueInMinutes": 180,
+      "rule": "HOW_WE_WORK Rules: Compensation"
+    },
+    {
+      "action": "Check status of the replacement boiler quote from Haustechnik Kowalczyk noted in job #31360996 and operational notes for Lindenhof Grundbesitz GmbH.",
+      "team": "Property Management",
+      "person": "Sophie Wendt",
+      "dueInMinutes": 480,
+      "rule": "Operational notes: unit (unt-a80ad179fd0b); cleaning_and_repairs #31360996"
+    }
+  ],
+  "guestMessageDraft": "Dear Owen, thank you for following up, and please accept our sincere apologies for the delay. We are very sorry that nobody reached out to you as promised after your stay. We are currently reviewing your request regarding compensation for the night without heating and will update you directly with a decision as soon as possible today."
+}

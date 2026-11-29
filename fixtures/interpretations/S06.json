@@ -1,0 +1,45 @@
+{
+  "caseType": "Late check-out request conflict and faulty smoke detector",
+  "severity": "high",
+  "scope": "unit",
+  "summary": "Guest Hoffmann requests late check-out until 13:00 after a sleepless night caused by a beeping smoke detector.\nIncoming guest arrives today at 15:00 while cleaning takes 3 hours, ruling out a stay until 13:00.\nThe smoke detector needs replacement before the next guest arrives.",
+  "alreadyTried": [
+    "Guest Hoffmann wrapped the beeping smoke detector in a towel at 03:40, but it did not help."
+  ],
+  "escalate": true,
+  "escalationReasons": [
+    "Late check-out request until 13:00 directly conflicts with incoming guest turnover and cleaning duration (3 hours required).",
+    "Defective smoke detector in kids bedroom requires replacement before next check-in.",
+    "Unanswered overnight emergency complaints regarding noise disturbance from safety equipment."
+  ],
+  "missingInfo": [
+    "Confirmation whether cleaner Dario Lukić or Katharina Gruber can swap the faulty smoke detector using spare inventory before check-in.",
+    "Guest Hoffmann's exact current status and willingness to check out promptly with alternative luggage solutions."
+  ],
+  "mitigate": [
+    {
+      "action": "Inform Markus that checkout cannot be extended until 13:00 due to arriving guests and a 3-hour turnover clean, offer locker options at Hauptbahnhof, and instruct on twisting off the beeping detector.",
+      "team": "Guest Communication",
+      "person": "Lena Hartmann",
+      "dueInMinutes": 15,
+      "rule": "HOW_WE_WORK 1.2; HOW_WE_WORK 1.3; HOW_WE_WORK 7.1; Hofgarten: smoke detectors; Luggage storage Vienna"
+    },
+    {
+      "action": "Coordinate with cleaner Dario Lukić regarding schedule adjustment and confirm prompt entry for departure cleaning.",
+      "team": "Sauber & Co Wien",
+      "person": "Dario Lukić",
+      "dueInMinutes": 30,
+      "rule": "HOW_WE_WORK 1.2; Operational notes: unit (unt-7c8c5824772c)"
+    }
+  ],
+  "repair": [
+    {
+      "action": "Create maintenance job for faulty smoke detector in bedroom 2 and coordinate replacement using spare detector from Vienna office.",
+      "team": "Property Management",
+      "person": "Katharina Gruber",
+      "dueInMinutes": 60,
+      "rule": "HOW_WE_WORK 7.2; Hofgarten: smoke detectors"
+    }
+  ],
+  "guestMessageDraft": "Hallo Markus, bitte entschuldige die unruhige Nacht und unsere späte Rückmeldung. Du kannst den Rauchmelder durch leichtes Drehen von der Deckenhalterung abnehmen, damit das Piepen aufhört. Da heute neue Gäste anreisen und die Reinigung drei Stunden dauert, können wir einen Check-out bis 13:00 Uhr leider nicht ermöglichen. Gepäckschließfächer stehen dir direkt am Hauptbahnhof zur Verfügung. Bitte setze den Rauchmelder danach wieder in die Halterung ein, das ist gesetzlich vorgeschrieben."
+}
