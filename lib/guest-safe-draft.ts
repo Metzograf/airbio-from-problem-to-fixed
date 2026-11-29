@@ -515,9 +515,11 @@ export function isConfirmedWindowLabel(text: string): boolean {
  * ("Monday at 08:00", "tomorrow 09:00") counts as future, because the case
  * clock has no date to compare it with.
  */
-const SAME_DAY_WORD = /\b(today|tonight|heute|this (afternoon|evening|morning))\b/i;
+const SAME_DAY_WORD =
+  /(?<![\p{L}])(today|tonight|heute|this (afternoon|evening|morning)|aujourd'hui|ce soir|hoy|esta (tarde|noche)|oggi|stasera)(?![\p{L}])/iu;
+// Day words in the five guest languages (drafts written by lib/guest-draft-writer).
 const OTHER_DAY_WORD =
-  /\b(tomorrow|morgen|monday|montag|tuesday|dienstag|wednesday|mittwoch|thursday|donnerstag|friday|freitag|saturday|samstag|sunday|sonntag|mon|tue|wed|thu|fri|sat|sun)\b/i;
+  /(?<![\p{L}])(tomorrow|morgen|monday|montag|tuesday|dienstag|wednesday|mittwoch|thursday|donnerstag|friday|freitag|saturday|samstag|sunday|sonntag|mon|tue|wed|thu|fri|sat|sun|demain|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche|mañana|lunes|martes|miércoles|jueves|viernes|sábado|domingo|domani|lunedì|martedì|mercoledì|giovedì|venerdì|sabato|domenica)(?![\p{L}])/iu;
 function toMinutes(hhmm: string): number | null {
   const m = /^\s*([01]?\d|2[0-3])[:.]([0-5]\d)\s*$/.exec(hhmm);
   return m ? Number(m[1]) * 60 + Number(m[2]) : null;

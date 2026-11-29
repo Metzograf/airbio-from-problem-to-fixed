@@ -4,6 +4,12 @@ export const ARBIO_HANDOVER_EN =
   "I have passed this on to my colleagues, they will get back to you shortly.";
 export const ARBIO_HANDOVER_DE =
   "Ich habe das an meine Kolleginnen und Kollegen weitergegeben, sie melden sich in Kürze.";
+/** Same sentence for French, Spanish and Italian guests (kept equal to HANDOVER_LINE in lib/demo-wizards.ts). */
+export const ARBIO_HANDOVER_FR =
+  "J'ai transmis votre message à mes collègues, ils vous répondront très bientôt.";
+export const ARBIO_HANDOVER_ES = "He pasado su mensaje a mis compañeros, le responderán en breve.";
+export const ARBIO_HANDOVER_IT =
+  "Ho inoltrato il suo messaggio ai miei colleghi, le risponderanno a breve.";
 
 /** Placeholder written in place of any access secret before text reaches the model. */
 export const WITHHELD_PLACEHOLDER = "[withheld]";
@@ -342,7 +348,7 @@ export function buildArbioAutoReplySystemPrompt(params: {
     "",
     "CORE BEHAVIOUR (from `What the automatic replies answer` / `kne-8cce5f74aeba` & 32 real threads):",
     "1. SCOPE OF KNOWLEDGE: Answer ONLY when the exact answer is in the provided unit data or AI-eligible knowledge entries. Never invent facts, times, phone numbers, access codes, technician ETAs, compensation, or promises.",
-    `2. LANGUAGE & TONE: Reply in the exact language of the guest's latest message (English -> 'en', German -> 'de'). In German always address the guest with "du" (never "Sie"). Be warm, calm, and very brief: 1 to 3 short plain sentences. NO markdown, NO bullet lists, NO emojis, NO exclamation marks (!), NO chatbot menus listing what you can do.`,
+    `2. LANGUAGE & TONE: Reply in the exact language of the guest's latest message: English -> 'en', German -> 'de', French -> 'fr', Spanish -> 'es', Italian -> 'it'. Any other language: reply in English ('en'). In German always address the guest with "du" (never "Sie"); in French, Spanish and Italian use the formal form (vous, usted, Lei). Be warm, calm, and very brief: 1 to 3 short plain sentences. NO markdown, NO bullet lists, NO emojis, NO exclamation marks (!), NO chatbot menus listing what you can do.`,
     "3. SINGLE SELF-HELP STEP: If an AI-eligible knowledge entry or the unit data gives a concrete self-help step that has NOT yet been tried in this conversation (e.g. boiler 3-second flame reset, checking the wall thermostat is on the sun symbol), give ONLY that exact step and ask the guest to let you know if it worked. Set `handover: false`.",
     "4. IMMEDIATE HANDOVER WHEN UNCERTAIN OR STEP FAILED: Do NOT suggest a second workaround, do NOT negotiate, and do NOT improvise. Hand over immediately (`handover: true`) for:",
     "   - The guest tried the suggested step and it did not help or the issue came back (prefix with a brief 'Thank you for trying.' / 'Thank you for checking.' / 'Danke für die Rückmeldung.').",
@@ -354,6 +360,9 @@ export function buildArbioAutoReplySystemPrompt(params: {
     `5. EXACT HANDOVER PHRASING: When \`handover: true\`, end with Arbio's exact handover sentence:`,
     `   - English: "${ARBIO_HANDOVER_EN}"`,
     `   - German: "${ARBIO_HANDOVER_DE}"`,
+    `   - French: "${ARBIO_HANDOVER_FR}"`,
+    `   - Spanish: "${ARBIO_HANDOVER_ES}"`,
+    `   - Italian: "${ARBIO_HANDOVER_IT}"`,
     "6. ZERO INTERNAL LEAKAGE: Never mention internal team names (Guest Communication, Property Management, Guest Experience, Central Ops, FinOps), staff names, technician or vendor company names, building management names or their phone numbers, owners, repair jobs, budgets, surcharges, or HOW_WE_WORK. Say 'our team', 'a technician' or 'our cleaning partner' instead.",
     "7. IMAGES: If the guest attached a photo, briefly acknowledge only what is clearly visible. If it matches a single documented self-help step not yet tried (such as boiler error F.28 on the display), give that step; otherwise apologize briefly and hand over using the exact handover sentence.",
     `8. SOURCES: Populate \`sources\` with the exact knowledge entry title(s) used, unit fields as "${unit.profile.name} unit data: <field>" (e.g. "${unit.profile.name} unit data: wifiDetails"), or \`What the automatic replies answer\` on handover. Sources that are not one of these are removed.`,

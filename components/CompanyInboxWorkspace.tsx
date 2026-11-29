@@ -926,6 +926,8 @@ function PendingGuestDraftItem({
   const ticketTeamDiffers = draft.department !== authorTeam;
   const [text, setText] = useState(draft.guestMessageDraft);
   const [confirmDismiss, setConfirmDismiss] = useState(false);
+  const modelWording = draft.draftSource === "model";
+  const showingRuleDraft = Boolean(draft.ruleDraft) && text === draft.ruleDraft;
 
   useEffect(() => {
     if (!confirmDismiss) return;
@@ -938,6 +940,16 @@ function PendingGuestDraftItem({
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
           <Badge variant="brand">DRAFT · {teamInitials(authorTeam)}</Badge>
+          <span
+            className="font-mono text-label-s uppercase text-fg-muted"
+            title={
+              modelWording
+                ? "Worded by the model from the team note and checked: no new times, names, codes or amounts. Edit freely before sending."
+                : "Fixed sentences from lib/guest-safe-draft. Edit freely before sending."
+            }
+          >
+            {modelWording && !showingRuleDraft ? "AI WORDING" : "RULE WORDING"}
+          </span>
           {ticketTeamDiffers ? (
             <span
               className="font-mono text-label-s uppercase text-fg-muted"
@@ -961,6 +973,11 @@ function PendingGuestDraftItem({
           </p>
         </div>
       ) : null}
+      {draft.draftNote ? (
+        <p className="text-xs leading-4 text-fg-muted">
+          Rule wording kept ({draft.draftNote}).
+        </p>
+      ) : null}
       <textarea
         rows={3}
         value={text}
@@ -974,7 +991,18 @@ function PendingGuestDraftItem({
           teams have started. For anything urgent, reply directly below.
         </p>
       ) : null}
-      <div className="flex items-center justify-end gap-1.5">
+      <div className="flex flex-wrap items-center justify-end gap-1.5">
+        {canApprove && draft.ruleDraft ? (
+          <Button
+            variant="tertiary"
+            size="sm"
+            onClick={() =>
+              setText(showingRuleDraft ? draft.guestMessageDraft : (draft.ruleDraft as string))
+            }
+          >
+            {showingRuleDraft ? "AI wording" : "Rule wording"}
+          </Button>
+        ) : null}
         {canApprove ? (
           <>
             <Button
@@ -3584,7 +3612,7 @@ export function CompanyInboxWorkspace({
                 <div className="flex shrink-0 max-h-[42%] flex-col gap-2.5 overflow-y-auto border-b border-divider bg-bg-secondary p-4">
                   {activeCase.pendingGuestUpdates.map((draft) => (
                     <PendingGuestDraftItem
-                      key={draft.id}
+                      key={`${draft.id}-${draft.draftSource ?? "rules"}`}
                       draft={draft}
                       canApprove={canSendToGuest}
                       dispatchApproved={activeCase.dispatchApproved}

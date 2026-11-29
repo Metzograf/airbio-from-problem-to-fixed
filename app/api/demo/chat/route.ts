@@ -43,6 +43,12 @@ import {
 } from "@/lib/case-replanner";
 import {
   accessCodeRequestNote,
+  detectReplyLanguage,
+  EMERGENCY_LINE,
+  HANDOVER_LINE,
+  HUMAN_HANDOVER_NO_MODEL,
+  NO_CODES_LINE,
+  type ReplyLanguage,
   accessCodeRequestReply,
   advanceWizard,
   wizardAllowedForUnit,
@@ -158,7 +164,7 @@ type DiagnosticQuestion = z.infer<typeof DiagnosticQuestionSchema>;
 
 const GeminiReplySchema = z.object({
   reply: z.string(),
-  language: z.enum(["en", "de"]),
+  language: z.enum(["en", "de", "fr", "es", "it"]),
   sources: z.array(z.string()),
   handover: z.boolean(),
   confidence: z.number().min(0).max(1).optional(),
@@ -169,6 +175,36 @@ const GeminiReplySchema = z.object({
 
 const SRC_AUTO_REPLY = "What the automatic replies answer";
 const SRC_EMERGENCY = "Lindenhof house rules: fireSafetyInstructions (Emergency)";
+/** Rule behind the "a person takes over" reply when the model is not available. */
+const SRC_NO_MODEL = "Automatic assistant unavailable: handed to the team";
+
+/**
+ * Reply when the model is not available (no key, error or timeout): the
+ * request goes straight to a person, said in the guest's language. Danger
+ * keeps the 112 line first (HOW_WE_WORK 11.1); a code or password question
+ * keeps the "no codes in this chat" sentence (HOW_WE_WORK 6.1, 8.1).
+ */
+function humanHandoverReply(
+  language: ReplyLanguage,
+  opts: { danger: boolean; codes: boolean; modelAvailable?: boolean }
+): { reply: string; sources: string[]; handover: boolean } {
+  const parts = [
+    opts.danger ? EMERGENCY_LINE[language] : "",
+    opts.codes ? NO_CODES_LINE[language] : "",
+    // A danger report never goes to the model, also when it is available:
+    // then the plain handover sentence, not "the assistant is not available".
+    opts.danger || opts.modelAvailable ? HANDOVER_LINE[language] : HUMAN_HANDOVER_NO_MODEL[language],
+  ].filter(Boolean);
+  return {
+    reply: parts.join(" "),
+    sources: [
+      ...(opts.danger ? ["HOW_WE_WORK 11.1"] : []),
+      ...(opts.codes ? ["HOW_WE_WORK 6.1"] : []),
+      ...(opts.danger || opts.modelAvailable ? [SRC_AUTO_REPLY] : [SRC_NO_MODEL]),
+    ],
+    handover: true,
+  };
+}
 
 function readDataFile<T>(fileName: string): T {
   const fullPath = path.join(process.cwd(), "data", fileName);
@@ -914,6 +950,8 @@ function historyHasHandover(history: ChatHistoryItem[]): boolean {
       m.role !== "user" &&
       (m.text.includes(ARBIO_HANDOVER_EN) ||
         m.text.includes(ARBIO_HANDOVER_DE) ||
+        Object.values(HANDOVER_LINE).some((line) => m.text.includes(line)) ||
+        Object.values(HUMAN_HANDOVER_NO_MODEL).some((line) => m.text.includes(line)) ||
         /passed this (on )?to our team|an unser team weitergegeben/i.test(m.text))
   );
 }
@@ -1125,6 +1163,16 @@ export async function POST(request: Request) {
     }
 
     const detectedLang = detectLanguage(fullMessage);
+    // French, Spanish or Italian without the model: the fixed English and
+    // German answers below would reach the guest in the wrong language, so
+    // the request goes straight to a person (said in the guest's language).
+    const replyLang = detectReplyLanguage(fullMessage);
+    // The fixed answers (direct answers, guides, follow-up acknowledgement)
+    // exist in English and German only. A French, Spanish or Italian guest
+    // skips them: the model answers in their language, and without the model
+    // a person takes over (said in their language).
+    const otherLanguage = replyLang !== "en" && replyLang !== "de";
+    const otherLanguageWithoutModel = otherLanguage && !isGeminiConfigured();
     /** guardReply plus the split-off code note (team takes over access, HOW_WE_WORK 6.1). */
     const guardTurn = (
       result: { reply: string; sources: string[]; handover: boolean },
@@ -1149,7 +1197,7 @@ export async function POST(request: Request) {
     //     nor the model: thanks / acknowledgements (no new handover), plain
     //     access code questions (neutral "no codes" handover) and equipment
     //     questions answered from this unit's data.
-    if (trimmedMessage && !hasImage) {
+    if (trimmedMessage && !hasImage && !otherLanguage) {
       const direct = directGuestReply(
         trimmedMessage,
         detectedLang,
@@ -1205,10 +1253,18 @@ export async function POST(request: Request) {
           guestMessage: trimmedMessage,
           detectedLanguage: detectedLang,
         });
-        const guarded = guardTurn(
-          activeCaseFollowUpReply(trimmedMessage, detectedLang, replan.reply, replan.sources),
-          detectedLang
-        );
+        const guarded = otherLanguage
+          ? humanHandoverReply(replyLang, {
+              danger: isDangerMessage(trimmedMessage),
+              codes: codeSplit.applies,
+              // The team already has the case: the plain handover sentence,
+              // unless the model is not there to answer anything else.
+              modelAvailable: isGeminiConfigured(),
+            })
+          : guardTurn(
+              activeCaseFollowUpReply(trimmedMessage, detectedLang, replan.reply, replan.sources),
+              detectedLang
+            );
         const updated = recordReplannedChatTurn({
           sessionId,
           userText: fullMessage,
@@ -1249,7 +1305,11 @@ export async function POST(request: Request) {
     //    emergency), answer directly without asking redundant questions.
     const WIZARD_CONFIDENCE_THRESHOLD = 0.8;
     const specificity = assessMessageSpecificity(trimmedMessage, messages);
-    if (trimmedMessage && specificity.confidence < WIZARD_CONFIDENCE_THRESHOLD) {
+    if (
+      trimmedMessage &&
+      !otherLanguage &&
+      specificity.confidence < WIZARD_CONFIDENCE_THRESHOLD
+    ) {
       const rawWizardMatch = matchWizardForMessage(trimmedMessage, detectedLang);
       // Step-by-step guides carry Loft 31 facts (boiler reset, doors, router):
       // other units go to the model or the fallback, grounded in their own data.
@@ -1416,7 +1476,11 @@ export async function POST(request: Request) {
             abortSignal: controller.signal,
           });
 
-          const answerLang: WizardLanguage = object.language;
+          // The reply itself may be French, Spanish or Italian; the guard and
+          // the client work with "en" | "de", so other languages map to "en"
+          // there (a replaced reply falls back to the English sentence).
+          const replyLanguage: ReplyLanguage = object.language;
+          const answerLang: WizardLanguage = replyLanguage === "de" ? "de" : "en";
           // Empty sources stay empty: no pseudo-source is invented.
           const guarded = guardTurn(
             {
@@ -1483,18 +1547,28 @@ export async function POST(request: Request) {
       }
     }
 
-    // 6. Deterministic bilingual repo-grounded fallback
-    const fallback = guardTurn(
-      runGroundedFallback(
-        trimmedMessage,
-        detectedLang,
-        hasImage,
-        sampleUnit,
-        knowledge,
-        messages
-      ),
-      detectedLang
+    // 6. The model is not available (not configured, failed or too slow).
+    //    The deterministic fallback still decides the safety-relevant cases:
+    //    danger (112 first) and code or password questions (never shared).
+    //    Everything else goes straight to a person, and the guest is told so
+    //    in their language instead of getting a canned answer.
+    const grounded = runGroundedFallback(
+      trimmedMessage,
+      detectedLang,
+      hasImage,
+      sampleUnit,
+      knowledge,
+      messages
     );
+    const danger = isDangerMessage(trimmedMessage);
+    const codes =
+      codeSplit.applies ||
+      grounded.sources.some((src) => src === "HOW_WE_WORK 6.1" || src === "HOW_WE_WORK 8.1") ||
+      /do not share|teile ich in diesem chat kein/i.test(grounded.reply);
+    const keepGrounded = (danger || codes) && (replyLang === "en" || replyLang === "de");
+    const fallback = keepGrounded
+      ? guardTurn(grounded, detectedLang)
+      : humanHandoverReply(replyLang, { danger, codes });
 
     const recorded = recordTurn({
       sessionId,

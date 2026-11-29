@@ -131,6 +131,16 @@ export interface LivePendingGuestDraft {
   establishesCause?: boolean;
   /** The draft withdraws a time the guest was told (lib/guest-safe-draft RETRACTION). */
   retractsWindow?: boolean;
+  /**
+   * Who wrote the guest wording: "model" (lib/guest-draft-writer, checked)
+   * or "rules" (lib/guest-safe-draft). Either way it is a draft that Guest
+   * Communication can edit before approving.
+   */
+  draftSource?: "model" | "rules";
+  /** The rule-based draft, kept when the model wording replaced it. */
+  ruleDraft?: string;
+  /** Operator-only: why the model wording was not used. */
+  draftNote?: string;
 }
 
 export interface LiveCaseState {
@@ -1652,6 +1662,7 @@ export function submitLiveDepartmentReply(
     targetTimeWindow,
     learnedEntryId: distilled && distilled.status === "proposed" ? distilled.id : undefined,
     createdAt: time,
+    draftSource: "rules",
     ...(formatted.retractsWindow ? { retractsWindow: true } : {}),
   };
 
@@ -1667,6 +1678,56 @@ export function submitLiveDepartmentReply(
         : t
     ),
     pendingGuestUpdates: [newDraft, ...existing.pendingGuestUpdates],
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+/**
+ * Replaces the wording of a pending draft with the checked model wording
+ * (lib/guest-draft-writer). The rule draft is kept so Guest Communication can
+ * switch back; the time guard runs again on the new text.
+ */
+export function applyModelGuestDraft(
+  caseKey: string,
+  draftId: string,
+  text: string
+): LiveCaseState | null {
+  const existing = findCase(caseKey);
+  if (!existing) return null;
+  const draft = existing.pendingGuestUpdates.find((d) => d.id === draftId);
+  if (!draft || !text.trim()) return existing;
+  const guarded = guardDraftTimes(text.trim(), draft.targetTimeWindow, nowHHMM());
+  return saveCase({
+    ...existing,
+    pendingGuestUpdates: existing.pendingGuestUpdates.map((d) =>
+      d.id === draftId
+        ? {
+            ...d,
+            guestMessageDraft: guarded.draft,
+            ruleDraft: d.guestMessageDraft,
+            draftSource: "model" as const,
+            draftNote: undefined,
+          }
+        : d
+    ),
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+/** Keeps the rule draft and records why (operator-only note). */
+export function noteRuleGuestDraft(
+  caseKey: string,
+  draftId: string,
+  reason: string
+): LiveCaseState | null {
+  const existing = findCase(caseKey);
+  if (!existing) return null;
+  if (!existing.pendingGuestUpdates.some((d) => d.id === draftId)) return existing;
+  return saveCase({
+    ...existing,
+    pendingGuestUpdates: existing.pendingGuestUpdates.map((d) =>
+      d.id === draftId ? { ...d, draftSource: "rules" as const, draftNote: reason } : d
+    ),
     updatedAt: new Date().toISOString(),
   });
 }
