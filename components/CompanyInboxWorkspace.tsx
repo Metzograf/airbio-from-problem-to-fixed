@@ -1,5 +1,16 @@
 "use client";
 
+/**
+ * Live team inbox (bare `/company` and `/company/<sessionId>`): every guest
+ * session started in `/guest` appears here, behind operator access. The
+ * predefined single-case inbox for `/company?case=Sxx` is
+ * components/CompanyCaseWorkspace.tsx.
+ *
+ * Learned memory is operator-side only: notes are shown here with their exact
+ * source, edits to tickets create proposed notes, and nothing from memory is
+ * sent to guests.
+ */
+
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -14,6 +25,7 @@ import type {
   TicketStatus,
   TicketTrack,
 } from "@/lib/playbooks";
+import { ownerForTeamAt } from "@/lib/playbooks";
 import type { LearnedMemoryEntry } from "@/lib/learning-memory";
 import { toGuestStatusView } from "@/lib/guest-status-view";
 import { GuestProgressCard } from "@/components/GuestProgressCard";
@@ -33,11 +45,17 @@ type RoleView =
   | "Guest Experience"
   | "All Roles";
 
+// Subtitles follow data/people.json. Guest Experience works Mon–Fri only, so
+// it is marked as such rather than shown as reachable on the weekend.
 const ROLES: Array<{ id: RoleView; initials: string; subtitle: string }> = [
-  { id: "Guest Communication", initials: "GC", subtitle: "Lena Hartmann" },
+  {
+    id: "Guest Communication",
+    initials: "GC",
+    subtitle: "Lena Hartmann 07–15 · Tomás Ribeiro 15–23",
+  },
   { id: "Property Management", initials: "PM", subtitle: "Sophie Wendt" },
   { id: "Central Ops", initials: "CO", subtitle: "Felix Brandt" },
-  { id: "Guest Experience", initials: "GE", subtitle: "Priya Menon" },
+  { id: "Guest Experience", initials: "GE", subtitle: "Priya Menon · Mon–Fri" },
   { id: "All Roles", initials: "OP", subtitle: "Full operations" },
 ];
 
@@ -60,30 +78,270 @@ const STATUS_BADGE_MAP: Record<
   done: { label: "DONE", tone: "done" },
 };
 
-const QUICK_REPLIES_BY_TEAM: Record<ArbioTeam, string[]> = {
+/**
+ * Preset department updates for the S01 heating case (Lindenhof Loft 31)
+ * only. Every line restates a fact from data/ (events, people.json, unit and
+ * property notes) or HOW_WE_WORK; nothing beyond that. Other units get no
+ * presets, because a preset written for one case would put wrong facts into
+ * another. Guest Experience is Mon–Fri only (people.json), so it has no
+ * Saturday preset.
+ */
+const S01_UNIT_NAME = "Lindenhof Loft 31";
+/**
+ * Each preset that restates a timeline event is offered only after that
+ * event was applied to the case (`requiresEventId`, ids from lib/playbooks.ts
+ * S01 events), so a preset never reveals what happens later. Presets without
+ * it restate facts known from the start (heater in the unit, no free Berlin
+ * unit for the night of 28.11. in reservations).
+ */
+interface QuickReplyPreset {
+  text: string;
+  requiresEventId?: string;
+}
+
+const S01_QUICK_REPLIES_BY_TEAM: Record<ArbioTeam, QuickReplyPreset[]> = {
   "Property Management": [
-    "Delivered second portable heater to Loft 31.",
-    "Haustechnik Kowalczyk confirmed 16:00 today (180 EUR weekend surcharge).",
-    "Ignition electrode broken, part arrives Monday. Backup flat ready at 17:30.",
+    {
+      text: "Electric heater from the hallway cupboard handed over (one heater in the flat).",
+    },
+    {
+      text: "Haustechnik Kowalczyk can come today at 16:00 with the weekend surcharge (180 EUR call-out plus hours), or Monday 08:00.",
+      requiresEventId: "ev-s01-1140",
+    },
+    {
+      text: "Ignition electrode broken, part arrives Monday. No safe temporary fix.",
+      requiresEventId: "ev-s01-1645",
+    },
+    {
+      text: "Owner out of office until Monday. Owner wants a call before any repair over 300 EUR.",
+      requiresEventId: "ev-s01-1210",
+    },
   ],
-  "Central Ops": [
-    "Backup apartment in Berlin held and ready for move-in at 17:30.",
-    "Relocation completed and new door codes activated.",
-  ],
+  "Central Ops": [{ text: "Availability check: no free Berlin unit for tonight." }],
   "Guest Communication": [
-    "Confirmed entry window with guest, no entry without approval.",
+    {
+      // A visit exists only once the technician offered one (11:40).
+      text: "Visit announced to the guest. Nobody enters if the guest says no (HOW_WE_WORK 7.4).",
+      requiresEventId: "ev-s01-1140",
+    },
   ],
-  "Guest Experience": [
-    "Approved fair partial refund within weekend guidelines.",
-  ],
+  "Guest Experience": [],
 };
 
+function s01PresetsFor(team: ArbioTeam, appliedEventIds: string[]): string[] {
+  return (S01_QUICK_REPLIES_BY_TEAM[team] ?? [])
+    .filter(
+      (p) => !p.requiresEventId || appliedEventIds.includes(p.requiresEventId)
+    )
+    .map((p) => p.text);
+}
+
+/** Unknown or missing severity sorts with "unclear", never above a known one. */
+function severityRank(severity: CaseSeverity | undefined): number {
+  return severity && severity in SEVERITY_RANK
+    ? SEVERITY_RANK[severity]
+    : SEVERITY_RANK.unclear;
+}
+
+function safeSeverity(severity: CaseSeverity | undefined): CaseSeverity {
+  return severity && severity in SEVERITY_RANK ? severity : "unclear";
+}
+
+/**
+ * Severity first (urgent, high, medium, low, unclear), then first come,
+ * first served inside the same severity: the guest who has waited longest
+ * is on top, so an older case is never pushed down by newer ones.
+ */
 function sortByPriorityThenFCFS(list: LiveCaseState[]): LiveCaseState[] {
   return [...list].sort((a, b) => {
-    const rankDiff = SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity];
+    const rankDiff = severityRank(a.severity) - severityRank(b.severity);
     if (rankDiff !== 0) return rankDiff;
     return a.createdAt - b.createdAt;
   });
+}
+
+function categorizeCases(list: LiveCaseState[]) {
+  const aiHandled = sortByPriorityThenFCFS(
+    list.filter((c) => !c.handover && !c.planActivated && !c.resolved)
+  );
+  const newCases = sortByPriorityThenFCFS(
+    list.filter(
+      (c) => (c.handover || c.planActivated) && !c.dispatchApproved && !c.resolved
+    )
+  );
+  const inProgress = sortByPriorityThenFCFS(
+    list.filter((c) => c.dispatchApproved && !c.resolved)
+  );
+  const resolved = sortByPriorityThenFCFS(list.filter((c) => c.resolved));
+  return { newCases, inProgress, aiHandled, resolved };
+}
+
+/**
+ * Reset marker. RESET CASE on /company/<id> navigates to /company, which
+ * mounts a new inbox instance; the marker carries "do not open another case"
+ * and the reset notice across that remount. Short-lived, per tab.
+ */
+const RESET_MARKER_KEY = "arbio:company:reset-notice";
+const RESET_MARKER_MAX_AGE_MS = 60_000;
+
+function writeResetMarker(caseLabel: string): void {
+  try {
+    window.sessionStorage.setItem(
+      RESET_MARKER_KEY,
+      JSON.stringify({ caseLabel, at: Date.now() })
+    );
+  } catch {
+    // storage unavailable: the in-memory guard still covers this instance
+  }
+}
+
+function readResetMarker(): { caseLabel: string } | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(RESET_MARKER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { caseLabel?: unknown; at?: unknown };
+    if (
+      typeof parsed.caseLabel !== "string" ||
+      typeof parsed.at !== "number" ||
+      Date.now() - parsed.at > RESET_MARKER_MAX_AGE_MS
+    ) {
+      window.sessionStorage.removeItem(RESET_MARKER_KEY);
+      return null;
+    }
+    return { caseLabel: parsed.caseLabel };
+  } catch {
+    return null;
+  }
+}
+
+function clearResetMarker(): void {
+  try {
+    window.sessionStorage.removeItem(RESET_MARKER_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+/** Emergency plan after a safety report (HOW_WE_WORK 11). */
+function isEmergencyCase(c: LiveCaseState): boolean {
+  return c.patternId === "safety_emergency" || Boolean(c.safetyEscalatedAt);
+}
+
+/** Berlin HH:MM for an epoch ms value. */
+function berlinTimeOf(ms: number): string {
+  try {
+    return new Intl.DateTimeFormat("en-GB", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+      timeZone: "Europe/Berlin",
+    }).format(new Date(ms));
+  } catch {
+    return "";
+  }
+}
+
+/** The case an operator would pick first: top of New, then In Progress, ... */
+function topPriorityCase(list: LiveCaseState[]): LiveCaseState | null {
+  const c = categorizeCases(list);
+  return (
+    c.newCases[0] ?? c.inProgress[0] ?? c.aiHandled[0] ?? c.resolved[0] ?? null
+  );
+}
+
+/**
+ * Data-backed event as listed by /api/live-cases. `requiresEventIds` comes
+ * from the playbook event metadata: the event only applies after those
+ * events were applied (the server answers 409 otherwise).
+ */
+type CaseEventOption = {
+  id: string;
+  timeShort: string;
+  label: string;
+  requiresEventIds?: string[];
+  /** Operator reason shown while required events are missing. */
+  requiresNote?: string;
+  answersGuestMessageAt?: string;
+  /** Server view: already applied / required ids not applied yet. */
+  applied?: boolean;
+  missingEventIds?: string[];
+};
+
+/**
+ * Team of each person, from data/people.json (`parent` team id). Used to
+ * label a guest draft by the team of the person who wrote it, which can
+ * differ from the team of the ticket (for example a Central Ops ticket after
+ * the Saturday shift of Felix Brandt, when Guest Communication carries it).
+ */
+const TEAM_BY_PERSON: Record<string, ArbioTeam> = {
+  "Lena Hartmann": "Guest Communication",
+  "Tomás Ribeiro": "Guest Communication",
+  "Aylin Demir": "Guest Communication",
+  "Marek Nowak": "Guest Communication",
+  "Jonas Albrecht": "Property Management",
+  "Sophie Wendt": "Property Management",
+  "Katharina Gruber": "Property Management",
+  "Stefan Huber": "Property Management",
+  "Priya Menon": "Guest Experience",
+  "Felix Brandt": "Central Ops",
+};
+
+function teamForPerson(name: string | undefined): ArbioTeam | undefined {
+  if (!name) return undefined;
+  const trimmed = name.trim();
+  if (TEAM_BY_PERSON[trimmed]) return TEAM_BY_PERSON[trimmed];
+  // Owners can carry a suffix such as "Priya Menon (Mon–Fri)".
+  const match = Object.keys(TEAM_BY_PERSON).find((person) =>
+    trimmed.startsWith(person)
+  );
+  return match ? TEAM_BY_PERSON[match] : undefined;
+}
+
+function teamInitials(team: ArbioTeam | undefined): string {
+  return ROLES.find((r) => r.id === team)?.initials ?? "OPS";
+}
+
+/**
+ * Operator summary of the plan for the dark plan card. Never the guest text:
+ * the store writes every approved guest update into
+ * `progress.guestStatusLine`, so that line is only used while it is still
+ * the summary of the plan itself. `planSummary` is used when the store has it.
+ */
+function operatorPlanSummary(c: LiveCaseState): string {
+  const explicit = c.planSummary;
+  if (explicit && explicit.trim()) return explicit.trim();
+
+  if (!c.planActivated && !c.handover) {
+    return (
+      c.messages.filter((m) => m.role === "user").slice(-1)[0]?.text ??
+      "Conversation active."
+    );
+  }
+
+  const guestTexts = new Set([
+    ...[
+      ...(c.approvedTeamMessages ?? []),
+      ...c.messages.filter((m) => m.role === "team"),
+    ].map((m) => m.text.trim()),
+    ...(c.pendingGuestUpdates ?? []).map((d) => d.guestMessageDraft.trim()),
+  ]);
+  const statusLine = c.progress?.guestStatusLine?.trim();
+  if (statusLine && !guestTexts.has(statusLine)) return statusLine;
+
+  // Fallback built only from the tickets of this case.
+  const open = c.tickets.filter((t) => t.status !== "done");
+  if (c.tickets.length === 0) return "No sub-tickets yet.";
+  if (open.length === 0) return "All sub-tickets are done.";
+  const byTrack = (track: TicketTrack) =>
+    open.find((t) => t.track === track)?.title;
+  const parts = [
+    byTrack("bridge") ? `Bridge: ${byTrack("bridge")}.` : null,
+    byTrack("repair") ? `Repair: ${byTrack("repair")}.` : null,
+  ].filter(Boolean);
+  return parts.length > 0
+    ? parts.join(" ")
+    : `Open: ${open[0].title}.`;
 }
 
 function SeverityDot({ severity }: { severity: CaseSeverity }) {
@@ -95,11 +353,12 @@ function SeverityDot({ severity }: { severity: CaseSeverity }) {
     unclear: "bg-[var(--text-muted)]",
   };
 
+  const known = safeSeverity(severity);
   return (
     <span
-      aria-label={severity}
-      title={severity.toUpperCase()}
-      className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${styles[severity]}`}
+      aria-label={known}
+      title={known.toUpperCase()}
+      className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${styles[known]}`}
     />
   );
 }
@@ -208,6 +467,12 @@ function CollapsibleCategory({
                         {item.messages.slice(-1)[0]?.timestamp ?? ""}
                       </span>
                     </div>
+                    {isEmergencyCase(item) ||
+                    safeSeverity(item.severity) === "urgent" ? (
+                      <span className="mt-0.5 block font-mono text-label-s uppercase text-[var(--status-urgent-fg)]">
+                        {isEmergencyCase(item) ? "EMERGENCY · URGENT" : "URGENT"}
+                      </span>
+                    ) : null}
                     <p className="mt-0.5 truncate text-xs text-fg-subtle">
                       {latestGuestMsg}
                     </p>
@@ -222,12 +487,27 @@ function CollapsibleCategory({
   );
 }
 
-const DEFAULT_OWNER_BY_TEAM: Record<ArbioTeam, string> = {
-  "Guest Communication": "Lena Hartmann",
-  "Property Management": "Sophie Wendt",
-  "Central Ops": "Felix Brandt",
-  "Guest Experience": "Priya Menon",
-};
+/** Current wall-clock HH:MM in Europe/Berlin (the live roster clock). */
+function berlinHHMM(date: Date = new Date()): string {
+  try {
+    return new Intl.DateTimeFormat("en-GB", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+      timeZone: "Europe/Berlin",
+    }).format(date);
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Owner for a new or moved ticket: the person on shift now, from the
+ * Saturday roster in lib/playbooks.ts `ownerForTeamAt` (people.json).
+ */
+function shiftOwnerFor(team: ArbioTeam, city: string | undefined): string {
+  return ownerForTeamAt(team, city ?? null, berlinHHMM()).owner;
+}
 
 const ALL_TEAMS: ArbioTeam[] = [
   "Guest Communication",
@@ -238,14 +518,19 @@ const ALL_TEAMS: ArbioTeam[] = [
 
 function CollapsibleSubTicket({
   ticket,
+  cityName,
   dispatchApproved,
+  presets,
   onSetStatus,
   onSubmitReply,
   onEditTicket,
   onDeleteTicket,
 }: {
   ticket: ParallelTicket;
+  /** City of the case, for the on-call owner when the team changes. */
+  cityName?: string;
   dispatchApproved: boolean;
+  presets: string[];
   onSetStatus: (status: TicketStatus) => void;
   onSubmitReply: (replyText: string) => void;
   onEditTicket: (patch: {
@@ -269,7 +554,6 @@ function CollapsibleSubTicket({
   const [editDue, setEditDue] = useState(ticket.dueLabel);
   const [replyText, setReplyText] = useState("");
   const statusMeta = STATUS_BADGE_MAP[ticket.status];
-  const presets = QUICK_REPLIES_BY_TEAM[ticket.team] ?? [];
 
   useEffect(() => {
     if (!confirmDelete) return;
@@ -342,7 +626,7 @@ function CollapsibleSubTicket({
                   onChange={(e) => {
                     const nextTeam = e.target.value as ArbioTeam;
                     setEditTeam(nextTeam);
-                    setEditOwner(DEFAULT_OWNER_BY_TEAM[nextTeam]);
+                    setEditOwner(shiftOwnerFor(nextTeam, cityName));
                   }}
                   className="h-9 rounded-[var(--radius-lg)] border border-divider bg-bg px-2.5 text-xs text-fg focus:border-[var(--divider-strong)] focus:outline-none"
                 >
@@ -413,7 +697,7 @@ function CollapsibleSubTicket({
                         detail: editDetail.trim(),
                         track: editTrack,
                         team: editTeam,
-                        owner: editOwner.trim() || DEFAULT_OWNER_BY_TEAM[editTeam],
+                        owner: editOwner.trim() || shiftOwnerFor(editTeam, cityName),
                         dueLabel: editDue.trim() || "TODAY",
                       });
                       setEditing(false);
@@ -431,7 +715,7 @@ function CollapsibleSubTicket({
               </p>
 
               {ticket.adaptedReason ? (
-                <div className="rounded-[var(--radius-lg)] bg-brand px-3 py-1.5 font-mono text-label-s uppercase text-[var(--text-on-brand)]">
+                <div className="rounded-[var(--radius-lg)] bg-brand px-3 py-1.5 text-xs text-[var(--text-on-brand)]">
                   {ticket.adaptedReason}
                 </div>
               ) : null}
@@ -455,7 +739,7 @@ function CollapsibleSubTicket({
               {dispatchApproved ? (
                 <div className="flex flex-col gap-2 rounded-[var(--radius-xl)] bg-bg-secondary p-3">
                   <span className="font-mono text-label-s uppercase text-fg-muted">
-                    DEPARTMENT UPDATE ({ticket.team})
+                    TEAM UPDATE
                   </span>
                   {presets.length > 0 ? (
                     <div className="flex flex-wrap gap-1.5">
@@ -525,17 +809,61 @@ function CollapsibleSubTicket({
   );
 }
 
+/**
+ * Exact source of a learned note, in its original spelling (not uppercased),
+ * e.g. `cleaning_and_repairs #31360996` or a knowledge entry title, plus any
+ * related sources. A wording suggestion is shown for operators to adapt by
+ * hand; it is never sent to a guest automatically.
+ */
+function MemorySourceLine({ entry }: { entry: LearnedMemoryEntry }) {
+  const related = (entry.relatedSources ?? []).filter(
+    (src) => src && src !== entry.sourceCitation
+  );
+  return (
+    <div className="flex flex-col gap-1">
+      <p className="flex flex-wrap items-baseline gap-1.5 text-xs leading-4 text-fg-muted">
+        <span className="font-mono text-label-s uppercase">SOURCE</span>
+        <span className="break-all text-fg-subtle">
+          {entry.sourceCitation || "No source"}
+        </span>
+      </p>
+      {related.length > 0 ? (
+        <p className="flex flex-wrap items-baseline gap-1.5 text-xs leading-4 text-fg-muted">
+          <span className="font-mono text-label-s uppercase">ALSO SEE</span>
+          <span className="break-all text-fg-subtle">{related.join("; ")}</span>
+        </p>
+      ) : null}
+      {entry.operatorSuggestion ? (
+        <p className="flex flex-wrap items-baseline gap-1.5 text-xs leading-4 text-fg-muted">
+          <span className="font-mono text-label-s uppercase">PAST WORDING</span>
+          <span className="text-fg-subtle">{entry.operatorSuggestion}</span>
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 function PendingGuestDraftItem({
   draft,
   canApprove,
+  dispatchApproved,
   onApprove,
   onDismiss,
 }: {
   draft: LivePendingGuestDraft;
   canApprove: boolean;
+  /**
+   * A guest update is only sent after "Approve & dispatch all": until then no
+   * team has started, so the update could promise work that is not happening.
+   * The direct reply box stays open for anything the guest needs now.
+   */
+  dispatchApproved: boolean;
   onApprove: (text: string) => void;
   onDismiss: () => void;
 }) {
+  const authorTeam =
+    draft.authorTeam ?? teamForPerson(draft.author) ?? draft.department;
+  const ticketTeamDiffers = draft.department !== authorTeam;
   const [text, setText] = useState(draft.guestMessageDraft);
   const [confirmDismiss, setConfirmDismiss] = useState(false);
 
@@ -548,7 +876,17 @@ function PendingGuestDraftItem({
   return (
     <div className="flex flex-col gap-2 rounded-[var(--radius-xl)] border border-[var(--divider-medium)] bg-bg p-3">
       <div className="flex items-center justify-between gap-2">
-        <Badge variant="brand">DRAFT FROM {draft.department}</Badge>
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Badge variant="brand">DRAFT · {teamInitials(authorTeam)}</Badge>
+          {ticketTeamDiffers ? (
+            <span
+              className="font-mono text-label-s uppercase text-fg-muted"
+              title={`Ticket of ${draft.department}, written by ${authorTeam}`}
+            >
+              {teamInitials(draft.department)} TICKET
+            </span>
+          ) : null}
+        </div>
         <span className="font-mono text-label-s uppercase text-fg-muted tabular-nums">
           {draft.createdAt}
         </span>
@@ -570,6 +908,12 @@ function PendingGuestDraftItem({
         onChange={(e) => setText(e.target.value)}
         className="w-full rounded-[var(--radius-lg)] border border-divider bg-bg-secondary p-2 text-xs leading-5 text-fg focus:border-[var(--divider-strong)] focus:bg-bg focus:outline-none disabled:opacity-60"
       />
+      {canApprove && !dispatchApproved ? (
+        <p className="text-xs leading-4 text-fg-muted">
+          Sent after Approve &amp; dispatch all, so the update matches work the
+          teams have started. For anything urgent, reply directly below.
+        </p>
+      ) : null}
       <div className="flex items-center justify-end gap-1.5">
         {canApprove ? (
           <>
@@ -589,12 +933,17 @@ function PendingGuestDraftItem({
               {confirmDismiss ? "Confirm dismiss" : "Dismiss"}
             </Button>
             <Button
-              variant="highlight"
+              variant="primary"
               size="sm"
-              disabled={!text.trim()}
+              disabled={!text.trim() || !dispatchApproved}
+              title={
+                dispatchApproved
+                  ? undefined
+                  : "Approve & dispatch all first"
+              }
               onClick={() => onApprove(text)}
             >
-              Approve & send
+              {dispatchApproved ? "Approve & send" : "Dispatch first"}
             </Button>
           </>
         ) : (
@@ -609,16 +958,32 @@ function PendingGuestDraftItem({
 
 export interface CompanyInboxWorkspaceProps {
   initialSessionId?: string;
+  /**
+   * Only passed in development without ARBIO_OPERATOR_TOKEN. With a
+   * configured secret the HttpOnly session cookie authorizes every request,
+   * so no token is handed to the page.
+   */
   operatorToken?: string;
   requiresOperatorUnlock?: boolean;
+  /** Production without ARBIO_OPERATOR_TOKEN: access fails closed. */
+  operatorAccessUnavailable?: boolean;
 }
 
 export function CompanyInboxWorkspace({
   initialSessionId,
-  operatorToken: _operatorToken,
-  requiresOperatorUnlock: _requiresOperatorUnlock,
+  operatorToken: initialOperatorToken,
+  requiresOperatorUnlock = false,
+  operatorAccessUnavailable = false,
 }: CompanyInboxWorkspaceProps = {}) {
   const router = useRouter();
+  const [operatorToken, setOperatorToken] = useState<string>(
+    initialOperatorToken ?? ""
+  );
+  const [locked, setLocked] = useState<boolean>(
+    operatorAccessUnavailable || (requiresOperatorUnlock && !initialOperatorToken)
+  );
+  const [unlockInput, setUnlockInput] = useState("");
+  const [unlockError, setUnlockError] = useState<string | null>(null);
   const [allCases, setAllCases] = useState<LiveCaseState[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
     initialSessionId ?? null
@@ -695,6 +1060,10 @@ export function CompanyInboxWorkspace({
   };
 
   const handleSelectCase = (sessionId: string) => {
+    autoSelectAllowedRef.current = false;
+    setListNotice(null);
+    clearResetMarker();
+    selectedSessionIdRef.current = sessionId;
     setSelectedSessionId(sessionId);
     router.replace(`/company/${encodeURIComponent(sessionId)}`, {
       scroll: false,
@@ -707,16 +1076,68 @@ export function CompanyInboxWorkspace({
     tone: "info" | "warning";
     message: string;
   } | null>(null);
-  const [missingSessionNotice, setMissingSessionNotice] = useState<
-    string | null
-  >(null);
+  // True once the first operator payload arrived, so "case not in the
+  // inbox" is never shown before the list loaded.
+  const [casesLoaded, setCasesLoaded] = useState(false);
+  // Bare /company only: the first payload may open the top-priority case.
+  // After that (and always with a deep link) the selection only changes when
+  // the operator picks a case: a vanished case is never replaced silently by
+  // a case of another guest.
+  // A reset marker from the previous instance (RESET CASE, then remount on
+  // /company) also turns auto-select off.
+  const autoSelectAllowedRef = useRef<boolean | null>(null);
+  if (autoSelectAllowedRef.current === null) {
+    autoSelectAllowedRef.current = !initialSessionId && !readResetMarker();
+  }
+  // Calm notice in the case list area after a reset; stays until dismissed
+  // or until the operator opens a case.
+  const [listNotice, setListNotice] = useState<string | null>(null);
+  useEffect(() => {
+    const marker = readResetMarker();
+    if (!marker) return;
+    autoSelectAllowedRef.current = false;
+    setListNotice(`${marker.caseLabel} reset. Pick the next case from the list.`);
+    clearResetMarker();
+  }, []);
+  const [caseNotice, setCaseNotice] = useState<{
+    label: string;
+    text: string;
+  } | null>(null);
+  const [confirmResetCase, setConfirmResetCase] = useState(false);
+  // Data-backed timeline events (data/situations.json) for the selected case,
+  // as listed by /api/live-cases. Applying one updates status, due label and
+  // notes of existing tickets; guest text only ever arrives as a draft.
+  // Stored with the session they belong to, so they render with the first
+  // payload for that case and never leak into another case.
+  const [eventsForCase, setEventsForCase] = useState<{
+    sessionId: string;
+    events: CaseEventOption[];
+  } | null>(null);
+  // Full record of the selected case (GET ?sessionId= / action responses).
+  // The cases list may omit heavy fields such as photo data, so guest photos
+  // are only read from this record.
+  const [selectedLiveCase, setSelectedLiveCase] =
+    useState<LiveCaseState | null>(null);
+  const selectedSessionIdRef = useRef<string | null>(initialSessionId ?? null);
+  selectedSessionIdRef.current = selectedSessionId;
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
   const [directChatInput, setDirectChatInput] = useState("");
+  const directInputRef = useRef<HTMLTextAreaElement | null>(null);
   const [refinePrompt, setRefinePrompt] = useState("");
   const [refining, setRefining] = useState(false);
   const [proposal, setProposal] = useState<{
     changeSummary: string;
     proposedTickets: ParallelTicket[];
+  } | null>(null);
+  // Operator-requested web search (lib/tavily-search via /api/live-cases/refine).
+  // Unverified web content: shown here only, never merged into tickets or sent
+  // to a guest.
+  const [webSearchResult, setWebSearchResult] = useState<{
+    used: boolean;
+    query: string;
+    answer?: string;
+    snippets: Array<{ title: string; url: string; content: string }>;
+    label?: string;
   } | null>(null);
   const [addingTicket, setAddingTicket] = useState(false);
   const [newTitle, setNewTitle] = useState("");
@@ -735,7 +1156,6 @@ export function CompanyInboxWorkspace({
   const [ruleScope, setRuleScope] = useState<"unit" | "building" | "equipment">("building");
   const [ruleTitle, setRuleTitle] = useState("");
   const [ruleSummary, setRuleSummary] = useState("");
-  const [ruleAutoHandover, setRuleAutoHandover] = useState(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const rolePopoverId = useId();
   const roleTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -770,14 +1190,23 @@ export function CompanyInboxWorkspace({
     panel.style.setProperty("--popover-left", `${left}px`);
   }, []);
 
+  const operatorHeaders = useMemo(
+    () =>
+      operatorToken
+        ? ({ "x-arbio-operator-token": operatorToken } as Record<string, string>)
+        : ({} as Record<string, string>),
+    [operatorToken]
+  );
+
   const fetchLearning = useCallback(async (unitFilter?: string) => {
+    if (locked) return;
     try {
       const qs = unitFilter
         ? `?unitName=${encodeURIComponent(unitFilter)}`
         : "";
       const res = await fetch(`/api/learning${qs}`, {
         cache: "no-store",
-        headers: { "x-arbio-operator": "1" },
+        headers: operatorHeaders,
       });
       if (!res.ok) return;
       const data = (await res.json()) as { entries?: LearnedMemoryEntry[] };
@@ -785,7 +1214,7 @@ export function CompanyInboxWorkspace({
     } catch {
       // ignore transient errors
     }
-  }, []);
+  }, [locked, operatorHeaders]);
 
   async function postLearningAction(
     payload: Record<string, unknown>,
@@ -797,7 +1226,7 @@ export function CompanyInboxWorkspace({
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "x-arbio-operator": "1",
+          ...operatorHeaders,
         },
         body: JSON.stringify(payload),
       });
@@ -815,47 +1244,66 @@ export function CompanyInboxWorkspace({
   }
 
   const fetchCases = useCallback(async () => {
+    if (locked) return;
     try {
-      const res = await fetch("/api/live-cases?scope=operator", {
-        cache: "no-store",
-        headers: { "x-arbio-operator": "1" },
-      });
+      const selected = selectedSessionIdRef.current;
+      const res = await fetch(
+        selected
+          ? `/api/live-cases?scope=operator&sessionId=${encodeURIComponent(selected)}`
+          : "/api/live-cases?scope=operator",
+        {
+          cache: "no-store",
+          headers: operatorHeaders,
+        }
+      );
       if (!res.ok) return;
-      const data = (await res.json()) as { cases?: LiveCaseState[] };
+      const data = (await res.json()) as {
+        cases?: LiveCaseState[];
+        liveCase?: LiveCaseState | null;
+        availableEvents?: CaseEventOption[];
+      };
       const list = data.cases ?? [];
       setAllCases(list);
-      setSelectedSessionId((prev) => {
-        if (
-          prev &&
-          list.some((c) => c.sessionId === prev || c.id === prev)
-        ) {
-          return prev;
+      setCasesLoaded(true);
+      // Without a selection the server answers with its most recent case;
+      // keep its record and events keyed by session, they are used only if
+      // that case is (or becomes) the open one.
+      if (data.liveCase && (!selected || data.liveCase.sessionId === selected)) {
+        setEventsForCase({
+          sessionId: data.liveCase.sessionId,
+          events: data.availableEvents ?? [],
+        });
+        setSelectedLiveCase(data.liveCase);
+      }
+      if (
+        !selected &&
+        autoSelectAllowedRef.current === true &&
+        list.length > 0 &&
+        !readResetMarker()
+      ) {
+        autoSelectAllowedRef.current = false;
+        const top = topPriorityCase(list);
+        if (top) {
+          selectedSessionIdRef.current = top.sessionId;
+          setSelectedSessionId(top.sessionId);
         }
-        if (
-          initialSessionId &&
-          list.length > 0 &&
-          !list.some(
-            (c) =>
-              c.sessionId === initialSessionId || c.id === initialSessionId
-          )
-        ) {
-          setMissingSessionNotice(
-            `Session ${initialSessionId} is no longer active. Showing latest case.`
-          );
-          return list[0]?.sessionId ?? null;
-        }
-        return initialSessionId ?? list[0]?.sessionId ?? null;
-      });
+      }
     } catch {
       // ignore transient errors
     }
-  }, [initialSessionId]);
+  }, [locked, operatorHeaders]);
 
   useEffect(() => {
     void fetchCases();
     const interval = setInterval(() => void fetchCases(), 2000);
     return () => clearInterval(interval);
   }, [fetchCases]);
+
+  // Load the full record and its case events as soon as a case is opened,
+  // instead of waiting for the next poll.
+  useEffect(() => {
+    if (selectedSessionId) void fetchCases();
+  }, [selectedSessionId, fetchCases]);
 
   useEffect(() => {
     if (!accountMenuOpen) return;
@@ -884,6 +1332,12 @@ export function CompanyInboxWorkspace({
   }, [confirmClearAll]);
 
   useEffect(() => {
+    if (!confirmResetCase) return;
+    const t = setTimeout(() => setConfirmResetCase(false), 4000);
+    return () => clearTimeout(t);
+  }, [confirmResetCase]);
+
+  useEffect(() => {
     if (!confirmClearMemory) return;
     const t = setTimeout(() => setConfirmClearMemory(false), 4000);
     return () => clearTimeout(t);
@@ -895,6 +1349,29 @@ export function CompanyInboxWorkspace({
     return () => clearTimeout(t);
   }, [feedback]);
 
+  /** Applies an operator payload (cases list, full case, its events). */
+  function applyOperatorPayload(data: {
+    cases?: LiveCaseState[];
+    liveCase?: LiveCaseState | null;
+    availableEvents?: CaseEventOption[];
+  }) {
+    if (data.cases) {
+      setAllCases(data.cases);
+    }
+    if (
+      data.liveCase &&
+      data.liveCase.sessionId === selectedSessionIdRef.current
+    ) {
+      setSelectedLiveCase(data.liveCase);
+      if (data.availableEvents) {
+        setEventsForCase({
+          sessionId: data.liveCase.sessionId,
+          events: data.availableEvents,
+        });
+      }
+    }
+  }
+
   async function postAction(
     payload: Record<string, unknown>,
     successMessage?: string
@@ -905,21 +1382,37 @@ export function CompanyInboxWorkspace({
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "x-arbio-operator": "1",
+          ...operatorHeaders,
         },
         body: JSON.stringify(payload),
       });
+      let data: {
+        error?: string;
+        cases?: LiveCaseState[];
+        liveCase?: LiveCaseState | null;
+        availableEvents?: CaseEventOption[];
+      } = {};
+      try {
+        data = (await res.json()) as typeof data;
+      } catch {
+        data = {};
+      }
       if (!res.ok) {
-        setFeedback({
-          tone: "warning",
-          message: "Action could not be saved. Please try again.",
-        });
+        // 400/404/409 carry a short reason (for example an event that needs
+        // an earlier one) and often the current case: show both calmly.
+        applyOperatorPayload(data);
+        const reason =
+          typeof data.error === "string" && data.error.trim()
+            ? data.error.trim()
+            : "Action could not be saved. Please try again.";
+        if (payload.action === "apply_event") {
+          setCaseNotice({ label: "EVENT NOT APPLIED", text: reason });
+        } else {
+          setFeedback({ tone: "warning", message: reason });
+        }
         return false;
       }
-      const data = (await res.json()) as { cases?: LiveCaseState[] };
-      if (data.cases) {
-        setAllCases(data.cases);
-      }
+      applyOperatorPayload(data);
       if (successMessage) {
         setFeedback({ tone: "info", message: successMessage });
       }
@@ -953,44 +1446,40 @@ export function CompanyInboxWorkspace({
     });
   }, [allCases, searchQuery]);
 
-  // Categorize & sort: Priority (Urgent -> High -> Medium -> Low -> Unclear), then FCFS (createdAt asc)
-  const categorized = useMemo(() => {
-    const aiHandled = sortByPriorityThenFCFS(
-      filteredCases.filter((c) => !c.handover && !c.planActivated && !c.resolved)
-    );
-    const newCases = sortByPriorityThenFCFS(
-      filteredCases.filter(
-        (c) => (c.handover || c.planActivated) && !c.dispatchApproved && !c.resolved
-      )
-    );
-    const inProgress = sortByPriorityThenFCFS(
-      filteredCases.filter((c) => c.dispatchApproved && !c.resolved)
-    );
-    const resolved = sortByPriorityThenFCFS(
-      filteredCases.filter((c) => c.resolved)
-    );
-    return { newCases, inProgress, aiHandled, resolved };
-  }, [filteredCases]);
+  // Categorize & sort: severity (urgent first), then first come, first served
+  const categorized = useMemo(
+    () => categorizeCases(filteredCases),
+    [filteredCases]
+  );
 
+  // Only the case the operator selected. No fallback to another case: if the
+  // selected session was reset or cleared, the inbox shows the list and an
+  // empty state instead of a case of another guest.
   const activeCase =
-    allCases.find(
-      (c) => c.sessionId === selectedSessionId || c.id === selectedSessionId
-    ) ??
-    categorized.newCases[0] ??
-    categorized.inProgress[0] ??
-    categorized.aiHandled[0] ??
-    categorized.resolved[0] ??
-    null;
+    (selectedSessionId
+      ? allCases.find(
+          (c) => c.sessionId === selectedSessionId || c.id === selectedSessionId
+        )
+      : undefined) ?? null;
+  const selectedCaseMissing =
+    casesLoaded && Boolean(selectedSessionId) && !activeCase;
+
+  const availableEvents: CaseEventOption[] =
+    activeCase && eventsForCase?.sessionId === activeCase.sessionId
+      ? eventsForCase.events
+      : [];
 
   // Reset case-scoped draft/proposal inputs whenever switching cases to prevent cross-case overwrites
   const activeCaseId = activeCase?.id ?? null;
   useEffect(() => {
     setProposal(null);
+    setWebSearchResult(null);
     setRefinePrompt("");
     setAddingTicket(false);
     setNewTitle("");
     setNewDetail("");
     setDirectChatInput("");
+    setCaseNotice(null);
   }, [activeCaseId]);
 
   useEffect(() => {
@@ -1006,6 +1495,12 @@ export function CompanyInboxWorkspace({
     const interval = setInterval(() => void fetchLearning(activeUnitFilter), 3000);
     return () => clearInterval(interval);
   }, [fetchLearning, activeUnitFilter]);
+  // Chat history with photos: from the full selected record when it matches
+  // the open case, otherwise the list entry (which may carry no photo data).
+  const activeChatMessages =
+    activeCase && selectedLiveCase?.sessionId === activeCase.sessionId
+      ? selectedLiveCase.messages
+      : (activeCase?.messages ?? []);
   const activeMsgCount = activeCase?.messages.length ?? 0;
   useEffect(() => {
     chatBottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -1050,23 +1545,27 @@ export function CompanyInboxWorkspace({
     );
   }, [activeCase, nowMs]);
 
-  async function handleRefineSubmit() {
+  async function handleRefineSubmit(withWebSearch = false) {
     if (!activeCase || !refinePrompt.trim() || refining) return;
     setRefining(true);
     setFeedback(null);
+    if (withWebSearch) setWebSearchResult(null);
     try {
       const baseTickets = proposal?.proposedTickets ?? activeCase.tickets;
       const res = await fetch("/api/live-cases/refine", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "x-arbio-operator": "1",
+          ...operatorHeaders,
         },
         body: JSON.stringify({
           instruction: refinePrompt.trim(),
           currentTickets: baseTickets,
           caseSummary: `${activeCase.id} · ${activeCase.unitName} · ${activeCase.patternLabel}`,
           unitName: activeCase.unitName,
+          // Explicit operator action only. The query is built server-side from
+          // the operator's instruction and scrubbed of personal data.
+          ...(withWebSearch ? { webSearch: true } : {}),
         }),
       });
       if (!res.ok) {
@@ -1079,8 +1578,23 @@ export function CompanyInboxWorkspace({
       const data = (await res.json()) as {
         changeSummary: string;
         proposedTickets: ParallelTicket[];
+        webSearch?: {
+          used: boolean;
+          query: string;
+          answer?: string;
+          snippets: Array<{ title: string; url: string; content: string }>;
+          label?: string;
+        };
       };
-      setProposal(data);
+      setProposal({
+        changeSummary: data.changeSummary,
+        proposedTickets: data.proposedTickets,
+      });
+      if (withWebSearch) {
+        setWebSearchResult(
+          data.webSearch ?? { used: false, query: "", snippets: [] }
+        );
+      }
       setRefinePrompt("");
     } catch {
       setFeedback({
@@ -1092,13 +1606,80 @@ export function CompanyInboxWorkspace({
     }
   }
 
+  /**
+   * Guarded reset of the open case: sends the version this view last saw. If
+   * the guest or another tab changed the case since, the server answers 409;
+   * nothing is reset, a calm notice explains it, and the latest version is
+   * loaded.
+   */
+  async function handleResetCase() {
+    if (!activeCase) return;
+    const resetLabel = activeCase.id;
+    setBusy(true);
+    setCaseNotice(null);
+    try {
+      const res = await fetch("/api/live-cases", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...operatorHeaders,
+        },
+        body: JSON.stringify({
+          action: "reset",
+          sessionId: activeCase.sessionId,
+          ifUpdatedAt: activeCase.updatedAt,
+        }),
+      });
+      if (res.status === 409) {
+        setCaseNotice({
+          label: "CASE CHANGED",
+          text: "The case changed since you loaded it. The latest version is shown now. Reset again if you still want to clear it.",
+        });
+        await fetchCases();
+        return;
+      }
+      if (!res.ok) {
+        setCaseNotice({
+          label: "RESET FAILED",
+          text: "The reset did not go through. Please try again.",
+        });
+        return;
+      }
+      const data = (await res.json()) as { cases?: LiveCaseState[] };
+      // The reset case is gone. Close it and show the list: never open
+      // a case of another guest in its place.
+      autoSelectAllowedRef.current = false;
+      selectedSessionIdRef.current = null;
+      setSelectedSessionId(null);
+      setSelectedLiveCase(null);
+      setEventsForCase(null);
+      // /company is another route: the inbox mounts again there and reads
+      // this marker, so it neither opens another case nor loses the notice.
+      writeResetMarker(resetLabel);
+      setListNotice(`${resetLabel} reset. Pick the next case from the list.`);
+      router.replace("/company", { scroll: false });
+      if (data.cases) {
+        setAllCases(data.cases);
+      } else {
+        await fetchCases();
+      }
+    } catch {
+      setCaseNotice({
+        label: "RESET FAILED",
+        text: "The reset did not go through. Please try again.",
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleDirectSend() {
     if (!activeCase || !directChatInput.trim() || !canSendToGuest) return;
     const text = directChatInput.trim();
     const ok = await postAction(
       {
         action: "send_team_message",
-        caseKey: activeCase.id,
+        caseKey: activeCase.sessionId,
         text,
       },
       "Message sent to guest."
@@ -1106,6 +1687,104 @@ export function CompanyInboxWorkspace({
     if (ok) {
       setDirectChatInput("");
     }
+  }
+
+  async function handleOperatorUnlock() {
+    if (!unlockInput.trim()) return;
+    setBusy(true);
+    setUnlockError(null);
+    try {
+      const res = await fetch("/api/operator-session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ secret: unlockInput.trim() }),
+      });
+      if (!res.ok) {
+        setUnlockError(
+          res.status === 503
+            ? "Operator access is not configured on this server."
+            : "Invalid operator token."
+        );
+        return;
+      }
+      const data = (await res.json()) as { operatorToken?: string };
+      if (data.operatorToken) {
+        setOperatorToken(data.operatorToken);
+      }
+      setUnlockInput("");
+      setLocked(false);
+    } catch {
+      setUnlockError("Could not verify operator token.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (locked && operatorAccessUnavailable) {
+    return (
+      <div className="flex min-h-screen w-full items-center justify-center bg-bg p-8 text-fg">
+        <Card surface="secondary" density="default" className="flex w-full max-w-md flex-col gap-3">
+          <span className="font-mono text-label-s uppercase text-fg-muted">
+            OPERATOR ACCESS
+          </span>
+          <h1 className="font-display text-h3 font-normal text-fg">
+            Operator access is not configured
+          </h1>
+          <p className="text-sm leading-[21px] text-fg-subtle">
+            Set ARBIO_OPERATOR_TOKEN on the server to open the live inbox. The
+            predefined cases stay available.
+          </p>
+          <div className="flex justify-end">
+            <Link href="/company?case=S01">
+              <Button variant="tertiary" size="sm">
+                Open predefined cases
+              </Button>
+            </Link>
+          </div>
+        </Card>
+      </div>
+    );
+  }
+
+  if (locked) {
+    return (
+      <div className="flex min-h-screen w-full items-center justify-center bg-bg p-8 text-fg">
+        <Card surface="secondary" density="default" className="flex w-full max-w-md flex-col gap-3">
+          <span className="font-mono text-label-s uppercase text-fg-muted">
+            OPERATOR ACCESS
+          </span>
+          <h1 className="font-display text-h3 font-normal text-fg">
+            Enter operator token
+          </h1>
+          <input
+            type="password"
+            value={unlockInput}
+            onChange={(e) => setUnlockInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                void handleOperatorUnlock();
+              }
+            }}
+            placeholder="ARBIO_OPERATOR_TOKEN"
+            className="h-10 rounded-[var(--radius-lg)] border border-divider bg-bg px-3 text-sm text-fg focus:border-[var(--divider-strong)] focus:outline-none"
+          />
+          {unlockError ? (
+            <p className="text-xs text-[var(--status-high-fg)]">{unlockError}</p>
+          ) : null}
+          <div className="flex justify-end">
+            <Button
+              variant="highlight"
+              size="sm"
+              disabled={!unlockInput.trim() || busy}
+              onClick={() => void handleOperatorUnlock()}
+            >
+              Unlock workspace
+            </Button>
+          </div>
+        </Card>
+      </div>
+    );
   }
 
   return (
@@ -1352,43 +2031,102 @@ export function CompanyInboxWorkspace({
 
       {/* MAIN AREA: 2-COLUMN OPERATOR ROOM + RIGHT LIVE GUEST CHAT */}
       {!activeCase && !memoryDrawerOpen ? (
-        <main className="flex flex-1 items-center justify-center p-8">
-          <Card
-            surface="secondary"
-            density="default"
-            className="flex max-w-lg flex-col items-center gap-3 py-12 text-center"
-          >
-            <h1 className="font-display text-h2 font-normal text-fg">
-              Waiting for guest chats
-            </h1>
-            <p className="text-sm leading-[21px] text-fg-subtle">
-              Every conversation started in /guest appears here automatically.
-              AI-resolved chats stay tucked under AI Handled; escalated cases
-              land in New Cases sorted by priority.
-            </p>
-            <div className="flex items-center gap-2 pt-2">
-              <Link href="/guest">
-                <Button variant="highlight" size="sm">
-                  Open /guest
-                </Button>
-              </Link>
-              <Link href="/guest?debug=true">
-                <Button variant="tertiary" size="sm">
-                  Open /guest?debug=true
-                </Button>
-              </Link>
-              <Button
-                variant="tertiary"
-                size="sm"
-                onClick={() => {
-                  setMemoryFilterUnitOnly(false);
-                  setMemoryDrawerOpen(true);
-                }}
+        <main className="flex flex-1 flex-col items-center justify-center gap-4 p-8">
+          {listNotice ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex w-full max-w-lg items-center justify-between gap-2 rounded-[var(--radius-xl)] border border-divider bg-bg-secondary px-3.5 py-2 text-xs text-fg"
+            >
+              <span>{listNotice}</span>
+              <button
+                type="button"
+                onClick={() => setListNotice(null)}
+                className="font-mono text-label-s uppercase opacity-80 hover:opacity-100 cursor-pointer"
               >
-                Learned memory ({learnedEntries.length})
-              </Button>
+                DISMISS
+              </button>
             </div>
-          </Card>
+          ) : null}
+          {feedback ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className={[
+                "flex w-full max-w-lg items-center justify-between gap-2 rounded-[var(--radius-xl)] px-3.5 py-2 text-xs",
+                feedback.tone === "warning"
+                  ? "bg-[var(--status-high-bg)] text-[var(--status-high-fg)]"
+                  : "border border-divider bg-bg-secondary text-fg",
+              ].join(" ")}
+            >
+              <span>{feedback.message}</span>
+              <button
+                type="button"
+                onClick={() => setFeedback(null)}
+                className="font-mono text-label-s uppercase opacity-80 hover:opacity-100 cursor-pointer"
+              >
+                DISMISS
+              </button>
+            </div>
+          ) : null}
+          {allCases.length > 0 || selectedCaseMissing ? (
+            <Card
+              surface="secondary"
+              density="default"
+              className="flex max-w-lg flex-col items-center gap-3 py-12 text-center"
+            >
+              <span className="font-mono text-label-s uppercase text-fg-muted">
+                {selectedCaseMissing ? "CASE CLOSED" : "NO CASE OPEN"}
+              </span>
+              <h1 className="font-display text-h2 font-normal text-fg">
+                {selectedCaseMissing
+                  ? "This case is no longer in the inbox"
+                  : "Pick a case from the list"}
+              </h1>
+              <p className="text-sm leading-[21px] text-fg-subtle">
+                {selectedCaseMissing
+                  ? `Session ${selectedSessionId} was reset or cleared. No other case was opened in its place. Pick the next case from the list.`
+                  : "Cases are sorted by severity, urgent first. Within the same severity, the guest who has waited longest is on top."}
+              </p>
+            </Card>
+          ) : (
+            <Card
+              surface="secondary"
+              density="default"
+              className="flex max-w-lg flex-col items-center gap-3 py-12 text-center"
+            >
+              <h1 className="font-display text-h2 font-normal text-fg">
+                Waiting for guest chats
+              </h1>
+              <p className="text-sm leading-[21px] text-fg-subtle">
+                Every conversation started in /guest appears here automatically.
+                AI-resolved chats stay tucked under AI Handled; escalated cases
+                land in New Cases sorted by priority.
+              </p>
+              <div className="flex items-center gap-2 pt-2">
+                <Link href="/guest">
+                  <Button variant="highlight" size="sm">
+                    Open /guest
+                  </Button>
+                </Link>
+                <Link href="/guest?debug=true">
+                  <Button variant="tertiary" size="sm">
+                    Open /guest?debug=true
+                  </Button>
+                </Link>
+                <Button
+                  variant="tertiary"
+                  size="sm"
+                  onClick={() => {
+                    setMemoryFilterUnitOnly(false);
+                    setMemoryDrawerOpen(true);
+                  }}
+                >
+                  Learned memory ({learnedEntries.length})
+                </Button>
+              </div>
+            </Card>
+          )}
         </main>
       ) : !activeCase && memoryDrawerOpen ? (
         <main className="flex flex-1 flex-col gap-5 overflow-y-auto p-6">
@@ -1420,7 +2158,9 @@ export function CompanyInboxWorkspace({
                 Learned operational memory
               </h1>
               <p className="text-sm text-fg-subtle">
-                Hierarchical rules distilled from past repairs and human decisions across units, buildings, and equipment.
+                Operator notes from past repairs and team decisions, each with
+                its source. Proposed notes wait for approval. Notes are never
+                sent to guests.
               </p>
             </div>
             <div className="flex items-center gap-2 flex-wrap">
@@ -1439,7 +2179,7 @@ export function CompanyInboxWorkspace({
                     setEditingRuleId(null);
                     void postLearningAction(
                       { action: "clear_all" },
-                      "All learned rules deleted."
+                      "All learned notes deleted."
                     );
                   }}
                 >
@@ -1453,7 +2193,7 @@ export function CompanyInboxWorkspace({
                   onClick={() =>
                     void postLearningAction(
                       { action: "reset_bootstrap" },
-                      "Default seed rules restored."
+                      "Default seed notes restored."
                     )
                   }
                 >
@@ -1477,10 +2217,11 @@ export function CompanyInboxWorkspace({
               className="flex flex-col items-start gap-2"
             >
               <p className="text-sm font-medium text-fg">
-                No learned lessons stored
+                No learned notes stored
               </p>
               <p className="text-xs leading-5 text-fg-subtle">
-                All learned rules have been deleted. New lessons will be captured automatically when operators edit sub-tickets or send verified updates.
+                Ticket edits and verified team updates create proposed notes
+                for review.
               </p>
             </Card>
           ) : (
@@ -1503,14 +2244,14 @@ export function CompanyInboxWorkspace({
                           }
                         >
                           {entry.status === "proposed"
-                            ? "PROPOSED RULE"
-                            : "ACTIVE RULE"}
+                            ? "PROPOSED NOTE"
+                            : "APPROVED NOTE"}
                         </Badge>
                         <Badge variant="neutral">
-                          {entry.scopeType.toUpperCase()} RULE
+                          {entry.scopeType.toUpperCase()} NOTE
                         </Badge>
-                        <span className="font-mono text-label-s uppercase text-fg-muted">
-                          {entry.scopeLabel} · {entry.sourceCitation}
+                        <span className="text-xs text-fg-muted">
+                          {entry.scopeLabel}
                         </span>
                       </div>
                       <span className="font-mono text-label-s uppercase tabular-nums text-fg-muted">
@@ -1524,14 +2265,14 @@ export function CompanyInboxWorkspace({
                           type="text"
                           value={editRuleTitle}
                           onChange={(e) => setEditRuleTitle(e.target.value)}
-                          aria-label="Rule title"
+                          aria-label="Note title"
                           className="h-9 rounded-[var(--radius-lg)] border border-divider bg-bg px-3 text-sm text-fg focus:border-[var(--divider-strong)] focus:outline-none"
                         />
                         <textarea
                           rows={2}
                           value={editRuleSummary}
                           onChange={(e) => setEditRuleSummary(e.target.value)}
-                          aria-label="Rule content"
+                          aria-label="Note content"
                           className="rounded-[var(--radius-lg)] border border-divider bg-bg p-2.5 text-xs leading-5 text-fg focus:border-[var(--divider-strong)] focus:outline-none"
                         />
                         <div className="flex items-center justify-end gap-1.5">
@@ -1558,7 +2299,7 @@ export function CompanyInboxWorkspace({
                                   title: editRuleTitle.trim(),
                                   summary: editRuleSummary.trim(),
                                 },
-                                "Learned rule updated."
+                                "Note updated and moved back to review."
                               );
                               setEditingRuleId(null);
                             }}
@@ -1575,6 +2316,7 @@ export function CompanyInboxWorkspace({
                         <p className="text-xs leading-5 text-fg-subtle">
                           {entry.summary}
                         </p>
+                        <MemorySourceLine entry={entry} />
                         <div className="flex items-center justify-end gap-1.5 pt-1">
                           <Button
                             variant="tertiary"
@@ -1595,7 +2337,7 @@ export function CompanyInboxWorkspace({
                             onClick={() =>
                               void postLearningAction(
                                 { action: "delete", entryId: entry.id },
-                                "Learned rule deleted."
+                                "Learned note deleted."
                               )
                             }
                           >
@@ -1603,7 +2345,7 @@ export function CompanyInboxWorkspace({
                           </Button>
                           {entry.status === "proposed" ? (
                             <Button
-                              variant="highlight"
+                              variant="primary"
                               size="sm"
                               disabled={busy}
                               onClick={() =>
@@ -1613,11 +2355,11 @@ export function CompanyInboxWorkspace({
                                     entryId: entry.id,
                                     status: "approved",
                                   },
-                                  "Rule approved for AI replies and ticket routing."
+                                  "Note approved for operator reference. It is not sent to guests."
                                 )
                               }
                             >
-                              Approve rule
+                              Approve note
                             </Button>
                           ) : (
                             <Button
@@ -1631,11 +2373,11 @@ export function CompanyInboxWorkspace({
                                     entryId: entry.id,
                                     status: "proposed",
                                   },
-                                  "Rule paused."
+                                  "Note moved back to review."
                                 )
                               }
                             >
-                              Pause rule
+                              Back to review
                             </Button>
                           )}
                         </div>
@@ -1658,22 +2400,6 @@ export function CompanyInboxWorkspace({
         >
           {/* CENTER: OPERATOR ROOM */}
           <main className="flex min-w-0 flex-col gap-5 p-6 xl:h-full xl:overflow-y-auto">
-            {missingSessionNotice ? (
-              <div
-                role="status"
-                className="flex items-center justify-between gap-2 rounded-[var(--radius-xl)] border border-divider bg-bg-secondary px-3.5 py-2 text-xs text-fg-subtle"
-              >
-                <span>{missingSessionNotice}</span>
-                <button
-                  type="button"
-                  onClick={() => setMissingSessionNotice(null)}
-                  className="font-mono text-label-s uppercase text-fg-muted hover:text-fg cursor-pointer"
-                >
-                  DISMISS
-                </button>
-              </div>
-            ) : null}
-
             {feedback ? (
               <div
                 role="status"
@@ -1690,6 +2416,29 @@ export function CompanyInboxWorkspace({
                   type="button"
                   onClick={() => setFeedback(null)}
                   className="font-mono text-label-s uppercase opacity-80 hover:opacity-100 cursor-pointer"
+                >
+                  DISMISS
+                </button>
+              </div>
+            ) : null}
+
+            {caseNotice ? (
+              <div
+                role="status"
+                className="flex items-start justify-between gap-3 rounded-[var(--radius-xl)] border border-divider bg-bg-secondary px-3.5 py-2.5"
+              >
+                <div className="flex min-w-0 flex-col gap-1">
+                  <span className="font-mono text-label-s uppercase text-fg-muted">
+                    {caseNotice.label}
+                  </span>
+                  <p className="text-sm leading-[20px] text-fg-subtle">
+                    {caseNotice.text}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCaseNotice(null)}
+                  className="font-mono text-label-s uppercase text-fg-muted hover:text-fg cursor-pointer"
                 >
                   DISMISS
                 </button>
@@ -1723,16 +2472,42 @@ export function CompanyInboxWorkspace({
                 {!activeCase.handover && !activeCase.planActivated ? (
                   <Badge variant="neutral">AI HANDLED</Badge>
                 ) : null}
+                {isEmergencyCase(activeCase) ? (
+                  <Badge variant="status" status="urgent">
+                    EMERGENCY PLAN
+                  </Badge>
+                ) : null}
                 <Badge
                   variant="status"
                   status={
-                    activeCase.severity === "unclear"
+                    safeSeverity(activeCase.severity) === "unclear"
                       ? "low"
-                      : activeCase.severity
+                      : (safeSeverity(activeCase.severity) as Exclude<
+                          CaseSeverity,
+                          "unclear"
+                        >)
                   }
                 >
-                  {activeCase.severity}
+                  {safeSeverity(activeCase.severity)}
                 </Badge>
+                {canSendToGuest ? (
+                  <Button
+                    variant={confirmResetCase ? "primary" : "tertiary"}
+                    size="sm"
+                    disabled={busy}
+                    onBlur={() => setConfirmResetCase(false)}
+                    onClick={() => {
+                      if (!confirmResetCase) {
+                        setConfirmResetCase(true);
+                        return;
+                      }
+                      setConfirmResetCase(false);
+                      void handleResetCase();
+                    }}
+                  >
+                    {confirmResetCase ? "Confirm reset" : "Reset case"}
+                  </Button>
+                ) : null}
               </div>
             </div>
 
@@ -1753,13 +2528,9 @@ export function CompanyInboxWorkspace({
                 </span>
               </div>
 
+              {/* Operator plan summary, never the guest draft or sent update */}
               <p className="text-sm leading-[21px] opacity-85">
-                {activeCase.customSubline ??
-                  activeCase.progress?.guestStatusLine ??
-                  activeCase.messages
-                    .filter((m) => m.role === "user")
-                    .slice(-1)[0]?.text ??
-                  "Conversation active."}
+                {operatorPlanSummary(activeCase)}
               </p>
 
               {activeCase.planUpdatedReason ? (
@@ -1771,11 +2542,48 @@ export function CompanyInboxWorkspace({
                 </div>
               ) : null}
 
+              {isEmergencyCase(activeCase) &&
+              activeCase.planActivated &&
+              !activeCase.dispatchApproved ? (
+                <div
+                  role="status"
+                  className="flex flex-col gap-2 rounded-[var(--radius-lg)] bg-[var(--status-urgent-bg)] px-3 py-2.5 text-[var(--status-urgent-fg)]"
+                >
+                  <span className="font-mono text-label-s uppercase">
+                    EMERGENCY PLAN WAITS
+                  </span>
+                  <p className="text-xs leading-4">
+                    Emergency plan waits for dispatch: its tickets start only
+                    after Approve &amp; dispatch all. Do not wait for it with
+                    the guest. Send the first message within 5 minutes as a
+                    direct team message, saying what happens next (HOW_WE_WORK
+                    11.3)
+                    {activeCase.safetyEscalatedAt
+                      ? `. Safety report at ${berlinTimeOf(activeCase.safetyEscalatedAt)}, first message due by ${berlinTimeOf(activeCase.safetyEscalatedAt + 5 * 60_000)}.`
+                      : "."}
+                  </p>
+                  {canSendToGuest ? (
+                    <div>
+                      <Button
+                        variant="tertiary"
+                        size="sm"
+                        onClick={() => {
+                          if (!chatOpen) handleToggleChatOpen();
+                          setTimeout(() => directInputRef.current?.focus(), 50);
+                        }}
+                      >
+                        Write first message
+                      </Button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
               {activeCase.appliedLearnings &&
               activeCase.appliedLearnings.length > 0 ? (
                 <div className="flex items-center justify-between gap-2 rounded-[var(--radius-lg)] bg-[var(--color-dark-60)] px-3 py-2">
                   <div className="flex items-center gap-2 min-w-0">
-                    <Badge variant="brand">APPLIED MEMORY</Badge>
+                    <Badge variant="brand">MEMORY NOTE</Badge>
                     <span className="truncate text-xs opacity-90">
                       {activeCase.appliedLearnings[0]}
                     </span>
@@ -1785,7 +2593,7 @@ export function CompanyInboxWorkspace({
                     onClick={() => setMemoryDrawerOpen(true)}
                     className="shrink-0 font-mono text-label-s uppercase underline opacity-85 hover:opacity-100 cursor-pointer"
                   >
-                    VIEW RULES
+                    VIEW NOTES
                   </button>
                 </div>
               ) : null}
@@ -1795,7 +2603,9 @@ export function CompanyInboxWorkspace({
                   {!activeCase.planActivated
                     ? "AI ASSISTANT"
                     : !activeCase.dispatchApproved
-                      ? "READY FOR APPROVAL"
+                      ? isEmergencyCase(activeCase)
+                        ? "WAITS FOR DISPATCH"
+                        : "READY FOR APPROVAL"
                       : "DISPATCHED"}
                 </span>
                 {!activeCase.planActivated ? (
@@ -1808,13 +2618,13 @@ export function CompanyInboxWorkspace({
                         void postAction(
                           {
                             action: "generate_plan",
-                            caseKey: activeCase.id,
+                            caseKey: activeCase.sessionId,
                           },
                           "Draft sub-tickets generated."
                         )
                       }
                     >
-                      Take over & create tickets
+                      Create tickets
                     </Button>
                   ) : (
                     <span className="font-mono text-label-s uppercase opacity-75">
@@ -1831,7 +2641,7 @@ export function CompanyInboxWorkspace({
                         void postAction(
                           {
                             action: "approve_dispatch",
-                            caseKey: activeCase.id,
+                            caseKey: activeCase.sessionId,
                           },
                           "Sub-tickets dispatched to departments."
                         )
@@ -1849,6 +2659,92 @@ export function CompanyInboxWorkspace({
                 )}
               </div>
             </div>
+
+            {/* Data-backed events (data/situations.json): replay what happened.
+                Rendered from the first payload for this case. An event that
+                needs an earlier one stays disabled with the reason. */}
+            {activeCase.planActivated && availableEvents.length > 0 ? (
+              <section className="flex flex-col gap-2.5 rounded-[var(--radius-card)] bg-bg-secondary p-4">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="font-mono text-label-m uppercase text-fg">
+                    CASE EVENTS
+                  </span>
+                  <span className="text-xs text-fg-muted">
+                    From data/situations.json. Updates ticket status and notes;
+                    guest text waits as a draft.
+                  </span>
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  {availableEvents.map((ev) => {
+                    // Server view (applied, missingEventIds) first; the
+                    // local check covers an older payload without them.
+                    const appliedIds = activeCase.appliedEventIds ?? [];
+                    const applied = ev.applied ?? appliedIds.includes(ev.id);
+                    const missing =
+                      ev.missingEventIds ??
+                      (ev.requiresEventIds ?? []).filter(
+                        (id) => !appliedIds.includes(id)
+                      );
+                    const missingTimes = missing.map(
+                      (id) =>
+                        availableEvents.find((e) => e.id === id)?.timeShort ??
+                        "an earlier event"
+                    );
+                    const blockedReason =
+                      missing.length > 0
+                        ? (ev.requiresNote?.trim() ||
+                          `Apply ${missingTimes.join(" and ")} first.`)
+                        : null;
+                    const disabled = busy || applied || Boolean(blockedReason);
+                    return (
+                      <button
+                        key={ev.id}
+                        type="button"
+                        disabled={disabled}
+                        aria-describedby={
+                          blockedReason ? `event-reason-${ev.id}` : undefined
+                        }
+                        onClick={() =>
+                          void postAction(
+                            {
+                              action: "apply_event",
+                              caseKey: activeCase.sessionId,
+                              eventId: ev.id,
+                            },
+                            "Event applied. Tickets updated from data."
+                          )
+                        }
+                        className="flex w-full items-start gap-3 rounded-[var(--radius-lg)] bg-bg px-3 py-2 text-left text-sm text-fg transition-colors hover:bg-bg-tint disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-bg cursor-pointer"
+                      >
+                        <span className="shrink-0 font-mono text-label-s uppercase tabular-nums text-fg-muted pt-0.5">
+                          {ev.timeShort}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block">{ev.label}</span>
+                          {blockedReason && !applied ? (
+                            <span
+                              id={`event-reason-${ev.id}`}
+                              className="mt-0.5 block text-xs leading-4 text-fg-muted"
+                            >
+                              {blockedReason}
+                            </span>
+                          ) : null}
+                        </span>
+                        {applied ? (
+                          <span className="shrink-0 pt-0.5 font-mono text-label-s uppercase text-fg-muted">
+                            APPLIED
+                          </span>
+                        ) : blockedReason ? (
+                          <span className="shrink-0 pt-0.5 font-mono text-label-s uppercase text-fg-muted">
+                            NEEDS EARLIER EVENT
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            ) : null}
 
             {/* Learned Memory Panel (Proposed 1-Click Approval + Active Building/Unit/Equipment Rules) */}
             {memoryDrawerOpen ||
@@ -1881,7 +2777,7 @@ export function CompanyInboxWorkspace({
                       onClick={() => setAddingRule((prev) => !prev)}
                       className="rounded-[var(--radius-lg)] bg-bg px-2.5 py-1 font-mono text-label-s uppercase text-fg hover:bg-bg-tint cursor-pointer"
                     >
-                      {addingRule ? "CANCEL" : "ADD RULE"}
+                      {addingRule ? "CANCEL" : "ADD NOTE"}
                     </button>
                     {learnedEntries.length > 0 ? (
                       <button
@@ -1903,8 +2799,8 @@ export function CompanyInboxWorkspace({
                                 }
                               : { action: "clear_all" },
                             memoryFilterUnitOnly
-                              ? `Learned rules for ${activeCase.unitName} deleted.`
-                              : "All learned rules deleted."
+                              ? `Learned notes for ${activeCase.unitName} deleted.`
+                              : "All learned notes deleted."
                           );
                         }}
                         className={[
@@ -1923,7 +2819,7 @@ export function CompanyInboxWorkspace({
                         onClick={() =>
                           void postLearningAction(
                             { action: "reset_bootstrap" },
-                            "Default seed rules restored."
+                            "Default seed notes restored."
                           )
                         }
                         className="rounded-[var(--radius-lg)] bg-bg px-2.5 py-1 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-tint hover:text-fg cursor-pointer"
@@ -1945,7 +2841,7 @@ export function CompanyInboxWorkspace({
 
                 {addingRule ? (
                   <div className="flex flex-col gap-2.5 rounded-[var(--radius-xl)] border border-divider bg-bg p-3">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div className="grid grid-cols-1 gap-2">
                       <select
                         value={ruleScope}
                         onChange={(e) =>
@@ -1966,23 +2862,13 @@ export function CompanyInboxWorkspace({
                         </option>
                       </select>
 
-                      <label className="flex items-center gap-2 rounded-[var(--radius-lg)] border border-divider bg-bg px-3 text-xs text-fg">
-                        <input
-                          type="checkbox"
-                          checked={!ruleAutoHandover}
-                          onChange={(e) =>
-                            setRuleAutoHandover(!e.target.checked)
-                          }
-                        />
-                        <span>Answer automatically without handover</span>
-                      </label>
                     </div>
 
                     <input
                       type="text"
                       value={ruleTitle}
                       onChange={(e) => setRuleTitle(e.target.value)}
-                      placeholder="Short rule title (e.g. Central heating work until Monday)"
+                      placeholder="Short note title"
                       className="h-9 rounded-[var(--radius-lg)] border border-divider bg-bg px-3 text-sm text-fg focus:border-[var(--divider-strong)] focus:outline-none"
                     />
 
@@ -1990,7 +2876,7 @@ export function CompanyInboxWorkspace({
                       rows={2}
                       value={ruleSummary}
                       onChange={(e) => setRuleSummary(e.target.value)}
-                      placeholder="Guest-safe answer or verified fact for future chats in this scope..."
+                      placeholder="Verified fact for operators, with where it comes from..."
                       className="rounded-[var(--radius-lg)] border border-divider bg-bg p-2.5 text-sm text-fg focus:border-[var(--divider-strong)] focus:outline-none"
                     />
 
@@ -2009,18 +2895,16 @@ export function CompanyInboxWorkspace({
                               scopeType: ruleScope,
                               title: ruleTitle.trim(),
                               summary: ruleSummary.trim(),
-                              replyEn: ruleSummary.trim(),
-                              handover: ruleAutoHandover,
                               caseId: activeCase.id,
                             },
-                            "Learned rule saved and active."
+                            "Note saved for review. It is not sent to guests."
                           );
                           setRuleTitle("");
                           setRuleSummary("");
                           setAddingRule(false);
                         }}
                       >
-                        Save rule
+                        Save note
                       </Button>
                     </div>
                   </div>
@@ -2028,7 +2912,7 @@ export function CompanyInboxWorkspace({
 
                 {learnedEntries.length === 0 ? (
                   <p className="text-xs text-fg-muted">
-                    No learned rules recorded for this scope yet. Edit a ticket or submit a department update to teach the system.
+                    No learned notes for this scope yet. Ticket edits create proposed notes for review.
                   </p>
                 ) : (
                   <div className="flex flex-col gap-2">
@@ -2057,11 +2941,11 @@ export function CompanyInboxWorkspace({
                                 }
                               >
                                 {entry.status === "proposed"
-                                  ? "PROPOSED RULE"
-                                  : `${entry.scopeType.toUpperCase()} RULE`}
+                                  ? "PROPOSED NOTE"
+                                  : `${entry.scopeType.toUpperCase()} NOTE`}
                               </Badge>
-                              <span className="font-mono text-label-s uppercase text-fg-muted">
-                                {entry.scopeLabel} · {entry.sourceCitation}
+                              <span className="text-xs text-fg-muted">
+                                {entry.scopeLabel}
                               </span>
                             </div>
                             <span className="font-mono text-label-s uppercase tabular-nums text-fg-muted">
@@ -2077,7 +2961,7 @@ export function CompanyInboxWorkspace({
                                 onChange={(e) =>
                                   setEditRuleTitle(e.target.value)
                                 }
-                                aria-label="Rule title"
+                                aria-label="Note title"
                                 className="h-9 rounded-[var(--radius-lg)] border border-divider bg-bg px-3 text-sm text-fg focus:border-[var(--divider-strong)] focus:outline-none"
                               />
                               <textarea
@@ -2086,7 +2970,7 @@ export function CompanyInboxWorkspace({
                                 onChange={(e) =>
                                   setEditRuleSummary(e.target.value)
                                 }
-                                aria-label="Rule content"
+                                aria-label="Note content"
                                 className="rounded-[var(--radius-lg)] border border-divider bg-bg p-2.5 text-xs leading-5 text-fg focus:border-[var(--divider-strong)] focus:outline-none"
                               />
                               <div className="flex items-center justify-end gap-1.5">
@@ -2113,7 +2997,7 @@ export function CompanyInboxWorkspace({
                                         title: editRuleTitle.trim(),
                                         summary: editRuleSummary.trim(),
                                       },
-                                      "Learned rule updated."
+                                      "Note updated and moved back to review."
                                     );
                                     setEditingRuleId(null);
                                   }}
@@ -2130,6 +3014,7 @@ export function CompanyInboxWorkspace({
                               <p className="text-xs leading-5 text-fg-subtle">
                                 {entry.summary}
                               </p>
+                              <MemorySourceLine entry={entry} />
 
                               <div className="flex items-center justify-end gap-1.5 pt-0.5">
                                 <Button
@@ -2151,7 +3036,7 @@ export function CompanyInboxWorkspace({
                                   onClick={() =>
                                     void postLearningAction(
                                       { action: "delete", entryId: entry.id },
-                                      "Learned rule deleted."
+                                      "Learned note deleted."
                                     )
                                   }
                                 >
@@ -2169,11 +3054,11 @@ export function CompanyInboxWorkspace({
                                           entryId: entry.id,
                                           status: "approved",
                                         },
-                                        "Rule approved for automated replies."
+                                        "Note approved for operator reference. It is not sent to guests."
                                       )
                                     }
                                   >
-                                    Approve rule
+                                    Approve note
                                   </Button>
                                 ) : (
                                   <Button
@@ -2187,11 +3072,11 @@ export function CompanyInboxWorkspace({
                                           entryId: entry.id,
                                           status: "proposed",
                                         },
-                                        "Rule moved back to review."
+                                        "Note moved back to review."
                                       )
                                     }
                                   >
-                                    Pause rule
+                                    Back to review
                                   </Button>
                                 )}
                               </div>
@@ -2249,9 +3134,18 @@ export function CompanyInboxWorkspace({
                         void handleRefineSubmit();
                       }
                     }}
-                    placeholder="Refine plan with prompt (e.g. add hotel voucher for Guest Experience, move heater to Central Ops)..."
+                    placeholder="Refine plan with prompt (e.g. move the heater ticket to Central Ops, add an owner call before the repair)..."
                     className="flex-1 bg-transparent py-1.5 text-sm text-fg placeholder:text-fg-muted focus:outline-none"
                   />
+                  <Button
+                    variant="tertiary"
+                    size="sm"
+                    disabled={!refinePrompt.trim() || refining}
+                    title="Runs a web search for the team only. Results are not checked and never go to the guest."
+                    onClick={() => void handleRefineSubmit(true)}
+                  >
+                    Web search (unverified)
+                  </Button>
                   <Button
                     variant="primary"
                     size="sm"
@@ -2261,6 +3155,71 @@ export function CompanyInboxWorkspace({
                     {refining ? "Refining..." : "Refine plan"}
                   </Button>
                 </div>
+
+                {/* Operator-only web search result: unverified, never merged */}
+                {webSearchResult ? (
+                  <Card
+                    surface="secondary"
+                    density="compact"
+                    className="flex flex-col gap-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2">
+                        <Badge variant="neutral">WEB SEARCH</Badge>
+                        <Badge variant="status" status="medium">
+                          UNVERIFIED
+                        </Badge>
+                      </div>
+                      <Button
+                        variant="tertiary"
+                        size="sm"
+                        onClick={() => setWebSearchResult(null)}
+                      >
+                        Close
+                      </Button>
+                    </div>
+                    <p className="text-xs leading-5 text-fg-muted">
+                      {webSearchResult.label ?? "Web search (unverified)"}. Web
+                      content is not checked against our data. It is not added
+                      to tickets and never sent to the guest.
+                    </p>
+                    {!webSearchResult.used ? (
+                      <p className="text-sm text-fg-subtle">
+                        No web search ran. Web search needs a search key
+                        configured on the server (TAVILY_API_KEY). If the key is
+                        set, the search service did not answer; try again.
+                      </p>
+                    ) : (
+                      <>
+                        {webSearchResult.answer ? (
+                          <p className="text-sm leading-[21px] text-fg">
+                            {webSearchResult.answer}
+                          </p>
+                        ) : null}
+                        <ul className="flex flex-col gap-1.5">
+                          {webSearchResult.snippets.map((sn, idx) => (
+                            <li
+                              key={`${idx}-${sn.url}`}
+                              className="rounded-[var(--radius-lg)] bg-bg px-3 py-2 text-xs leading-5"
+                            >
+                              <a
+                                href={sn.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="font-medium text-fg underline"
+                              >
+                                {sn.title || sn.url}
+                              </a>
+                              <p className="mt-0.5 text-fg-subtle">
+                                {sn.content}
+                              </p>
+                            </li>
+                          ))}
+                        </ul>
+                      </>
+                    )}
+                  </Card>
+                ) : null}
 
                 {/* AI Refinement Proposal Preview (Review -> Apply or keep refining) */}
                 {proposal ? (
@@ -2286,14 +3245,14 @@ export function CompanyInboxWorkspace({
                           Discard
                         </Button>
                         <Button
-                          variant="highlight"
+                          variant="primary"
                           size="sm"
                           disabled={busy}
                           onClick={() => {
                             void postAction(
                               {
                                 action: "replace_tickets",
-                                caseKey: activeCase.id,
+                                caseKey: activeCase.sessionId,
                                 tickets: proposal.proposedTickets,
                               },
                               "Proposed plan applied."
@@ -2402,13 +3361,13 @@ export function CompanyInboxWorkspace({
                         onClick={() => {
                           void postAction({
                             action: "add_ticket",
-                            caseKey: activeCase.id,
+                            caseKey: activeCase.sessionId,
                             ticket: {
                               title: newTitle.trim(),
                               detail: newDetail.trim(),
                               track: newTrack,
                               team: newTeam,
-                              owner: DEFAULT_OWNER_BY_TEAM[newTeam],
+                              owner: shiftOwnerFor(newTeam, activeCase.cityName),
                               dueLabel: newDue.trim() || "TODAY",
                             },
                           });
@@ -2427,11 +3386,20 @@ export function CompanyInboxWorkspace({
                   <CollapsibleSubTicket
                     key={ticket.id}
                     ticket={ticket}
+                    cityName={activeCase.cityName}
                     dispatchApproved={activeCase.dispatchApproved}
+                    presets={
+                      activeCase.unitName === S01_UNIT_NAME
+                        ? s01PresetsFor(
+                            ticket.team,
+                            activeCase.appliedEventIds ?? []
+                          )
+                        : []
+                    }
                     onSetStatus={(status) =>
                       void postAction({
                         action: "update_ticket",
-                        caseKey: activeCase.id,
+                        caseKey: activeCase.sessionId,
                         ticketId: ticket.id,
                         status,
                       })
@@ -2440,7 +3408,7 @@ export function CompanyInboxWorkspace({
                       void postAction(
                         {
                           action: "department_reply",
-                          caseKey: activeCase.id,
+                          caseKey: activeCase.sessionId,
                           ticketId: ticket.id,
                           internalReply,
                         },
@@ -2451,18 +3419,18 @@ export function CompanyInboxWorkspace({
                       void postAction(
                         {
                           action: "edit_ticket",
-                          caseKey: activeCase.id,
+                          caseKey: activeCase.sessionId,
                           ticketId: ticket.id,
                           patch,
                         },
-                        "Sub-ticket updated."
+                        "Sub-ticket updated. The change is saved as a proposed memory note for review."
                       )
                     }
                     onDeleteTicket={() =>
                       void postAction(
                         {
                           action: "delete_ticket",
-                          caseKey: activeCase.id,
+                          caseKey: activeCase.sessionId,
                           ticketId: ticket.id,
                         },
                         "Sub-ticket deleted."
@@ -2516,11 +3484,12 @@ export function CompanyInboxWorkspace({
                       key={draft.id}
                       draft={draft}
                       canApprove={canSendToGuest}
+                      dispatchApproved={activeCase.dispatchApproved}
                       onApprove={(edited) =>
                         void postAction(
                           {
                             action: "approve_draft",
-                            caseKey: activeCase.id,
+                            caseKey: activeCase.sessionId,
                             draftId: draft.id,
                             editedText: edited,
                           },
@@ -2531,7 +3500,7 @@ export function CompanyInboxWorkspace({
                         void postAction(
                           {
                             action: "dismiss_draft",
-                            caseKey: activeCase.id,
+                            caseKey: activeCase.sessionId,
                             draftId: draft.id,
                           },
                           "Draft dismissed."
@@ -2543,7 +3512,7 @@ export function CompanyInboxWorkspace({
               ) : null}
 
               <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4">
-                {activeCase.messages.map((m) => {
+                {activeChatMessages.map((m) => {
                   const isGuest = m.role === "user";
                   return (
                     <div
@@ -2609,6 +3578,7 @@ export function CompanyInboxWorkspace({
                 {canSendToGuest ? (
                   <div className="flex items-end gap-2 rounded-[var(--radius-2xl)] border border-[var(--divider-medium)] bg-bg p-1.5 pl-3 focus-within:border-[var(--divider-strong)]">
                     <textarea
+                      ref={directInputRef}
                       rows={1}
                       value={directChatInput}
                       onChange={(e) => setDirectChatInput(e.target.value)}
@@ -2622,7 +3592,7 @@ export function CompanyInboxWorkspace({
                       className="flex-1 resize-none bg-transparent py-1.5 text-sm text-fg placeholder:text-fg-muted focus:outline-none"
                     />
                     <Button
-                      variant="highlight"
+                      variant="primary"
                       size="sm"
                       disabled={!directChatInput.trim() || busy}
                       onClick={() => void handleDirectSend()}

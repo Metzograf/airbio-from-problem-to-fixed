@@ -1,76 +1,86 @@
 {
-  "caseType": "Heating and hot water outage (Vaillant ecoTEC F.28)",
+  "caseType": "Heating and hot water outage in one flat (Vaillant ecoTEC F.28)",
   "severity": "urgent",
   "scope": "unit",
-  "summary": "Lindenhof Loft 31 (back building, top floor) has no heating or hot water since the night (15 C) with a 2-year-old child staying until Tue 1 Dec. The 2009 Vaillant ecoTEC boiler returned to F.28 after a guest reset, and the single electric heater in the flat is not enough for the roof bedroom.",
+  "summary": "Lindenhof Loft 31 (back building, top floor) has had no heating or hot water since the night, 15 degrees, with a 2-year-old staying until Tue 1 Dec.\nThe 2009 Vaillant boiler shows F.28 again after the one reset a guest may do; the same fault was fixed on 12 Nov (job 31360996).\nThe flat has one electric heater, and the guest says it is not enough for the bedroom under the roof.",
   "alreadyTried": [
-    "Guest performed the Vaillant ecoTEC 3-second flame reset at 07:49; boiler restarted briefly then failed with F.28 again by 08:31.",
-    "Lena Hartmann pointed guest to the electric heater already stored in the hallway cupboard at 09:04."
+    "07:49 auto-reply sent the F.28 reset steps; the guest reset the boiler, it ran for a while and showed F.28 again at 08:31.",
+    "08:32 auto-reply handed the chat over to Guest Communication.",
+    "09:04 Lena Hartmann told the guest a technician is being organised and pointed to the electric heater in the hallway cupboard; at 09:11 the guest said one heater is not enough for the bedroom under the roof."
   ],
   "escalate": true,
   "escalationReasons": [
-    "No heating or hot water at 15 C",
-    "2-year-old child in apartment",
-    "Repeat F.28 failure after reset",
-    "Weekend emergency surcharge required"
+    "No heating or hot water, 15 degrees, 2-year-old in the flat",
+    "F.28 came back after the one allowed guest reset",
+    "Same fault after closed job 31360996 (12 Nov)",
+    "Technician only as weekend emergency service with surcharge",
+    "Owner wants a call before repairs over 300 EUR"
   ],
   "missingInfo": [
-    "Confirmed arrival window from Haustechnik Kowalczyk for Saturday emergency service",
-    "Whether a second mobile electric heater is available with Sophie Wendt or at the Berlin office",
-    "Whether a comparable Berlin unit is open today in case the boiler cannot be repaired before Monday"
+    "When Haustechnik Kowalczyk can come today and what the visit will cost",
+    "Whether the repair stays under the owner's 300 EUR limit, and how to reach the owner on a Saturday if not",
+    "Whether an extra heater can be brought today; the flat has exactly one (Rowenta, hallway cupboard)",
+    "Whether a flat for 2 adults and 1 child is free from tonight to 1 Dec, in case the fix waits until Monday"
   ],
   "mitigate": [
     {
-      "action": "Send Anna a concrete update with a clear callback window and confirm we are arranging additional heating for the bedroom immediately.",
+      "action": "Reply to Anna now: say that one heater is not enough for the roof bedroom, that the technician is being called, and that we will message her as soon as a visit time is confirmed. Promise nothing that is still open.",
       "team": "Guest Communication",
       "person": "Lena Hartmann",
       "dueInMinutes": 5,
-      "rule": "HOW_WE_WORK 11.3"
+      "rule": "HOW_WE_WORK Rules: How fast; HOW_WE_WORK Rules: Hand over to a team, not a person"
     },
     {
-      "action": "Deliver a second mobile electric heater (and extra blankets if needed) to Lindenhof Loft 31 by car so the roof bedroom stays warm while repair is arranged.",
-      "team": "Property Management DE",
+      "action": "Check whether an extra electric heater can be found and brought to Loft 31 today (the flat has one, in the hallway cupboard). Confirm with Guest Communication before anyone tells the guest.",
+      "team": "Property Management",
       "person": "Sophie Wendt",
-      "dueInMinutes": 45,
-      "rule": "HOW_WE_WORK 11.4"
+      "dueInMinutes": 30,
+      "rule": "HOW_WE_WORK Rules: Nights and weekends"
     },
     {
-      "action": "Check Saturday availability across Berlin units for a 3-guest stay through 1 Dec as a contingency if the boiler needs a part on Monday.",
+      "action": "As a fallback, check for a free flat for 2 adults and 1 child from tonight to 1 Dec in the search order of 10.3. A move is only needed if the flat cannot be fixed within 1 to 3 hours. Hold an option before anyone tells the guest.",
       "team": "Central Ops",
       "person": "Felix Brandt",
       "dueInMinutes": 60,
-      "rule": "HOW_WE_WORK 11.5"
+      "rule": "HOW_WE_WORK 10.3; HOW_WE_WORK 10.2; HOW_WE_WORK 10.4"
     }
   ],
   "repair": [
     {
-      "action": "Create an urgent maintenance job for Lindenhof Loft 31 (Vaillant ecoTEC F.28 recurrence after Nov 12 electrode cleaning) in the cleaning and repair plan.",
+      "action": "Create an urgent repair job for Loft 31: boiler shows F.28 again after the guest reset, same fault as closed job 31360996 (ignition electrode cleaned 12 Nov). Note what was already tried.",
       "team": "Guest Communication",
       "person": "Lena Hartmann",
       "dueInMinutes": 10,
       "rule": "HOW_WE_WORK 7.2"
     },
     {
-      "action": "Call Haustechnik Kowalczyk weekend emergency service to book a same-day boiler visit for back building flat 31 and confirm the exact arrival window.",
-      "team": "Property Management DE",
+      "action": "Call the Haustechnik Kowalczyk weekend emergency service (surcharge: 180 EUR call-out plus hours) and ask for the earliest visit time and the expected cost.",
+      "team": "Property Management",
       "person": "Sophie Wendt",
       "dueInMinutes": 15,
-      "rule": "Gastherme Vaillant ecoTEC: reset and error codes"
+      "rule": "Gastherme Vaillant ecoTEC: reset and error codes; HOW_WE_WORK 7.3"
     },
     {
-      "action": "Announce the confirmed technician visit window to Anna before anyone enters the apartment and update her every 30 minutes until resolved.",
+      "action": "Before approving a repair over 300 EUR, call the owner Lindenhof Grundbesitz GmbH (Frau Weiß) and get written consent. Mention the repeat F.28 and the open offer for a new boiler.",
+      "team": "Property Management",
+      "person": "Sophie Wendt",
+      "dueInMinutes": 30,
+      "rule": "HOW_WE_WORK 7.5; Operational notes: property (prp-0efd576848a5)"
+    },
+    {
+      "action": "Tell Anna the technician visit time as soon as it is confirmed. Nobody enters the flat without her agreement.",
       "team": "Guest Communication",
       "person": "Lena Hartmann",
       "dueInMinutes": 30,
       "rule": "HOW_WE_WORK 7.4"
     },
     {
-      "action": "Flag the repeat F.28 breakdown on the 2009 boiler for owner Lindenhof Grundbesitz GmbH (Frau Weiß) to follow up on the open boiler replacement offer.",
-      "team": "Property Management DE",
+      "action": "Close the repair job only after the fix is confirmed and Anna has been told. The 12 Nov job was closed and the fault came back.",
+      "team": "Property Management",
       "person": "Sophie Wendt",
-      "dueInMinutes": 120,
-      "rule": "HOW_WE_WORK 7.5"
+      "dueInMinutes": 480,
+      "rule": "HOW_WE_WORK 7.6; HOW_WE_WORK Rules: When a case is done"
     }
   ],
-  "guestMessageDraft": "Hi Anna, thank you for letting us know that one heater is not enough for the bedroom under the roof. We are arranging a second portable heater to be brought to the apartment today and are calling our heating technician right now for an emergency visit. We will send you the exact arrival window within the next 30 minutes, and nobody will enter the apartment without your confirmation."
+  "guestMessageDraft": "Hi Anna, thank you for telling us, and I am sorry it is so cold, especially for your son. You are right that one heater is not enough for the bedroom under the roof. We are calling our heating technician now and are checking what else we can do to keep the bedroom warm today. I will message you as soon as we have a confirmed time, and nobody will come into the apartment without your agreement."
 }

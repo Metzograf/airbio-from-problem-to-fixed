@@ -1,4 +1,7 @@
+import { redirect } from "next/navigation";
+import { isGuestSessionId } from "@/components/demo/guest-session-id";
 import {
+  findCaseIdWithConversation,
   listCasesWithConversations,
   loadGuestCaseBundle,
   loadUnitWithInheritance,
@@ -12,7 +15,7 @@ export const dynamic = "force-dynamic";
 
 interface GuestSessionPageProps {
   params: Promise<{ sessionId: string }>;
-  searchParams: Promise<{ debug?: string; demo?: string }>;
+  searchParams: Promise<{ debug?: string; demo?: string; debugCase?: string }>;
 }
 
 export default async function GuestSessionPage({
@@ -22,6 +25,15 @@ export default async function GuestSessionPage({
   const { sessionId } = await params;
   const query = await searchParams;
   const debugMode = query.debug === "true" || query.demo !== undefined;
+
+  // Only `s-<uuid>` ids are sessions (the chat API rejects anything else).
+  // Other ids start a fresh session instead of a chat that cannot send.
+  if (!isGuestSessionId(sessionId)) {
+    redirect(debugMode ? "/guest?debug=true" : "/guest");
+  }
+  const initialDebugCaseId = debugMode
+    ? (findCaseIdWithConversation(query.debugCase ?? "") ?? undefined)
+    : undefined;
 
   const unit = loadUnitWithInheritance();
 
@@ -51,6 +63,7 @@ export default async function GuestSessionPage({
       propertyLabel={unit.inherited.propertyName || unit.profile.name}
       debugMode={debugMode}
       debugCases={debugCases}
+      initialDebugCaseId={initialDebugCaseId}
     />
   );
 }

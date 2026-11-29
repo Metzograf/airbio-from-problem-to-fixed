@@ -10,6 +10,27 @@ import {
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+/*
+ * Live voice transcription for /guest: start -> chunk* -> finish | cancel.
+ *
+ * Env: GRADIUM_API_KEY (required, 503 MISSING_API_KEY without it),
+ * GRADIUM_REGION ("eu" | "us", optional), GRADIUM_STT_URL (optional
+ * override). See .env.example.
+ *
+ * Serverless limitation: the upstream duplex stream and its transcript live
+ * in this process's memory (globalThis map below). It works on a single
+ * long-lived Node process (next dev / next start). On serverless hosting
+ * (e.g. Vercel functions) each request may hit a different instance, so a
+ * chunk or finish can answer 404 "Streaming session expired or not found".
+ * The client then falls back to the one-shot POST /api/demo/transcribe.
+ * Streams are pruned after 90 s and capped at MAX_CONCURRENT_STREAMS.
+ */
+
+/** "any" or a two-letter language code; anything else falls back to "any". */
+const LANGUAGE_PATTERN = /^(?:any|[a-z]{2})$/;
+/** Stream ids are generated below as "stt-" + 12 hex characters. */
+const STREAM_ID_PATTERN = /^stt-[0-9a-f]{12}$/;
+
 interface LiveSttSession {
   id: string;
   createdAt: number;
@@ -67,6 +88,21 @@ function formatTranscript(segments: string[]): string {
 }
 
 export async function POST(request: Request) {
+  try {
+    return await handleStreamAction(request);
+  } catch (err) {
+    console.error(
+      "[transcribe/stream] Unexpected error:",
+      err instanceof Error ? err.message : err
+    );
+    return NextResponse.json(
+      { error: "Voice transcription failed. Please try again.", code: "UPSTREAM_ERROR" },
+      { status: 500 }
+    );
+  }
+}
+
+async function handleStreamAction(request: Request): Promise<Response> {
   const apiKey = process.env.GRADIUM_API_KEY;
   if (!isGradiumApiKeyConfigured(apiKey)) {
     return NextResponse.json(
@@ -93,7 +129,8 @@ export async function POST(request: Request) {
         { status: 429 }
       );
     }
-    const language = url.searchParams.get("language")?.trim() || "any";
+    const requestedLanguage = url.searchParams.get("language")?.trim().toLowerCase() || "any";
+    const language = LANGUAGE_PATTERN.test(requestedLanguage) ? requestedLanguage : "any";
     const id = `stt-${crypto.randomBytes(6).toString("hex")}`;
     const abortController = new AbortController();
 
@@ -213,7 +250,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ streamId: id }, { status: 200 });
   }
 
-  const session = map.get(streamId);
+  const session = STREAM_ID_PATTERN.test(streamId) ? map.get(streamId) : undefined;
   if (!session) {
     return NextResponse.json(
       { error: "Streaming session expired or not found.", code: "UPSTREAM_ERROR" },
@@ -282,15 +319,24 @@ export async function POST(request: Request) {
 
   // 4. FINISH: Enqueue optional tail bytes, close stream, and await fast (~350ms) final flush
   if (action === "finish") {
+    const finishDeclaredLength = Number(
+      request.headers.get("content-length") || "0"
+    );
     try {
-      const ab = await request.arrayBuffer();
       if (
-        ab.byteLength > 0 &&
-        !session.closed &&
-        session.bytesReceived + ab.byteLength <= MAX_STREAM_PCM_BYTES
+        !Number.isFinite(finishDeclaredLength) ||
+        finishDeclaredLength <= 0 ||
+        session.bytesReceived + finishDeclaredLength <= MAX_STREAM_PCM_BYTES
       ) {
-        session.bytesReceived += ab.byteLength;
-        session.controller.enqueue(new Uint8Array(ab));
+        const ab = await request.arrayBuffer();
+        if (
+          ab.byteLength > 0 &&
+          !session.closed &&
+          session.bytesReceived + ab.byteLength <= MAX_STREAM_PCM_BYTES
+        ) {
+          session.bytesReceived += ab.byteLength;
+          session.controller.enqueue(new Uint8Array(ab));
+        }
       }
       if (!session.closed) {
         session.closed = true;

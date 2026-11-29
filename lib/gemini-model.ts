@@ -1,3 +1,9 @@
+/**
+ * Default model when `GEMINI_MODEL` is unset or names a retired model.
+ * `GEMINI_MODEL` always wins otherwise. Keep this in sync with `.env.example`
+ * and README.md. Every Gemini call in the app has a deterministic fallback, so
+ * an unavailable model degrades to the rule-based paths instead of failing.
+ */
 export const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
 
 const RETIRED_GEMINI_MODELS = new Set([
@@ -10,8 +16,8 @@ const RETIRED_GEMINI_MODELS = new Set([
 ]);
 
 /**
- * Resolves the active Gemini model ID, automatically upgrading retired 1.5/2.0 model IDs
- * to `gemini-3.8-flash` while respecting explicit supported `GEMINI_MODEL` overrides.
+ * Resolves the active Gemini model ID: `GEMINI_MODEL` when set, except retired
+ * 1.5/2.0 IDs, which fall back to `DEFAULT_GEMINI_MODEL`.
  */
 export function resolveGeminiModel(): string {
   const configured = process.env.GEMINI_MODEL?.trim();
@@ -39,5 +45,3 @@ export function getFastGeminiProviderOptions(modelId: string) {
   return undefined;
 }
 
-export const FAST_GEMINI_PROVIDER_OPTIONS =
-  getFastGeminiProviderOptions(DEFAULT_GEMINI_MODEL);

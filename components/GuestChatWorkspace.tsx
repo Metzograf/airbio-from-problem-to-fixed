@@ -7,18 +7,33 @@ import type {
   GuestCaseBundle,
   UpcomingGuestMessage,
 } from "@/lib/data";
-import type { AutoReplyObject, InterpretResponse } from "@/lib/schemas";
+import type { AutoReplyObject, CaseInterpretation } from "@/lib/schemas";
 import {
   activateParallelPlan,
-  clearCaseStore,
+  addMinutesToSimulatedIso,
+  appendSimulatedMessage,
   confirmGuestResolution,
   dispatchOperationalEvent,
+  getCaseStoreState,
+  getSimulatedClockIso,
+  initSimulatedClock,
+  isScriptedChipAvailable,
+  markInterpretationPending,
+  markInterpretationUnavailable,
+  missingRequiredEventIds,
   recordCaseInterpretation,
   recordHandoverEvent,
+  simulatedTimeLabel,
+  startSimulation,
   useCaseStore,
+  type SimulatedMessage,
+  type StoredCaseState,
 } from "@/lib/case-store";
 import {
+  cityForUnit,
   createPatternBlueprint,
+  ownerForTeamAt,
+  type CaseCity,
   type GuestProgressState,
   type OperationalEvent,
 } from "@/lib/playbooks";
@@ -70,6 +85,19 @@ const MONTHS = [
   "DEC",
 ];
 
+/** Simulated day of the predefined cases (Saturday 28.11.2026, Berlin). */
+const SIMULATED_DAY = "2026-11-28";
+
+/**
+ * Clock start of the "Empty" mode: just before the first Saturday guest
+ * message in the data (S01 07:48).
+ */
+const EMPTY_START_ISO = "2026-11-28T07:45:00+01:00";
+
+/**
+ * Reads date and time from the ISO string itself. All data times carry the
+ * Europe/Berlin offset, so the wall time in the string is Berlin time.
+ */
 function parseIsoParts(iso: string) {
   const match = iso.match(
     /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::\d{2})?([+-]\d{2}:\d{2}|Z)?/
@@ -77,14 +105,14 @@ function parseIsoParts(iso: string) {
   if (!match) {
     return {
       dateKey: iso.slice(0, 10),
-      time: "08:00",
+      time: iso,
       dayLabel: iso.slice(0, 10),
       clockLabel: iso,
     };
   }
   const [, y, m, d, hh, mm] = match;
-  const dt = new Date(Number(y), Number(m) - 1, Number(d));
-  const wd = WEEKDAYS[dt.getDay()];
+  // Weekday of a calendar date; UTC so the device time zone plays no role.
+  const wd = WEEKDAYS[new Date(Date.UTC(Number(y), Number(m) - 1, Number(d))).getUTCDay()];
   const mon = MONTHS[Number(m) - 1] ?? m;
   return {
     dateKey: `${y}-${m}-${d}`,
@@ -92,29 +120,6 @@ function parseIsoParts(iso: string) {
     dayLabel: `${wd} ${d} ${mon} ${y}`,
     clockLabel: `${wd} ${d} ${mon} ${y} · ${hh}:${mm}`,
   };
-}
-
-function addMinutesIso(iso: string, minutes: number): string {
-  const match = iso.match(
-    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})([+-]\d{2}:\d{2}|Z)?$/
-  );
-  if (!match) return iso;
-  const [, y, m, d, hh, mm, ss, tz] = match;
-  const base = Date.UTC(
-    Number(y),
-    Number(m) - 1,
-    Number(d),
-    Number(hh),
-    Number(mm) + minutes,
-    Number(ss)
-  );
-  const next = new Date(base);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${next.getUTCFullYear()}-${pad(next.getUTCMonth() + 1)}-${pad(
-    next.getUTCDate()
-  )}T${pad(next.getUTCHours())}:${pad(next.getUTCMinutes())}:${pad(
-    next.getUTCSeconds()
-  )}${tz ?? "+01:00"}`;
 }
 
 function formatStayDates(arrival: string, departure: string): string {
@@ -126,12 +131,21 @@ function formatStayDates(arrival: string, departure: string): string {
   return `${fmt(arrival)} – ${fmt(departure)}`;
 }
 
+/** Sender for team messages from /company. No internal team names for guests. */
+const TEAM_SENDER = "Arbio team";
+
+/** Abort a hanging background interpretation so the case does not stay pending. */
+const INTERPRET_TIMEOUT_MS = 45_000;
+
 function mapSenderAndVariant(msg: ConversationMessage): {
   variant: "guest" | "ai" | "team";
   sender: string;
 } {
   if (msg.sentBy === null) {
     return { variant: "guest", sender: "You" };
+  }
+  if (msg.sentBy === TEAM_SENDER) {
+    return { variant: "team", sender: TEAM_SENDER };
   }
   if (
     msg.isAutomation ||
@@ -144,16 +158,120 @@ function mapSenderAndVariant(msg: ConversationMessage): {
   return { variant: "team", sender: `${firstName} · Arbio team` };
 }
 
-function buildInitialFeed(messages: ConversationMessage[]): FeedItem[] {
-  return messages.map((message) => ({
+/**
+ * Scenario branches from situations.json ("If he is offered less than he
+ * asked: ...") describe a condition, not words the guest writes. They are
+ * not offered as guest messages.
+ */
+function isScenarioText(text: string): boolean {
+  return /^\s*if\b/i.test(text);
+}
+
+/**
+ * Guest Communication person on shift at a simulated time (people.json via
+ * ownerForTeamAt in lib/playbooks.ts): Lena before 15:00, Tomás 15:00–23:00.
+ */
+function guestCommSpeakerAt(city: CaseCity | null, hhmm: string): string {
+  return ownerForTeamAt("Guest Communication", city, hhmm).owner || TEAM_SENDER;
+}
+
+function toConversationMessage(
+  m: SimulatedMessage,
+  bundle: GuestCaseBundle
+): ConversationMessage {
+  return {
+    id: m.id,
+    conversationId: bundle.reservation.resourceId,
+    body: m.body,
+    isIncoming: m.role === "guest",
+    isSeen: true,
+    status: "sent",
+    communicationType: bundle.reservation.channelName,
+    isAutomation: m.role === "assistant",
+    date: m.timeIso,
+    sentBy:
+      m.role === "guest"
+        ? null
+        : m.role === "assistant"
+          ? "Auto-reply"
+          : m.senderLabel,
+  };
+}
+
+/** Data history (unless the chat started empty) plus the simulated conversation. */
+function historyFor(
+  state: StoredCaseState,
+  bundle: GuestCaseBundle
+): ConversationMessage[] {
+  const base =
+    (state.simulationMode ?? "scripted") === "empty" ? [] : bundle.initialMessages;
+  return [
+    ...base,
+    ...(state.simulatedMessages ?? []).map((m) => toConversationMessage(m, bundle)),
+  ];
+}
+
+/**
+ * Builds the chat from lib/case-store, so leaving and re-opening /guest (or
+ * a change made in /company) shows the same conversation. The handover
+ * divider and the roadmap card sit where they happened, by message count.
+ */
+function buildFeed(state: StoredCaseState, bundle: GuestCaseBundle): FeedItem[] {
+  const base =
+    (state.simulationMode ?? "scripted") === "empty" ? [] : bundle.initialMessages;
+  const sim = state.simulatedMessages ?? [];
+  const items: FeedItem[] = base.map((message) => ({
     kind: "message",
     id: message.id,
     message,
   }));
+
+  const handoverAt = state.handover
+    ? Math.min(state.handoverAfterMessageCount ?? sim.length, sim.length)
+    : -1;
+  const roadmapAt =
+    state.planActivated && state.progress
+      ? Math.min(state.planActivatedAfterMessageCount ?? sim.length, sim.length)
+      : -1;
+  const handoverTime = state.handover?.time ?? "";
+
+  const pushMarkers = (index: number) => {
+    if (index === handoverAt) {
+      items.push({
+        kind: "handover_divider",
+        id: "handover-divider",
+        timeIso: handoverTime,
+        label: `Handed to team · ${simulatedTimeLabel(handoverTime)}`,
+      });
+    }
+    if (index === roadmapAt) {
+      items.push({ kind: "roadmap_card", id: "roadmap-card" });
+    }
+  };
+
+  sim.forEach((m, index) => {
+    pushMarkers(index);
+    items.push({
+      kind: "message",
+      id: m.id,
+      message: toConversationMessage(m, bundle),
+    });
+  });
+  pushMarkers(sim.length);
+  return items;
+}
+
+/** First guest message of the simulated day: the "Reported" time. */
+function firstGuestTimeToday(history: ConversationMessage[]): string | null {
+  const first = history.find(
+    (m) => m.sentBy === null && m.date.startsWith(SIMULATED_DAY)
+  );
+  return first ? parseIsoParts(first.date).time : null;
 }
 
 export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
-  const storedCase = useCaseStore(bundle.caseId);
+  const caseId = bundle.caseId;
+  const storedCase = useCaseStore(caseId);
 
   const blueprint = useMemo(
     () =>
@@ -166,72 +284,40 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
       ),
     [bundle]
   );
-
-  const [clockIso, setClockIso] = useState(bundle.startClockIso);
-  const [feed, setFeed] = useState<FeedItem[]>(() => {
-    const base = buildInitialFeed(bundle.initialMessages);
-    if (storedCase.planActivated && storedCase.progress) {
-      return [
-        ...base,
-        {
-          kind: "handover_divider",
-          id: "restored-handover",
-          timeIso: storedCase.handover?.time ?? bundle.startClockIso,
-          label: `Handed to the Arbio team · ${parseIsoParts(storedCase.handover?.time ?? bundle.startClockIso).time}`,
-        },
-        {
-          kind: "message",
-          id: "restored-lena",
-          message: {
-            id: "restored-lena",
-            conversationId: bundle.reservation.resourceId,
-            body: blueprint.humanIntroMessage,
-            isIncoming: false,
-            isSeen: true,
-            status: "sent",
-            communicationType: bundle.reservation.channelName,
-            isAutomation: false,
-            date: storedCase.handover?.time ?? bundle.startClockIso,
-            sentBy: "Lena Hartmann",
-          },
-        },
-        { kind: "roadmap_card", id: "restored-roadmap" },
-        ...storedCase.approvedGuestMessages.map((m) => ({
-          kind: "message" as const,
-          id: m.id,
-          message: {
-            id: m.id,
-            conversationId: bundle.reservation.resourceId,
-            body: m.text,
-            isIncoming: false,
-            isSeen: true,
-            status: "sent",
-            communicationType: bundle.reservation.channelName,
-            isAutomation: false,
-            date: `2026-11-28T${m.time}:00+01:00`,
-            sentBy: "Lena Hartmann",
-          },
-        })),
-      ];
-    }
-    return base;
-  });
-  const [remainingChips, setRemainingChips] = useState<UpcomingGuestMessage[]>(
-    bundle.upcomingGuestMessages
+  const city = useMemo(
+    () => cityForUnit(bundle.unit.profile.name),
+    [bundle.unit.profile.name]
   );
+
+  // First visit: the simulated clock starts at the scenario start.
+  useEffect(() => {
+    initSimulatedClock(caseId, bundle.startClockIso);
+  }, [caseId, bundle.startClockIso]);
+
+  const mode = storedCase.simulationMode ?? "scripted";
+  const clockIso =
+    getSimulatedClockIso(storedCase) ??
+    (mode === "empty" ? EMPTY_START_ISO : bundle.startClockIso);
+  const feed = useMemo(() => buildFeed(storedCase, bundle), [storedCase, bundle]);
+
+  const chipPool =
+    mode === "empty" ? bundle.allGuestMessagesFromEmpty : bundle.upcomingGuestMessages;
+  const sentChipIds = storedCase.sentChipIds ?? [];
+  const availableChipCount = chipPool.filter(
+    (c) =>
+      !sentChipIds.includes(c.id) &&
+      !isScenarioText(c.text) &&
+      isScriptedChipAvailable(storedCase, c.at)
+  ).length;
+  const remainingChips: UpcomingGuestMessage[] = chipPool.filter(
+    (c) => !sentChipIds.includes(c.id) && !isScenarioText(c.text)
+  );
+
   const [draft, setDraft] = useState("");
   const [isPending, setIsPending] = useState(false);
   const [typingLabel, setTypingLabel] = useState<"ai" | "human">("ai");
+  const [typingName, setTypingName] = useState("Lena");
   const [error, setError] = useState<string | null>(null);
-  const [handedOver, setHandedOver] = useState(
-    Boolean(storedCase.handover || storedCase.planActivated)
-  );
-  const [reportedTime, setReportedTime] = useState<string>(() => {
-    const firstGuest = bundle.initialMessages.find(
-      (m) => m.sentBy === null && m.date.startsWith("2026-11-28")
-    );
-    return firstGuest ? parseIsoParts(firstGuest.date).time : "08:00";
-  });
   const [roadmapExpanded, setRoadmapExpanded] = useState(false);
 
   const listEndRef = useRef<HTMLDivElement | null>(null);
@@ -240,84 +326,117 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
     listEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [feed.length, isPending, storedCase.progress?.updateCount]);
 
-  function getHistoryMessages(items: FeedItem[]): ConversationMessage[] {
-    return items
-      .filter(
-        (item): item is Extract<FeedItem, { kind: "message" }> =>
-          item.kind === "message"
-      )
-      .map((item) => item.message);
-  }
-
-  async function triggerHumanTakeoverAndPlan(
-    handoverTimeIso: string,
-    fullHistory: ConversationMessage[]
-  ) {
-    // Human (Lena) steps in, cannot fix boiler remotely, and activates parallel company plan
+  async function triggerHumanTakeoverAndPlan(handoverTimeIso: string) {
+    // The Guest Communication person on shift steps in and activates the
+    // parallel plan.
+    const humanTimeIso = addMinutesToSimulatedIso(handoverTimeIso, 2);
+    const humanTimeShort = simulatedTimeLabel(humanTimeIso);
+    const speaker = guestCommSpeakerAt(city, humanTimeShort);
+    setTypingName(speaker === TEAM_SENDER ? "Arbio team" : speaker.split(/\s+/)[0]);
     setTypingLabel("human");
     setIsPending(true);
     await new Promise((resolve) => setTimeout(resolve, 900));
 
-    const humanTimeIso = addMinutesIso(handoverTimeIso, 2);
-    const humanTimeShort = parseIsoParts(humanTimeIso).time;
-    setClockIso(humanTimeIso);
+    const before = getCaseStoreState(caseId);
+    const history = historyFor(before, bundle);
 
-    const lenaMsg: ConversationMessage = {
-      id: `team-lena-${Date.now()}`,
-      conversationId: bundle.reservation.resourceId,
-      body: blueprint.humanIntroMessage,
-      isIncoming: false,
-      isSeen: true,
-      status: "sent",
-      communicationType: bundle.reservation.channelName,
-      isAutomation: false,
-      date: humanTimeIso,
-      sentBy: "Lena Hartmann",
+    // The intro is signed by the shift person at the simulated time.
+    const speakerBlueprint = createPatternBlueprint(
+      bundle.caseId,
+      bundle.title,
+      bundle.whatIsGoingOn,
+      bundle.reservation.guest.firstName,
+      bundle.unit.profile.name,
+      {
+        speakerFirstName:
+          speaker === TEAM_SENDER ? undefined : speaker.split(/\s+/)[0],
+      }
+    );
+
+    const intro: SimulatedMessage = {
+      id: `team-intro-${Date.now()}`,
+      role: "team",
+      // The Emergency Plan intro is signed "the Arbio team", without a name.
+      senderLabel:
+        speakerBlueprint.patternId === "safety_emergency" ? TEAM_SENDER : speaker,
+      body: speakerBlueprint.humanIntroMessage,
+      timeIso: humanTimeIso,
+      source: "handover_intro",
     };
+    appendSimulatedMessage(caseId, intro);
 
     const initialProgress: GuestProgressState = {
-      ...blueprint.initialProgress,
-      reportedTime,
-      causeFoundTime: `TODAY ${humanTimeShort}`,
+      ...speakerBlueprint.initialProgress,
+      reportedTime: firstGuestTimeToday(history) ?? humanTimeShort,
+      // A cause is only stamped when the plan knows one (S01: the reset did
+      // not hold); generic plans start at "Reported" without a time.
+      causeFoundTime: speakerBlueprint.initialProgress.causeFoundTime
+        ? `TODAY ${humanTimeShort}`
+        : undefined,
       lastUpdatedAt: humanTimeShort,
     };
 
     activateParallelPlan(
-      bundle.caseId,
-      blueprint.initialTickets,
+      caseId,
+      speakerBlueprint.initialTickets,
       initialProgress
     );
 
-    setFeed((prev) => [
-      ...prev,
-      { kind: "message", id: lenaMsg.id, message: lenaMsg },
-      { kind: "roadmap_card", id: `roadmap-${Date.now()}` },
-    ]);
-
     setIsPending(false);
 
-    // Run /api/interpret in background with full history for Company View
-    fetch("/api/interpret", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        caseId: bundle.caseId,
-        messages: [...fullHistory, lenaMsg],
-      }),
-    })
-      .then((r) => (r.ok ? (r.json() as Promise<InterpretResponse>) : null))
-      .then((result) => {
-        if (result?.interpretation) {
-          recordCaseInterpretation(
-            bundle.caseId,
-            result.interpretation,
-            result.source
-          );
-        }
-      })
-      .catch((err) => {
-        console.warn("[guest-view] Background /api/interpret failed:", err);
+    // Run /api/interpret in the background for the company view. Status is
+    // shared through lib/case-store: if /company already started or finished
+    // a request for this case, markInterpretationPending returns false and no
+    // second call is made. Every started request ends in
+    // recordCaseInterpretation or markInterpretationUnavailable (including
+    // unavailable responses, errors and the timeout abort).
+    void runBackgroundInterpretation([
+      ...history,
+      toConversationMessage(intro, bundle),
+    ]);
+  }
+
+  async function runBackgroundInterpretation(history: ConversationMessage[]) {
+    if (!markInterpretationPending(caseId)) return;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), INTERPRET_TIMEOUT_MS);
+    try {
+      const res = await fetch("/api/interpret", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({ caseId, messages: history }),
       });
+      const raw: unknown = res.ok ? await res.json() : null;
+      // Record only a real interpretation for this case. An unavailable
+      // response (`available: false`, e.g. no model key for this case) marks
+      // the case unavailable; the company view shows its neutral state. The
+      // S01 fixture is never stored for another case.
+      const result =
+        raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+      const usable =
+        result !== null &&
+        result.available !== false &&
+        result.source !== "unavailable" &&
+        Boolean(result.interpretation) &&
+        typeof result.interpretation === "object" &&
+        (typeof result.caseId !== "string" || result.caseId === caseId);
+      const source = result?.source === "gemini" ? "gemini" : "fixture";
+      if (!usable || (source === "fixture" && caseId !== "S01")) {
+        markInterpretationUnavailable(caseId);
+        return;
+      }
+      recordCaseInterpretation(
+        caseId,
+        result.interpretation as CaseInterpretation,
+        source
+      );
+    } catch (err) {
+      console.warn("[guest-view] Background /api/interpret failed:", err);
+      markInterpretationUnavailable(caseId);
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   async function sendGuestMessage(
@@ -329,54 +448,32 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
     if (!trimmed || isPending) return;
 
     setError(null);
-    setClockIso(targetTimeIso);
+    if (!chipId) setDraft("");
 
-    if (chipId) {
-      setRemainingChips((prev) => prev.filter((c) => c.id !== chipId));
-    } else {
-      setDraft("");
-    }
+    // Read the store at call time, not a value captured by an older render.
+    const before = getCaseStoreState(caseId);
+    if (chipId && !isScriptedChipAvailable(before, targetTimeIso)) return;
+    const priorHistory = historyFor(before, bundle);
+    const handedOver = Boolean(before.handover || before.planActivated);
 
-    const guestMsg: ConversationMessage = {
+    appendSimulatedMessage(caseId, {
       id: `guest-${Date.now()}`,
-      conversationId: bundle.reservation.resourceId,
+      role: "guest",
+      senderLabel: "Guest",
       body: trimmed,
-      isIncoming: true,
-      isSeen: true,
-      status: "sent",
-      communicationType: bundle.reservation.channelName,
-      isAutomation: false,
-      date: targetTimeIso,
-      sentBy: null,
-    };
+      timeIso: targetTimeIso,
+      source: chipId ? "guest_chip" : "guest_composer",
+      chipId,
+    });
 
-    const priorHistory = getHistoryMessages(feed);
-    const updatedHistory = [...priorHistory, guestMsg];
-
-    if (
-      !bundle.initialMessages.some(
-        (m) => m.sentBy === null && m.date.startsWith("2026-11-28")
-      ) &&
-      priorHistory.filter(
-        (m) => m.sentBy === null && m.date.startsWith("2026-11-28")
-      ).length === 0
-    ) {
-      setReportedTime(parseIsoParts(targetTimeIso).time);
-    }
-
-    setFeed((prev) => [
-      ...prev,
-      { kind: "message", id: guestMsg.id, message: guestMsg },
-    ]);
-
-    // Once handed over, AI assistant stays silent
+    // Once handed over, the AI assistant stays silent
     if (handedOver) {
       try {
         await fetch("/api/auto-reply", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            caseId: bundle.caseId,
+            caseId,
             messages: priorHistory,
             newMessage: trimmed,
             alreadyHandedOver: true,
@@ -398,7 +495,7 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          caseId: bundle.caseId,
+          caseId,
           messages: priorHistory,
           newMessage: trimmed,
           alreadyHandedOver: false,
@@ -418,59 +515,34 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
         );
       }
 
-      const replyTimeIso = addMinutesIso(targetTimeIso, 1);
-      setClockIso(replyTimeIso);
-      const replyTimeShort = parseIsoParts(replyTimeIso).time;
-
-      const nextItems: FeedItem[] = [];
-      let fullHistoryAfterReply = updatedHistory;
+      const replyTimeIso = addMinutesToSimulatedIso(targetTimeIso, 1);
 
       if (data.reply && data.reply.trim().length > 0) {
-        const aiMsg: ConversationMessage = {
+        appendSimulatedMessage(caseId, {
           id: `auto-${Date.now()}`,
-          conversationId: bundle.reservation.resourceId,
+          role: "assistant",
+          senderLabel: "Auto-reply",
           body: data.reply.trim(),
-          isIncoming: false,
-          isSeen: true,
-          status: "sent",
-          communicationType: bundle.reservation.channelName,
-          isAutomation: true,
-          date: replyTimeIso,
-          sentBy: "Auto-reply",
-        };
-        nextItems.push({ kind: "message", id: aiMsg.id, message: aiMsg });
-        fullHistoryAfterReply = [...updatedHistory, aiMsg];
+          timeIso: replyTimeIso,
+          source: "auto_reply",
+        });
       }
 
-      if (data.handover && !handedOver) {
-        setHandedOver(true);
-
-        nextItems.push({
-          kind: "handover_divider",
-          id: `handover-div-${Date.now()}`,
-          timeIso: replyTimeIso,
-          label: `Handed to the Arbio team · ${replyTimeShort}`,
-        });
-
+      const now = getCaseStoreState(caseId);
+      if (data.handover && !now.handover && !now.planActivated) {
         recordHandoverEvent({
-          caseId: bundle.caseId,
+          caseId,
           time: replyTimeIso,
           reason: data.handoverReason,
           sources: data.sources,
           lastGuestMessage: trimmed,
         });
-
-        setFeed((prev) => [...prev, ...nextItems]);
         setIsPending(false);
-
-        // Human steps in right after escalation and launches parallel plan + Progress Card
-        await triggerHumanTakeoverAndPlan(replyTimeIso, fullHistoryAfterReply);
+        // A person steps in right after escalation and starts the plan.
+        await triggerHumanTakeoverAndPlan(replyTimeIso);
         return;
       }
 
-      if (nextItems.length > 0) {
-        setFeed((prev) => [...prev, ...nextItems]);
-      }
       setIsPending(false);
     } catch (err) {
       setError(
@@ -482,102 +554,101 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
     }
   }
 
+  /** Short reason why an event cannot be replayed yet, or null. */
+  function eventBlockReason(ev: OperationalEvent): string | null {
+    if (!storedCase.dispatchApproved) {
+      return "Needs \"Approve & dispatch all\" in the company view first.";
+    }
+    const missing = missingRequiredEventIds(storedCase, ev);
+    if (missing.length > 0) {
+      if (ev.requiresNote) return ev.requiresNote;
+      const times = missing.map(
+        (id) =>
+          blueprint.operationalEvents.find((e) => e.id === id)?.timeShort ?? id
+      );
+      return `Replay the ${times.join(" and ")} event first.`;
+    }
+    const answersAt = ev.answersGuestMessageAt;
+    if (answersAt) {
+      const history = historyFor(storedCase, bundle);
+      const sent = history.some(
+        (m) => m.sentBy === null && parseIsoParts(m.date).time === answersAt
+      );
+      const scripted =
+        chipPool.some((c) => parseIsoParts(c.at).time === answersAt) ||
+        bundle.initialMessages.some(
+          (m) => m.sentBy === null && parseIsoParts(m.date).time === answersAt
+        );
+      if (scripted && !sent) {
+        const chip = chipPool.find((c) => parseIsoParts(c.at).time === answersAt);
+        if (chip && !isScriptedChipAvailable(storedCase, chip.at)) {
+          return `Answers the ${answersAt} guest message, which was skipped.`;
+        }
+        return `Answers the ${answersAt} guest message. Send it first.`;
+      }
+    }
+    return null;
+  }
+
   function handleTriggerOperationalEvent(ev: OperationalEvent) {
     if (!storedCase.planActivated || isPending) return;
-    setClockIso(ev.at);
-    dispatchOperationalEvent(bundle.caseId, ev);
-
-    if (ev.teamMessage) {
-      const teamMsg: ConversationMessage = {
-        id: `op-msg-${ev.id}`,
-        conversationId: bundle.reservation.resourceId,
-        body: ev.teamMessage,
-        isIncoming: false,
-        isSeen: true,
-        status: "sent",
-        communicationType: bundle.reservation.channelName,
-        isAutomation: false,
-        date: ev.at,
-        sentBy: "Lena Hartmann",
-      };
-      setFeed((prev) => [
-        ...prev,
-        { kind: "message", id: teamMsg.id, message: teamMsg },
-      ]);
-    }
+    if (eventBlockReason(ev)) return;
+    // lib/case-store sends it at the event time or the later clock and takes
+    // out clock times that have passed by then (message and guest card).
+    const teamMessage = ev.teamMessage
+      ? {
+          senderLabel:
+            ev.teamMessageAuthor ?? guestCommSpeakerAt(city, ev.timeShort),
+          body: ev.teamMessage,
+        }
+      : undefined;
+    dispatchOperationalEvent(caseId, ev, teamMessage);
   }
 
   function handleConfirmResolved() {
-    const nextIso = addMinutesIso(clockIso, 1);
-    const nextShort = parseIsoParts(nextIso).time;
-    setClockIso(nextIso);
-    confirmGuestResolution(bundle.caseId, nextShort);
-
-    const confirmMsg: ConversationMessage = {
+    const nextIso = addMinutesToSimulatedIso(clockIso, 1);
+    const nextShort = simulatedTimeLabel(nextIso);
+    appendSimulatedMessage(caseId, {
       id: `guest-confirm-${Date.now()}`,
-      conversationId: bundle.reservation.resourceId,
-      body: "Confirmed, everything is warm and comfortable now. Thank you for taking care of us.",
-      isIncoming: true,
-      isSeen: true,
-      status: "sent",
-      communicationType: bundle.reservation.channelName,
-      isAutomation: false,
-      date: nextIso,
-      sentBy: null,
-    };
-
-    setFeed((prev) => [
-      ...prev,
-      { kind: "message", id: confirmMsg.id, message: confirmMsg },
-    ]);
+      role: "guest",
+      senderLabel: "Guest",
+      body: "Confirmed, everything is fine now. Thank you for taking care of this.",
+      timeIso: nextIso,
+      source: "guest_confirmation",
+    });
+    confirmGuestResolution(caseId, nextShort);
   }
 
   function handleFormSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!draft.trim() || isPending) return;
-    const nextTime = addMinutesIso(clockIso, 1);
-    void sendGuestMessage(draft, nextTime);
+    void sendGuestMessage(draft, addMinutesToSimulatedIso(clockIso, 1));
   }
 
   function handleComposerKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       if (draft.trim() && !isPending) {
-        const nextTime = addMinutesIso(clockIso, 1);
-        void sendGuestMessage(draft, nextTime);
+        void sendGuestMessage(draft, addMinutesToSimulatedIso(clockIso, 1));
       }
     }
   }
 
-  function handleReset() {
-    clearCaseStore(bundle.caseId);
-    setClockIso(bundle.startClockIso);
-    setFeed(buildInitialFeed(bundle.initialMessages));
-    setRemainingChips(bundle.upcomingGuestMessages);
+  function resetLocalState() {
     setDraft("");
     setIsPending(false);
     setError(null);
-    setHandedOver(false);
     setRoadmapExpanded(false);
-    const firstGuest = bundle.initialMessages.find(
-      (m) => m.sentBy === null && m.date.startsWith("2026-11-28")
-    );
-    setReportedTime(
-      firstGuest ? parseIsoParts(firstGuest.date).time : "08:00"
-    );
+  }
+
+  function handleReset() {
+    startSimulation(caseId, "scripted", bundle.startClockIso);
+    resetLocalState();
   }
 
   function handleStartEmpty() {
-    clearCaseStore(bundle.caseId);
-    setClockIso("2026-11-28T07:45:00+01:00");
-    setFeed([]);
-    setRemainingChips(bundle.allGuestMessagesFromEmpty);
-    setDraft("");
-    setIsPending(false);
-    setError(null);
-    setHandedOver(false);
-    setRoadmapExpanded(false);
-    setReportedTime("07:45");
+    startSimulation(caseId, "empty", EMPTY_START_ISO);
+    resetLocalState();
   }
 
   const clockParts = parseIsoParts(clockIso);
@@ -594,10 +665,7 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
 
   return (
     <main className="mx-auto flex w-full max-w-[1440px] flex-1 items-start justify-center px-6 py-6">
-      <div className="grid grid-cols-1 lg:grid-cols-[390px_320px] xl:grid-cols-[320px_390px_320px] gap-6 items-start">
-        {/* Symmetric left spacer on xl screens so the 390px phone stays centred */}
-        <div className="hidden xl:block" aria-hidden="true" />
-
+      <div className="grid grid-cols-1 lg:grid-cols-[390px_320px] gap-6 items-start">
         {/* CENTRED PHONE FRAME (390 x 844) */}
         <section
           aria-label="Guest chat"
@@ -610,7 +678,7 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
                 <h1 className="font-display text-h3 font-normal text-[var(--text-default)] truncate">
                   {bundle.unit.profile.name}
                 </h1>
-                <p className="font-mono text-label-s uppercase tabular-nums text-[var(--text-muted)] mt-1">
+                <p className="text-xs leading-4 tabular-nums text-[var(--text-muted)] mt-1">
                   {formatStayDates(
                     bundle.reservation.arrivalDate,
                     bundle.reservation.departureDate
@@ -641,11 +709,11 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
                         : "bg-[var(--bg-highlight)] border border-[var(--text-default)]",
                     ].join(" ")}
                   />
-                  <span className="font-mono text-label-s uppercase text-[var(--text-default)] truncate">
+                  <span className="text-xs leading-4 font-medium text-[var(--text-default)] truncate">
                     {activeStepTitle}
                   </span>
                   <span className="font-mono text-label-s uppercase text-[var(--text-muted)] shrink-0">
-                    · STEP {Math.min(activeProgress.currentStep + 1, 5)} OF 5
+                    · STEP {Math.min(activeProgress.currentStep + 1, 5)}/5
                   </span>
                 </div>
                 <span className="font-mono text-label-s uppercase text-[var(--text-subtle)] shrink-0">
@@ -764,7 +832,7 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
               <div
                 aria-label={
                   typingLabel === "human"
-                    ? "Lena is typing"
+                    ? `${typingName} is typing`
                     : "Arbio Assistant is typing"
                 }
                 className="flex flex-col items-start gap-1"
@@ -772,7 +840,9 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
                 <div className="flex items-center gap-1.5 px-0.5">
                   <span className="font-mono text-label-s uppercase text-[var(--text-subtle)]">
                     {typingLabel === "human"
-                      ? "Lena · Arbio team"
+                      ? typingName === TEAM_SENDER
+                        ? TEAM_SENDER
+                        : `${typingName} · Arbio team`
                       : "Arbio Assistant"}
                   </span>
                   {typingLabel === "ai" ? (
@@ -880,19 +950,24 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
                 <span className="font-mono text-label-s uppercase text-[var(--text-muted)]">
                   BACKGROUND TICKETS
                 </span>
-                <Badge variant="brand">
-                  {doneTicketsCount}/{storedCase.tickets.length} DONE
-                </Badge>
+                {storedCase.tickets.length > 0 ? (
+                  <Badge variant="brand">
+                    {doneTicketsCount}/{storedCase.tickets.length} DONE
+                  </Badge>
+                ) : null}
               </div>
               <p className="text-xs leading-4 text-[var(--text-subtle)]">
-                {storedCase.tickets.length} parallel tasks dispatched across
-                teams. Updates sync live to the guest card.
+                {storedCase.tickets.length === 0
+                  ? "No tickets yet."
+                  : storedCase.dispatchApproved
+                    ? `${storedCase.tickets.length} parallel tasks dispatched across teams. Updates sync live to the guest card.`
+                    : `${storedCase.tickets.length} draft tickets wait for approval in the company view.`}
               </p>
               <Link
-                href={`/company?case=${encodeURIComponent(bundle.caseId)}`}
+                href={`/company?pre=1&case=${encodeURIComponent(bundle.caseId)}`}
                 className="font-mono text-label-s uppercase text-[var(--text-default)] underline underline-offset-4 hover:opacity-75"
               >
-                Inspect in Company view
+                Open company view
               </Link>
             </div>
           ) : null}
@@ -908,23 +983,41 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
                   {remainingOpEvents.length}
                 </span>
               </div>
-              {remainingOpEvents.length === 0 ? (
+              {blueprint.operationalEvents.length === 0 ? (
+                <p className="text-xs leading-4 text-[var(--text-subtle)]">
+                  No scripted events for this case.
+                </p>
+              ) : remainingOpEvents.length === 0 ? (
                 <p className="text-xs leading-4 text-[var(--text-subtle)]">
                   All operational events replayed. Confirm resolved on the guest
                   card to finish the journey.
                 </p>
               ) : (
                 <div className="flex flex-col gap-2">
-                  {remainingOpEvents.map((ev) => (
-                    <SuggestionChip
-                      key={ev.id}
-                      meta={ev.label}
-                      disabled={isPending}
-                      onClick={() => handleTriggerOperationalEvent(ev)}
-                    >
-                      {ev.description}
-                    </SuggestionChip>
-                  ))}
+                  {remainingOpEvents.map((ev) => {
+                    const blockedReason = eventBlockReason(ev);
+                    return (
+                      <SuggestionChip
+                        key={ev.id}
+                        meta={ev.timeShort}
+                        disabled={isPending || blockedReason !== null}
+                        title={blockedReason ?? undefined}
+                        onClick={() => handleTriggerOperationalEvent(ev)}
+                      >
+                        <span className="block font-medium">
+                          {ev.label.replace(/^\d{2}:\d{2}\s*·\s*/, "")}
+                        </span>
+                        <span className="block text-[var(--text-subtle)]">
+                          {ev.description}
+                        </span>
+                        {blockedReason ? (
+                          <span className="block text-xs leading-4 text-[var(--text-muted)] mt-1">
+                            {blockedReason}
+                          </span>
+                        ) : null}
+                      </SuggestionChip>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -937,7 +1030,7 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
                 NEXT GUEST MESSAGES
               </span>
               <span className="font-mono text-label-s uppercase tabular-nums text-[var(--text-muted)]">
-                {remainingChips.length}
+                {availableChipCount}
               </span>
             </div>
 
@@ -949,16 +1042,25 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
               <div className="flex flex-col gap-2 max-h-[300px] overflow-y-auto pr-0.5">
                 {remainingChips.map((chip) => {
                   const chipTime = parseIsoParts(chip.at);
+                  // Older than the simulated clock: skipped, so the chat
+                  // stays in time order.
+                  const skipped = !isScriptedChipAvailable(storedCase, chip.at);
                   return (
                     <SuggestionChip
                       key={chip.id}
-                      meta={`${chipTime.dayLabel.slice(0, 10)} · ${chipTime.time}`}
-                      disabled={isPending}
+                      meta={`${chipTime.dayLabel.slice(0, 10)} · ${chipTime.time}${skipped ? " · SKIPPED" : ""}`}
+                      disabled={isPending || skipped}
+                      title={skipped ? "Earlier than the current time" : undefined}
                       onClick={() =>
                         void sendGuestMessage(chip.text, chip.at, chip.id)
                       }
                     >
-                      {chip.text}
+                      <span className="block">{chip.text}</span>
+                      {skipped ? (
+                        <span className="block text-xs leading-4 text-[var(--text-muted)] mt-1">
+                          Earlier than the current time.
+                        </span>
+                      ) : null}
                     </SuggestionChip>
                   );
                 })}
