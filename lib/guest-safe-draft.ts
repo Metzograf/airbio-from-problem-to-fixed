@@ -515,36 +515,79 @@ const DRAFT_TIME_PATTERNS: ReadonlyArray<{ re: RegExp; read: (m: RegExpMatchArra
 ];
 
 /**
- * A time stated as a fact rather than a promise: "off since 08:00", "seit
- * 08:00", a range ("Quiet hours are 22:00 to 06:00", "08:00–16:00", "between
- * 9 and 17"). Such a past time is not taken out. Everything else (can come,
- * will, arrive, at, um, by, bis, expected ...) counts as a promise. Cheap
- * keyword check: when unsure the time counts as a promise (stripped).
+ * A time stated as a fact rather than a promise stays in the draft:
+ * - "off since 08:00", "seit 08:00", "was at 08:00" (FACT_BEFORE_RE);
+ * - a range ("22:00 to 06:00", "08:00–16:00", "between 16:00 and 16:30")
+ *   only when the sentence is clearly a schedule (quiet hours, opening
+ *   hours, "runs", "läuft") or has no visit or promise word nearby. "The
+ *   technician comes today between 16:00 and 16:30" is a promise.
+ * A promised range is past only when its END is past (16:00 to 16:30 is
+ * still valid at 16:15). Everything else (can come, will, at, um, by, bis,
+ * expected ...) counts as a promise. Cheap keyword checks: when unsure, a
+ * time counts as a promise and is taken out.
  */
-const FACT_BEFORE_RE = /\b(since|seit|ago|vor|was|were|war|waren|between|zwischen)\s+(?:about\s+|around\s+|etwa\s+|ca\.?\s+)?$/i;
-const RANGE_AFTER_RE = /^\s*(?:uhr\s*)?(?:to|bis|and|und|–|-)\s*\d/i;
-const RANGE_BEFORE_RE = /\d(?:\s*uhr)?\s*(?:to|bis|and|und|–|-)\s*$/i;
+const FACT_BEFORE_RE = /\b(since|seit|ago|vor|was|were|war|waren)\s+(?:about\s+|around\s+|etwa\s+|ca\.?\s+)?$/i;
+const RANGE_JOIN_RE = /^\s*(?:uhr\s*)?(?:to|bis|and|und|–|-)\s*$/i;
+const PROMISE_WORD_RE =
+  /\b(come|comes|coming|arrive\w*|visit\w*|deliver\w*|bring\w*|ready|will|can|kommt|kommen|komme|vorbei|termin\w*|besuch\w*|ankommen|ankommt|liefer\w*|bereit|technician|techniker)\b/i;
+const SCHEDULE_WORD_RE =
+  /\b(quiet hours|ruhezeit\w*|open|opens|opening|geöffnet|öffnungszeit\w*|runs|läuft|laufen|check-?in|check-?out)\b/i;
 
-function timesIn(sentence: string, nowHHMM: string): FoundTime[] {
-  const found: Array<FoundTime & { index: number }> = [];
+interface RawTime {
+  index: number;
+  end: number;
+  hhmm: string;
+  otherDay: boolean;
+  factBefore: boolean;
+}
+
+/**
+ * `windowMode`: for a status window ("TODAY 14:00 TO 16:00") every time is
+ * a commitment, so ranges are never facts there.
+ */
+function timesIn(sentence: string, nowHHMM: string, windowMode = false): FoundTime[] {
+  const raw: RawTime[] = [];
   for (const { re, read } of DRAFT_TIME_PATTERNS) {
     for (const m of sentence.matchAll(re)) {
       const index = m.index ?? 0;
       // One position is read once (the am/pm pattern runs first).
-      if (found.some((f) => Math.abs(f.index - index) < 2)) continue;
+      if (raw.some((f) => Math.abs(f.index - index) < 2)) continue;
       const hhmm = read(m);
       if (!hhmm) continue;
       const before = sentence.slice(Math.max(0, index - 30), index);
-      const after = sentence.slice(index + m[0].length, index + m[0].length + 12);
-      const fact =
-        FACT_BEFORE_RE.test(before) || RANGE_AFTER_RE.test(after) || RANGE_BEFORE_RE.test(before);
       // The day word that belongs to this time sits right before or after it.
       const around = sentence.slice(Math.max(0, index - 28), index + m[0].length + 14);
-      const otherDay = OTHER_DAY_WORD.test(around) && !SAME_DAY_WORD.test(around);
-      found.push({ index, hhmm, past: !fact && !otherDay && isClockTimePast(hhmm, nowHHMM) });
+      raw.push({
+        index,
+        end: index + m[0].length,
+        hhmm,
+        otherDay: OTHER_DAY_WORD.test(around) && !SAME_DAY_WORD.test(around),
+        factBefore: !windowMode && FACT_BEFORE_RE.test(before),
+      });
     }
   }
-  return found.map(({ hhmm, past }) => ({ hhmm, past }));
+  raw.sort((a, b) => a.index - b.index);
+
+  const rangeIsFact =
+    !windowMode && (SCHEDULE_WORD_RE.test(sentence) || !PROMISE_WORD_RE.test(sentence));
+  const found: FoundTime[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const a = raw[i];
+    const b = raw[i + 1];
+    if (b && RANGE_JOIN_RE.test(sentence.slice(a.end, b.index))) {
+      // A range: a schedule fact, or a promise that is past once its end is past.
+      const past =
+        !rangeIsFact && !b.otherDay && !b.factBefore && isClockTimePast(b.hhmm, nowHHMM);
+      found.push({ hhmm: a.hhmm, past }, { hhmm: b.hhmm, past });
+      i++;
+      continue;
+    }
+    found.push({
+      hhmm: a.hhmm,
+      past: !a.factBefore && !a.otherDay && isClockTimePast(a.hhmm, nowHHMM),
+    });
+  }
+  return found;
 }
 
 export interface PastTimeCheck {
@@ -598,10 +641,10 @@ export function stripPastTimes(text: string, nowHHMM: string): PastTimeCheck {
 /**
  * True when a progress or draft time window ("TODAY 16:00 · OFFERED",
  * "16:00 · OFFERED", "TODAY ABOUT 16:00") names a same-day time that is not
- * in the future. Windows for another day ("MON 08:00", "PART MON") are not past.
+ * in the future. A range ("TODAY 14:00 TO 16:00") is past when its end is. Windows for another day ("MON 08:00", "PART MON") are not past.
  */
 export function isPastTimeWindow(label: string | undefined, nowHHMM: string): boolean {
   if (!label) return false;
-  const times = timesIn(label, nowHHMM);
+  const times = timesIn(label, nowHHMM, true);
   return times.length > 0 && times.some((t) => t.past);
 }

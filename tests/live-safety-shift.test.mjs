@@ -304,7 +304,17 @@ test("Past times: stripPastTimes replaces past same-day times, keeps future and 
   assert.equal(draft.stripPastTimes("Quiet hours are 22:00 to 06:00.", "23:40").changed, false);
   assert.equal(draft.stripPastTimes("Die Arbeiten laufen 08:00–16:00.", "23:40").changed, false);
   assert.equal(draft.stripPastTimes("The provider expects a fix by 13:00.", "23:40").changed, true);
+  // A promised range is not a fact: past once its end is past.
+  const visit = "The technician comes today between 16:00 and 16:30.";
+  assert.equal(draft.stripPastTimes(visit, "17:00").changed, true);
+  assert.deepEqual(draft.stripPastTimes(visit, "17:00").removedTimes, ["16:00", "16:30"]);
+  assert.equal(draft.stripPastTimes(visit, "16:15").changed, false, "the window is still open");
+  assert.equal(draft.stripPastTimes("Der Techniker kommt heute 16:00–16:30.", "17:00").changed, true);
+  // Schedules and plain ranges stay facts.
+  assert.equal(draft.stripPastTimes("Check-in is from 15:00 to 22:00.", "23:40").changed, false);
   assert.equal(draft.isPastTimeWindow("TODAY 16:00 · OFFERED", "23:40"), true);
+  assert.equal(draft.isPastTimeWindow("TODAY 14:00 TO 16:00", "17:00"), true);
+  assert.equal(draft.isPastTimeWindow("TODAY 14:00 TO 16:00", "15:00"), false);
   assert.equal(draft.isPastTimeWindow("MON 08:00", "23:40"), false);
   assert.equal(draft.isPastTimeWindow("CHECKING OPTIONS", "23:40"), false);
 });
