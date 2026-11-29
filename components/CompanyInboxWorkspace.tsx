@@ -2604,6 +2604,33 @@ export function CompanyInboxWorkspace({
                 {operatorPlanSummary(activeCase)}
               </p>
 
+              {activeCase.planActivated ? (
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="font-mono text-label-s uppercase opacity-75">
+                    {activeCase.planSource === "model"
+                      ? `PLAN · ${(activeCase.planModel ?? "MODEL").toUpperCase()}`
+                      : "PLAN · RULES"}
+                  </span>
+                  {!activeCase.dispatchApproved &&
+                  activeCase.planSource !== "model" &&
+                  !isEmergencyCase(activeCase) ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() =>
+                        void postAction(
+                          { action: "model_plan", caseKey: activeCase.sessionId },
+                          "Plan made by Gemini from HOW_WE_WORK and the apartment data."
+                        )
+                      }
+                    >
+                      Plan with Gemini
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
+
               {activeCase.planUpdatedReason ? (
                 <div className="rounded-[var(--radius-lg)] bg-brand px-3 py-2 text-xs leading-4 text-[var(--text-on-brand)]">
                   <span className="font-mono text-label-s uppercase">

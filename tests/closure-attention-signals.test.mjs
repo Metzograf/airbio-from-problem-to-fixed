@@ -267,3 +267,14 @@ test("Live: a guest confirmation keeps repair work open until the team closes it
   }
   assert.equal(latest.resolved, true, "resolved once the team closed the repair");
 });
+
+test("Citations: a knowledge entry may be cited with its label and id", async () => {
+  const data = await load("lib/data.ts");
+  const unit = data.loadUnitWithInheritance("unt-6afae923ccc8");
+  const r = data.checkRuleCitation(
+    'HOW_WE_WORK 11.4; Knowledge entry: "Lindenhof: heating and hot water" (kne-354d3eb61abf)',
+    { howWeWork: data.loadHowWeWork(), knowledgeTitles: ["Lindenhof: heating and hot water"], unit }
+  );
+  assert.equal(r.valid, true);
+  assert.equal(r.normalized, "HOW_WE_WORK 11.4; Lindenhof: heating and hot water");
+});

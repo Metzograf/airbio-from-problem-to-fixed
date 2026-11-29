@@ -801,7 +801,7 @@ export function loadHowWeWork(): HowWeWorkSection[] {
  * whole replay. Matching is word-bounded and case-insensitive.
  */
 const HOW_WE_WORK_TRIGGERS: Array<{ id: string; pattern: RegExp }> = [
-  { id: "1", pattern: /\b(late check-?out|check(?:ing)? out later?|stay until \d{1,2}[:.]\d{2}|later check-?out)\b/i },
+  { id: "1", pattern: /\b(late check-?out|check(?:ing)?[- ]?out later?|stay until \d{1,2}[:.]\d{2}|later check-?out|check(?:ing)?[- ]?out (?:at|by|around|until) \d{1,2}|leave (?:at|by|around) \d{1,2}[:.]?\d{0,2}|später auschecken|später(?:er)? check-?out)\b/i },
   { id: "2", pattern: /\b(early check-?in|check(?:ing)? in early|come earlier|arrive earlier|earlier arrival|arrive early)\b/i },
   { id: "3", pattern: /\b(stay longer|one more (?:week|night)|extend(?:ed|ing)?|extension)\b/i },
   { id: "4", pattern: /\b(parking|park (?:the|a|our|my) car|garage|by car|rental car)\b/i },
@@ -810,7 +810,7 @@ const HOW_WE_WORK_TRIGGERS: Array<{ id: string; pattern: RegExp }> = [
   { id: "7", pattern: /\b(broken|not working|does not work|doesn't work|out of order|defect(?:ive)?|boiler|gastherme|heating|hot water|cold shower|ice cold|radiators?|smoke detector|beeps?|beeping|mou?ld|leak(?:s|ing)?|repair|technician|F\.?\d{2})\b/i },
   { id: "8", pattern: /\b(wi-?fi|internet|router|wlan|fritz!?box|vodafone)\b/i },
   { id: "9", pattern: /\b(not clean|dirty|unclean|stains?)\b/i },
-  { id: "10", pattern: /\b(move to another|another (?:flat|apartment)|relocat\w*|double booking|hotel|move us|moving out)\b/i },
+  { id: "10", pattern: /\b(move to another|another (?:flat|apartment)|relocat\w*|double[- ]?book\w*|doppelbuchung|hotel|move us|moving out|other (?:guests|people) (?:are )?(?:already )?in|someone (?:else )?(?:is )?(?:already )?(?:in|staying in) (?:the|our|my) (?:flat|apartment)|already occupied)\b/i },
   { id: "11", pattern: /\b(no heating|heating|hot water|radiators?|no water|power cut|power outage|lift|elevator|house door|whole building|water from the ceiling|central heating)\b/i },
   { id: "Not covered here", pattern: /\b(bed ?bugs?|bites|pests?|insects?|cockroach(?:es)?|mice|noise|loud|music|party|police|dogs?|pets?)\b/i },
 ];
@@ -820,6 +820,11 @@ const HOW_WE_WORK_TRIGGERS: Array<{ id: string; pattern: RegExp }> = [
  * always returned separately. When no trigger matches, every section is
  * returned so the model is never left without rules.
  */
+/** Ids of the HOW_WE_WORK sections whose keyword triggers match `text`, in section order. */
+export function matchHowWeWorkSectionIds(text: string): string[] {
+  return HOW_WE_WORK_TRIGGERS.filter((t) => t.pattern.test(text)).map((t) => t.id);
+}
+
 /** Module-private: only used by the loaders below. */
 function selectHowWeWorkSections(caseText: string): {
   general: HowWeWorkSection;
@@ -922,7 +927,14 @@ export function checkRuleCitation(rule: string, sources: CitationSources): Citat
     .flatMap((p) => p.split(/\s*,\s*(?=HOW[_ ]WE[_ ]WORK\b)|\s+and\s+(?=HOW[_ ]WE[_ ]WORK\b)/i))
     // The prompt labels entries as `Knowledge entry: "<title>"`; a model that
     // copies the label still cites the title.
-    .map((p) => stripQuotes(normalizeWhitespace(p).replace(/^knowledge entry:\s*/i, "")))
+    .map((p) =>
+      stripQuotes(
+        normalizeWhitespace(p)
+          .replace(/^knowledge entry:\s*/i, "")
+          // ... and its id: `"<title>" (kne-…)`.
+          .replace(/\s*\(kne-[0-9a-f]+\)\s*$/i, "")
+      )
+    )
     .filter(Boolean);
 
   const normalized: string[] = [];
@@ -1228,6 +1240,79 @@ export function findCaseIdWithConversation(caseId: string): string | null {
   const normalized = caseId.trim().toUpperCase();
   const match = listCasesWithConversations().find((c) => c.id.toUpperCase() === normalized);
   return match ? match.id : null;
+}
+
+/**
+ * Interpretation context for a live guest session (stay view -> Support):
+ * the bound unit and its reservation, the live chat as the conversation, and
+ * every HOW_WE_WORK section, so the plan follows whichever rule fits the
+ * request instead of a keyword preselection. `nowIso` is the case clock
+ * (snapshot day, current Berlin time).
+ */
+export function loadLiveContextForInterpret(params: {
+  caseKey: string;
+  unitId: string;
+  reservationId: string | null;
+  messages: Array<{ id: string; role: "user" | "assistant" | "team"; text: string; timestamp: string }>;
+  nowIso: string;
+}): CaseContextForInterpret {
+  const unit = loadUnitWithInheritance(params.unitId);
+  const reservation =
+    (params.reservationId && params.reservationId !== "walk-in"
+      ? tryLoadReservation(params.reservationId)
+      : null) ?? loadActiveReservationForUnit(params.unitId);
+  if (!reservation) {
+    throw new Error(`No reservation for unit ${params.unitId}`);
+  }
+  const day = params.nowIso.slice(0, 10);
+  const conversation: Conversation = {
+    id: `live-${params.caseKey}`,
+    reservationResourceId: reservation.resourceId,
+    type: "live_chat",
+    recipientName: reservation.guest.fullName,
+    hasUnreadMessages: false,
+    latestActivityAt: params.nowIso,
+    messages: params.messages.map((m) => ({
+      id: m.id,
+      conversationId: `live-${params.caseKey}`,
+      body: m.text,
+      isIncoming: m.role === "user",
+      isSeen: true,
+      status: "sent",
+      communicationType: "live_chat",
+      isAutomation: m.role === "assistant",
+      date: /^\d{2}:\d{2}$/.test(m.timestamp) ? `${day}T${m.timestamp}:00+01:00` : params.nowIso,
+      sentBy: m.role === "user" ? null : m.role === "assistant" ? "Auto-reply" : "Arbio team",
+    })),
+  };
+  const guestText = params.messages.filter((m) => m.role === "user").map((m) => m.text).join("\n");
+  const all = loadHowWeWork();
+  const general = all.find((s) => s.id === "Rules");
+  if (!general) throw new Error("HOW_WE_WORK.md: section 'Rules that hold for most cases' not found");
+  const { openRepairs, recentRepairs } = loadUnitRepairs(params.unitId);
+
+  return {
+    caseId: params.caseKey,
+    title: `Live guest request at ${unit.profile.name}`,
+    whatIsGoingOn: `Guest ${reservation.guest.fullName} wrote in the live chat (see the transcript): ${guestText.replace(/\s+/g, " ").slice(0, 400)}`,
+    now: params.nowIso,
+    reservation,
+    unit,
+    conversation,
+    knowledge: loadLinkedKnowledge(unit),
+    openRepairs,
+    recentRepairs,
+    peopleOnDuty: loadPeopleOnDutySaturday(unit.inherited.cityName),
+    howWeWork: { general, sections: all.filter((s) => s.id !== "Rules"), all },
+  };
+}
+
+function tryLoadReservation(reservationId: string): Reservation | null {
+  try {
+    return loadReservation(reservationId);
+  } catch {
+    return null;
+  }
 }
 
 export function loadCaseContextForInterpret(

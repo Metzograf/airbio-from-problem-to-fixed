@@ -1,3 +1,4 @@
+import { generateLivePlan } from "@/lib/live-plan";
 import { loadDataSignalsForUnit } from "@/lib/data-signals";
 import { S01_UNIT_ID } from "@/lib/data";
 import { NextResponse } from "next/server";
@@ -97,6 +98,7 @@ const ActionSchema = z.discriminatedUnion("action", [
     ifUpdatedAt: z.string().max(64).optional(),
   }),
   z.object({ action: z.literal("generate_plan"), caseKey: OptionalCaseKey }),
+  z.object({ action: z.literal("model_plan"), caseKey: OptionalCaseKey }),
   z.object({
     action: z.literal("guest_escalate"),
     caseKey: OptionalCaseKey,
@@ -325,6 +327,13 @@ export async function POST(request: Request) {
       }
       case "generate_plan":
         return NextResponse.json(operatorPayload(generateLivePlanManually(target)));
+      case "model_plan": {
+        // Waits for the model (up to 30 s); the rule plan stays when it fails.
+        const outcome = await generateLivePlan(target);
+        const payload = operatorPayload(getLiveCase(target));
+        if (outcome.status === "applied") return NextResponse.json(payload);
+        return NextResponse.json({ ...payload, error: outcome.reason }, { status: 409 });
+      }
       case "guest_escalate":
         return NextResponse.json(
           operatorPayload(generateLivePlanManually(target, data.summary))

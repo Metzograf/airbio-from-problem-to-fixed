@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { NextResponse } from "next/server";
+import { NextResponse, after } from "next/server";
+import { generateLivePlan, wantsModelPlan } from "@/lib/live-plan";
 import { generateObject } from "ai";
 import { google } from "@ai-sdk/google";
 import { z } from "zod";
@@ -870,6 +871,18 @@ function recordTurn(params: {
       handover: params.result.handover,
       sources: params.result.sources,
     });
+    // After a handover the rule plan is in place at once; the model plan
+    // (lib/live-plan.ts) is made after the reply is sent and replaces it if
+    // the team has not touched it yet.
+    if (wantsModelPlan(updated)) {
+      const sid = params.sessionId;
+      after(async () => {
+        const outcome = await generateLivePlan(sid);
+        if (outcome.status !== "applied") {
+          console.info(`[demo/chat] model plan for ${sid}: ${outcome.status} (${"reason" in outcome ? outcome.reason : ""})`);
+        }
+      });
+    }
     return {
       liveCase: toGuestSafeLiveCase(updated),
       dispatchApproved: Boolean(updated.dispatchApproved),

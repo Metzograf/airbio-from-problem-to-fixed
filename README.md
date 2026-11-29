@@ -107,6 +107,14 @@ Storage is a JSON file at `.runtime/learning-memory.json` (gitignored) plus an i
 - **No codes in drafts:** every access code, wifi password and mailbox door code is replaced by `[code removed]` in a suggested guest draft before the team sees it.
 - **Tests:** `tests/` cover the design contract (no hex colors, no shadows, no emojis or exclamation marks in UI chrome), that `data/` is unchanged, that no access secret appears in guest copy, keyword recall and false positives, the draft builder, learned memory and operator auth, that facts mirrored in `lib/playbooks.ts` match `data/`, the closure rule, the attention checks, the data cross-checks, the code-question split, and that every situation has an offline interpretation without secrets.
 
+## How a live plan is made
+
+Nothing is planned per case or per message. A live session works for any apartment and any request:
+
+1. **Rule plan at once (no model).** When the chat hands over, the case gets a plan from the rules: the playbooks (heating, building outage, wifi, broken item, safety, relocation) choose by the guest's words and the unit's own data (`lib/playbooks.ts` `heatingTypeFromTechnical`: own boiler -> HOW_WE_WORK 7, central or district heating -> 11, other heating -> 7). Any other request gets its tickets straight from the steps of the HOW_WE_WORK section that fits (`lib/section-plan.ts`): each numbered step becomes a ticket, owned by the team it names, cited as `HOW_WE_WORK <section>.<step>`. Owners follow the roster of the unit's city and the time of day.
+2. **Model plan right after (`lib/live-plan.ts`).** After the reply is sent, Gemini plans the case with the same grounding as `/api/interpret` (`lib/interpret-core.ts`): unit, building, reservation, the chat, every HOW_WE_WORK section, knowledge entries, repairs, cleaning plan, roster and the data cross-checks. Every step must cite its rule; the server checks each citation. The model plan replaces the rule plan only while nobody has touched it (not dispatched, not edited, not the emergency plan). If the model fails or is too slow, the rule plan stays. The team inbox shows `PLAN · RULES` or `PLAN · <model>`, and **Plan with Gemini** asks again.
+3. **Acceptance.** `tests/live-plan-generality.test.mjs` checks the rule plan for 7 apartments x 7 common requests (each must cite the fitting section and the on-call person of the city). `node scripts/eval-live-plans.mjs --base <server>` runs the same requests through the real chat for all 10 apartments and checks the model plans; the last run: 70 of 70 cite the fitting section with every source verified.
+
 ## When a case is done
 
 `lib/case-closure.ts` is the one closure rule for predefined cases and live sessions (HOW_WE_WORK Rules, "When a case is done"; 7.6):

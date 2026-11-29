@@ -848,6 +848,9 @@ test("Interpret citations: repair jobs only when shown, LEARNED never valid", as
   assert.match(interpret, /resolveGeminiModel\(\)/);
   assert.match(interpret, /abortSignal: controller\.signal/);
   assert.match(interpret, /InterpretRequestSchema\.safeParse/);
-  assert.match(interpret, /parseRepairJobCitation\(entry\.sourceCitation\)/);
-  assert.match(interpret, /repairJobExists\(jobId\)/);
+  // Learned-note selection lives in the shared interpretation core (also used for live plans).
+  const core = fs.readFileSync(path.join(ROOT, "lib", "interpret-core.ts"), "utf8");
+  assert.match(interpret, /from "@\/lib\/interpret-core"/);
+  assert.match(core, /parseRepairJobCitation\(entry\.sourceCitation\)/);
+  assert.match(core, /repairJobExists\(jobId\)/);
 });
