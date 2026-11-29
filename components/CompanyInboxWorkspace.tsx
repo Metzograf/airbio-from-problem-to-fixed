@@ -1274,8 +1274,18 @@ export function CompanyInboxWorkspace({
     }
   }
 
+  const pollSeqRef = useRef(0);
+  const mutationVersionRef = useRef(0);
+  const inFlightMutationsRef = useRef(0);
+  const pollAbortRef = useRef<AbortController | null>(null);
+
   const fetchCases = useCallback(async () => {
-    if (locked) return;
+    if (locked || inFlightMutationsRef.current > 0) return;
+    pollAbortRef.current?.abort();
+    const controller = new AbortController();
+    pollAbortRef.current = controller;
+    const seq = ++pollSeqRef.current;
+    const versionAtStart = mutationVersionRef.current;
     try {
       const selected = selectedSessionIdRef.current;
       const res = await fetch(
@@ -1285,6 +1295,7 @@ export function CompanyInboxWorkspace({
         {
           cache: "no-store",
           headers: operatorHeaders,
+          signal: controller.signal,
         }
       );
       if (!res.ok) return;
@@ -1294,6 +1305,15 @@ export function CompanyInboxWorkspace({
         availableEvents?: CaseEventOption[];
         dataSignals?: AttentionItem[];
       };
+      // Drop stale poll responses if a newer poll started or a mutation
+      // ran while this request was in flight.
+      if (
+        seq !== pollSeqRef.current ||
+        versionAtStart !== mutationVersionRef.current ||
+        inFlightMutationsRef.current > 0
+      ) {
+        return;
+      }
       const list = data.cases ?? [];
       setAllCases(list);
       setCasesLoaded(true);
@@ -1322,14 +1342,17 @@ export function CompanyInboxWorkspace({
         }
       }
     } catch {
-      // ignore transient errors
+      // ignore aborted or transient errors
     }
   }, [locked, operatorHeaders]);
 
   useEffect(() => {
     void fetchCases();
     const interval = setInterval(() => void fetchCases(), 2000);
-    return () => clearInterval(interval);
+    return () => {
+      clearInterval(interval);
+      pollAbortRef.current?.abort();
+    };
   }, [fetchCases]);
 
   // Load the full record and its case events as soon as a case is opened,
@@ -1411,6 +1434,9 @@ export function CompanyInboxWorkspace({
     payload: Record<string, unknown>,
     successMessage?: string
   ): Promise<boolean> {
+    inFlightMutationsRef.current += 1;
+    mutationVersionRef.current += 1;
+    pollAbortRef.current?.abort();
     setBusy(true);
     try {
       const res = await fetch("/api/live-cases", {
@@ -1460,6 +1486,8 @@ export function CompanyInboxWorkspace({
       });
       return false;
     } finally {
+      inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+      mutationVersionRef.current += 1;
       setBusy(false);
     }
   }
@@ -1662,6 +1690,16 @@ export function CompanyInboxWorkspace({
   async function handleResetCase() {
     if (!activeCase) return;
     const resetLabel = activeCase.id;
+    inFlightMutationsRef.current += 1;
+    mutationVersionRef.current += 1;
+    pollAbortRef.current?.abort();
+    let released = false;
+    const releaseMutation = () => {
+      if (released) return;
+      released = true;
+      inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+      mutationVersionRef.current += 1;
+    };
     setBusy(true);
     setCaseNotice(null);
     try {
@@ -1682,6 +1720,7 @@ export function CompanyInboxWorkspace({
           label: "CASE CHANGED",
           text: "The case changed since you loaded it. The latest version is shown now. Reset again if you still want to clear it.",
         });
+        releaseMutation();
         await fetchCases();
         return;
       }
@@ -1708,6 +1747,7 @@ export function CompanyInboxWorkspace({
       if (data.cases) {
         setAllCases(data.cases);
       } else {
+        releaseMutation();
         await fetchCases();
       }
     } catch {
@@ -1716,6 +1756,7 @@ export function CompanyInboxWorkspace({
         text: "The reset did not go through. Please try again.",
       });
     } finally {
+      releaseMutation();
       setBusy(false);
     }
   }

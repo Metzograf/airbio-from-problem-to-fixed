@@ -1,7 +1,10 @@
 import { redirect } from "next/navigation";
 import { createGuestSessionId } from "@/components/demo/guest-session-id";
 import { S01_UNIT_ID } from "@/lib/data";
-import { bindLiveSessionUnit } from "@/lib/live-demo-store";
+import {
+  bindLiveSessionUnit,
+  persistLiveSessionBinding,
+} from "@/lib/live-demo-store";
 import { isKnownUnitId } from "@/lib/stays";
 
 export const dynamic = "force-dynamic";
@@ -22,5 +25,6 @@ export default async function BookingPage({ searchParams }: BookingPageProps) {
 
   const sessionId = createGuestSessionId();
   bindLiveSessionUnit(sessionId, unitId);
+  await persistLiveSessionBinding(sessionId);
   redirect(`/booking/${sessionId}`);
 }

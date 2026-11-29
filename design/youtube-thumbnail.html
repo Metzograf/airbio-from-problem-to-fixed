@@ -1,0 +1,646 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1280, initial-scale=1.0" />
+  <title>Arbio Case Roadmap — YouTube Thumbnail (1280x720)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500&family=Inter:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap"
+    rel="stylesheet"
+  />
+  <style>
+    :root {
+      /* Arbio Design Contract Tokens (DESIGN.md) */
+      --color-brand: #ddf299;
+      --color-dark-100: #121212;
+      --color-dark-80: #161616;
+      --color-dark-60: #212121;
+      --color-dark-40: #2c2c2c;
+      --color-light-100: #ffffff;
+      --color-light-80: #f3f3f3;
+      --color-light-60: #e2e2e2;
+      --color-light-20: #939393;
+      --color-dark-alpha-10: rgba(18, 18, 18, 0.10);
+      --color-dark-alpha-4: rgba(18, 18, 18, 0.04);
+
+      --bg-default: var(--color-light-100);
+      --bg-secondary: var(--color-light-80);
+      --bg-raised: var(--color-light-80);
+      --bg-soft: var(--color-light-60);
+      --bg-inverse: var(--color-dark-100);
+      --bg-highlight: var(--color-brand);
+
+      --text-default: var(--color-dark-100);
+      --text-subtle: #666666;
+      --text-muted: var(--color-light-20);
+      --text-inverse: var(--color-light-100);
+      --text-on-brand: var(--color-dark-100);
+
+      --divider-subtle: var(--color-dark-alpha-10);
+
+      --status-urgent-bg: #fde8e6;
+      --status-urgent-fg: #b42318;
+      --status-done-bg: #e8f5e0;
+      --status-done-fg: #2e7d32;
+
+      --font-display: "Inter Tight", "Neue Haas Grotesk Display Pro", system-ui, -apple-system, sans-serif;
+      --font-sans: "Inter", system-ui, -apple-system, sans-serif;
+      --font-mono: "JetBrains Mono", "ABC Monument Grotesk Mono", ui-monospace, monospace;
+
+      --radius-lg: 8px;
+      --radius-xl: 12px;
+      --radius-2xl: 16px;
+      --radius-card: 20px;
+      --radius-pill: 9999px;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html,
+    body {
+      width: 1280px;
+      height: 720px;
+      overflow: hidden;
+      background: var(--bg-default);
+      color: var(--text-default);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      text-rendering: geometricPrecision;
+    }
+
+    .canvas {
+      width: 1280px;
+      height: 720px;
+      display: grid;
+      grid-template-columns: 648px 632px;
+      background: var(--bg-default);
+      position: relative;
+    }
+
+    /* Left editorial column */
+    .left {
+      padding: 52px 52px 48px 56px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      border-right: 1px solid var(--divider-subtle);
+      background: var(--bg-default);
+    }
+
+    .brand-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .logo {
+      height: 30px;
+      width: auto;
+      color: var(--text-default);
+      display: block;
+    }
+
+    .event-chip {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      line-height: 1;
+      text-transform: uppercase;
+      color: var(--text-subtle);
+      background: var(--bg-secondary);
+      padding: 10px 14px;
+      border-radius: var(--radius-lg);
+      white-space: nowrap;
+    }
+
+    .hero-copy {
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+      margin-top: -8px;
+    }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 14px;
+      line-height: 1;
+      text-transform: uppercase;
+      color: var(--text-subtle);
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .eyebrow-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: var(--radius-pill);
+      background: var(--bg-highlight);
+      border: 1px solid var(--text-default);
+      display: inline-block;
+    }
+
+    h1 {
+      font-family: var(--font-display);
+      font-weight: 400;
+      font-size: 84px;
+      line-height: 0.96;
+      color: var(--text-default);
+    }
+
+    .lime-word {
+      display: inline-block;
+      background: var(--bg-highlight);
+      color: var(--text-on-brand);
+      padding: 2px 16px 8px 14px;
+      border-radius: var(--radius-xl);
+      margin-left: -4px;
+      margin-top: 6px;
+    }
+
+    .lead {
+      font-family: var(--font-display);
+      font-weight: 400;
+      font-size: 24px;
+      line-height: 1.32;
+      color: var(--text-subtle);
+      max-width: 500px;
+    }
+
+    .layers {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding-top: 24px;
+      border-top: 1px solid var(--divider-subtle);
+    }
+
+    .layer-pill {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1;
+      text-transform: uppercase;
+      padding: 10px 12px;
+      border-radius: var(--radius-lg);
+      background: var(--bg-secondary);
+      color: var(--text-default);
+      white-space: nowrap;
+    }
+
+    .layer-pill.active {
+      background: var(--bg-inverse);
+      color: var(--text-inverse);
+    }
+
+    /* Right product UI column */
+    .right {
+      background: var(--bg-secondary);
+      padding: 40px 44px 56px 40px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 16px;
+      position: relative;
+    }
+
+    .ui-topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .ui-title {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      line-height: 1;
+      text-transform: uppercase;
+      color: var(--text-subtle);
+    }
+
+    .live-badge {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1;
+      text-transform: uppercase;
+      background: var(--bg-highlight);
+      color: var(--text-on-brand);
+      padding: 7px 11px;
+      border-radius: var(--radius-lg);
+    }
+
+    /* Incident Dark Card */
+    .incident-card {
+      background: var(--bg-inverse);
+      color: var(--text-inverse);
+      border-radius: var(--radius-card);
+      padding: 20px;
+      display: grid;
+      grid-template-columns: 126px 1fr;
+      gap: 18px;
+      align-items: center;
+    }
+
+    .unit-photo-wrap {
+      width: 126px;
+      height: 92px;
+      border-radius: var(--radius-xl);
+      overflow: hidden;
+      background: var(--color-dark-40);
+      flex-shrink: 0;
+    }
+
+    .unit-photo {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+
+    .incident-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .incident-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .case-id {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1;
+      text-transform: uppercase;
+      color: var(--color-light-20);
+    }
+
+    .urgent-badge {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1;
+      text-transform: uppercase;
+      background: var(--status-urgent-bg);
+      color: var(--status-urgent-fg);
+      padding: 6px 10px;
+      border-radius: var(--radius-lg);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .urgent-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: var(--radius-pill);
+      background: var(--status-urgent-fg);
+      display: inline-block;
+    }
+
+    .incident-heading {
+      font-family: var(--font-display);
+      font-weight: 400;
+      font-size: 24px;
+      line-height: 1.15;
+      color: var(--text-inverse);
+    }
+
+    .incident-sub {
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.35;
+      color: #bdbdbd;
+    }
+
+    /* Parallel Tickets ("Bridge before Repair") */
+    .tickets-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+    }
+
+    .ticket-card {
+      background: var(--bg-default);
+      border: 1px solid var(--divider-subtle);
+      border-radius: var(--radius-card);
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 14px;
+    }
+
+    .ticket-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .track-badge {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1;
+      text-transform: uppercase;
+      padding: 6px 10px;
+      border-radius: var(--radius-lg);
+    }
+
+    .track-badge.bridge {
+      background: var(--bg-highlight);
+      color: var(--text-on-brand);
+    }
+
+    .track-badge.repair {
+      background: var(--bg-secondary);
+      color: var(--text-default);
+    }
+
+    .rule-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1;
+      text-transform: uppercase;
+      color: var(--text-muted);
+    }
+
+    .ticket-title {
+      font-family: var(--font-display);
+      font-weight: 400;
+      font-size: 22px;
+      line-height: 1.18;
+      color: var(--text-default);
+    }
+
+    .ticket-desc {
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.4;
+      color: var(--text-subtle);
+      margin-top: 4px;
+    }
+
+    .ticket-foot {
+      padding-top: 12px;
+      border-top: 1px solid var(--divider-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1;
+      text-transform: uppercase;
+      color: var(--text-subtle);
+    }
+
+    /* Guest Roadmap Card */
+    .roadmap-card {
+      background: var(--bg-default);
+      border: 1px solid var(--divider-subtle);
+      border-radius: var(--radius-card);
+      padding: 20px 22px 22px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .roadmap-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .roadmap-label {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1;
+      text-transform: uppercase;
+      color: var(--text-subtle);
+    }
+
+    .done-badge {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1;
+      text-transform: uppercase;
+      background: var(--status-done-bg);
+      color: var(--status-done-fg);
+      padding: 6px 10px;
+      border-radius: var(--radius-lg);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .done-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: var(--radius-pill);
+      background: var(--status-done-fg);
+      display: inline-block;
+    }
+
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 8px;
+      position: relative;
+    }
+
+    .step {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .step-bar {
+      height: 8px;
+      border-radius: var(--radius-pill);
+      background: var(--bg-soft);
+    }
+
+    .step.is-done .step-bar {
+      background: var(--bg-inverse);
+    }
+
+    .step.is-active .step-bar {
+      background: var(--bg-highlight);
+      border: 1px solid var(--text-default);
+    }
+
+    .step-num {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1;
+      text-transform: uppercase;
+      color: var(--text-muted);
+    }
+
+    .step.is-done .step-num,
+    .step.is-active .step-num {
+      color: var(--text-default);
+    }
+
+    .step-name {
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.2;
+      color: var(--text-subtle);
+    }
+
+    .step.is-done .step-name,
+    .step.is-active .step-name {
+      color: var(--text-default);
+      font-weight: 500;
+    }
+  </style>
+</head>
+<body>
+  <main class="canvas">
+    <!-- Left Editorial Panel -->
+    <section class="left">
+      <header class="brand-bar">
+        <svg class="logo" fill="none" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 693 228" aria-label="arbio">
+          <path d="M236.04 61.805v26.818h.624c9.667-15.592 26.506-28.69 48.023-28.69 4.678 0 7.172.624 10.291 1.872v24.323h-.936c-3.742-1.247-6.237-1.56-11.226-1.56-24.947 0-46.776 18.711-46.776 48.959v89.498h-25.259V61.805z" fill="currentColor"/>
+          <path d="M394.486 227.701c-21.829 0-37.733-7.796-50.83-25.883h-.624v21.205h-25.259V.059h25.259v84.82h.624c12.162-16.528 28.377-26.819 51.765-26.819 40.851 0 68.605 31.184 68.605 84.821 0 51.765-25.883 84.82-69.54 84.82m-1.871-21.205c30.872 0 45.528-26.819 45.528-63.304 0-36.173-14.656-63.615-45.217-63.615-35.237 0-51.453 28.689-51.453 63.615 0 36.174 16.839 63.304 51.142 63.304" fill="currentColor"/>
+          <path d="M487.824 223.023V61.803h25.259v161.22zm0-191.78V.058h25.259v31.183z" fill="currentColor"/>
+          <path d="M615.026 227.388c-48.023 0-77.96-38.044-77.96-84.82s29.937-84.82 77.96-84.82c48.335 0 77.648 38.044 77.648 84.82s-29.313 84.82-77.648 84.82m0-21.205c34.302 0 51.765-28.065 51.765-63.615s-17.463-63.927-51.765-63.927-52.077 28.378-52.077 63.927 17.775 63.615 52.077 63.615" fill="currentColor"/>
+          <path d="M155.559 145.945v77.019h26.04v-96.609L105.153 0H76.461L0 126.355v96.609h26.04v-77.019zM31.133 123.176l59.403-98.794h.527l59.403 98.809H31.133z" fill="currentColor"/>
+        </svg>
+        <span class="event-chip">BIG BERLIN HACK 2026</span>
+      </header>
+
+      <div class="hero-copy">
+        <div class="eyebrow">
+          <span class="eyebrow-dot"></span>
+          <span>ARBIO CASE ROADMAP</span>
+        </div>
+        <h1>
+          From guest<br />
+          problem to<br />
+          <span class="lime-word">fixed.</span>
+        </h1>
+        <p class="lead">
+          Rule-cited AI triage, parallel team dispatch, and a five-step guest roadmap.
+        </p>
+      </div>
+
+      <footer class="layers">
+        <span class="layer-pill active">01 AUTO SUPPORT</span>
+        <span class="layer-pill">02 RULE PLAN</span>
+        <span class="layer-pill">03 TEAM DISPATCH</span>
+      </footer>
+    </section>
+
+    <!-- Right Product UI Showcase -->
+    <section class="right" aria-label="Arbio Case Roadmap interface preview">
+      <div class="ui-topbar">
+        <span class="ui-title">TEAM INBOX · LIVE CASE</span>
+        <span class="live-badge">PLAN · RULES</span>
+      </div>
+
+      <!-- S01 Incident Card -->
+      <article class="incident-card">
+        <div class="unit-photo-wrap">
+          <img
+            class="unit-photo"
+            src="../public/units/unt-a80ad179fd0b.jpg"
+            alt="Lindenhof Loft 31"
+          />
+        </div>
+        <div class="incident-meta">
+          <div class="incident-row">
+            <span class="case-id">S01 · LINDENHOF LOFT 31</span>
+            <span class="urgent-badge">
+              <span class="urgent-dot"></span>
+              URGENT
+            </span>
+          </div>
+          <div class="incident-heading">Boiler F.28 · 15°C in flat</div>
+          <div class="incident-sub">No heating or hot water · Family with toddler</div>
+        </div>
+      </article>
+
+      <!-- Bridge before Repair Parallel Tracks -->
+      <div class="tickets-grid">
+        <article class="ticket-card">
+          <div>
+            <div class="ticket-head">
+              <span class="track-badge bridge">BRIDGE</span>
+              <span class="rule-tag">HOW_WE_WORK 7</span>
+            </div>
+            <div class="ticket-title" style="margin-top: 14px;">Immediate comfort</div>
+            <p class="ticket-desc">Second heater &amp; hotel fallback prepared for tonight.</p>
+          </div>
+          <div class="ticket-foot">
+            <span>GUEST COMMS</span>
+            <span>TODAY · 11:00</span>
+          </div>
+        </article>
+
+        <article class="ticket-card">
+          <div>
+            <div class="ticket-head">
+              <span class="track-badge repair">REPAIR</span>
+              <span class="rule-tag">HOW_WE_WORK 7</span>
+            </div>
+            <div class="ticket-title" style="margin-top: 14px;">Boiler technician</div>
+            <p class="ticket-desc">Haustechnik Kowalczyk slot &amp; owner approval.</p>
+          </div>
+          <div class="ticket-foot">
+            <span>OPERATIONS</span>
+            <span>TODAY · 16:00</span>
+          </div>
+        </article>
+      </div>
+
+      <!-- Five-Step Guest Roadmap -->
+      <article class="roadmap-card">
+        <div class="roadmap-head">
+          <span class="roadmap-label">GUEST ROADMAP · 5 STEPS</span>
+          <span class="done-badge">
+            <span class="done-dot"></span>
+            DRAFT APPROVED
+          </span>
+        </div>
+        <div class="steps">
+          <div class="step is-done">
+            <div class="step-bar"></div>
+            <span class="step-num">01</span>
+            <span class="step-name">Reported</span>
+          </div>
+          <div class="step is-done">
+            <div class="step-bar"></div>
+            <span class="step-num">02</span>
+            <span class="step-name">Triaged</span>
+          </div>
+          <div class="step is-done">
+            <div class="step-bar"></div>
+            <span class="step-num">03</span>
+            <span class="step-name">Bridge</span>
+          </div>
+          <div class="step is-active">
+            <div class="step-bar"></div>
+            <span class="step-num">04</span>
+            <span class="step-name">Repair</span>
+          </div>
+          <div class="step">
+            <div class="step-bar"></div>
+            <span class="step-num">05</span>
+            <span class="step-name">Closed</span>
+          </div>
+        </div>
+      </article>
+    </section>
+  </main>
+</body>
+</html>

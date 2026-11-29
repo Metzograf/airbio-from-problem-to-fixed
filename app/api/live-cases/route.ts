@@ -8,15 +8,20 @@ import {
   applyLiveOperationalEvent,
   approveLiveDispatch,
   approveLiveGuestDraft,
+  clearPersistedLiveCases,
   confirmLiveGuestResolution,
   deleteLiveTicket,
+  deletePersistedLiveCase,
   dismissLiveGuestDraft,
   editLiveTicket,
   generateLivePlanManually,
   getLiveCase,
   getLiveCaseBySessionId,
+  getLiveStorePersistenceMode,
+  hydrateLiveStore,
   listLiveCaseSummaries,
   missingRequiredEvents,
+  persistLiveCase,
   refreshLiveShiftOwners,
   reopenLiveGuestResolution,
   replaceLiveTickets,
@@ -193,6 +198,7 @@ function operatorPayload(liveCase: LiveCaseState | null) {
   return {
     cases: listLiveCaseSummaries(),
     liveCase,
+    persistenceMode: getLiveStorePersistenceMode(),
     // `missingEventIds` lists required events not applied yet: the event is
     // refused (409) until they are. `requiresNote` says why.
     availableEvents: liveCase
@@ -221,6 +227,7 @@ export async function GET(request: Request) {
     if (!isAuthorizedOperatorRequest(request)) {
       return NextResponse.json({ error: "Operator authorization required." }, { status: 403 });
     }
+    await hydrateLiveStore({ all: true });
     // Owners follow the roster between writes too (15:00, 17:00, 23:00).
     refreshLiveShiftOwners();
     // Only the selected case is sent in full (with photos). Without a
@@ -230,6 +237,9 @@ export async function GET(request: Request) {
   }
 
   // Guest polling: strictly the caller's own session, guest-safe whitelist only.
+  if (sessionId && isGuestSessionId(sessionId)) {
+    await hydrateLiveStore({ sessionId });
+  }
   const ownCase = sessionId && isGuestSessionId(sessionId) ? getLiveCaseBySessionId(sessionId) : null;
   return NextResponse.json({ liveCase: toGuestSafeLiveCase(ownCase) });
 }
@@ -260,6 +270,7 @@ export async function POST(request: Request) {
             { status: 403 }
           );
         }
+        await hydrateLiveStore({ sessionId: sid });
         if (!resetLiveCase(data.ifUpdatedAt, sid)) {
           return NextResponse.json(
             {
@@ -269,6 +280,7 @@ export async function POST(request: Request) {
             { status: 409 }
           );
         }
+        await deletePersistedLiveCase(sid);
         return NextResponse.json({ liveCase: null });
       }
 
@@ -281,6 +293,7 @@ export async function POST(request: Request) {
         if (!isGuestSessionId(sid)) {
           return NextResponse.json({ error: "Valid guest sessionId required." }, { status: 403 });
         }
+        await hydrateLiveStore({ sessionId: sid });
         const existingOwn = getLiveCaseBySessionId(sid);
         if (!existingOwn) {
           return NextResponse.json({ liveCase: null }, { status: 404 });
@@ -291,11 +304,14 @@ export async function POST(request: Request) {
             : data.action === "guest_not_yet"
               ? reopenLiveGuestResolution(existingOwn.sessionId)
               : generateLivePlanManually(existingOwn.sessionId, data.summary);
+        await persistLiveCase(existingOwn.sessionId);
         return NextResponse.json({ liveCase: toGuestSafeLiveCase(updated) });
       }
 
       return NextResponse.json({ error: "Operator authorization required." }, { status: 403 });
     }
+
+    await hydrateLiveStore({ all: true });
 
     if (data.action !== "reset") {
       // Every operator mutation names its case by sessionId. No fallback to
@@ -323,29 +339,47 @@ export async function POST(request: Request) {
             { status: 409 }
           );
         }
+        if (sid) {
+          await deletePersistedLiveCase(sid);
+        } else {
+          await clearPersistedLiveCases();
+        }
         return NextResponse.json(operatorPayload(null));
       }
-      case "generate_plan":
-        return NextResponse.json(operatorPayload(generateLivePlanManually(target)));
+      case "generate_plan": {
+        const updated = generateLivePlanManually(target);
+        await persistLiveCase(target);
+        return NextResponse.json(operatorPayload(updated));
+      }
       case "model_plan": {
         // Waits for the model (up to 30 s); the rule plan stays when it fails.
         const outcome = await generateLivePlan(target);
+        if (outcome.status === "applied") {
+          await persistLiveCase(target);
+        }
         const payload = operatorPayload(getLiveCase(target));
         if (outcome.status === "applied") return NextResponse.json(payload);
         return NextResponse.json({ ...payload, error: outcome.reason }, { status: 409 });
       }
-      case "guest_escalate":
-        return NextResponse.json(
-          operatorPayload(generateLivePlanManually(target, data.summary))
+      case "guest_escalate": {
+        const updated = generateLivePlanManually(target, data.summary);
+        await persistLiveCase(target);
+        return NextResponse.json(operatorPayload(updated));
+      }
+      case "approve_dispatch": {
+        const updated = approveLiveDispatch(target);
+        await persistLiveCase(target);
+        return NextResponse.json(operatorPayload(updated));
+      }
+      case "department_reply": {
+        const updated = submitLiveDepartmentReply(
+          target,
+          data.ticketId,
+          data.internalReply
         );
-      case "approve_dispatch":
-        return NextResponse.json(operatorPayload(approveLiveDispatch(target)));
-      case "department_reply":
-        return NextResponse.json(
-          operatorPayload(
-            submitLiveDepartmentReply(target, data.ticketId, data.internalReply)
-          )
-        );
+        await persistLiveCase(target);
+        return NextResponse.json(operatorPayload(updated));
+      }
       case "approve_draft": {
         // Dispatch before send: the guest hears about a step only once the
         // plan is approved. A first message without the plan (HOW_WE_WORK
@@ -360,46 +394,55 @@ export async function POST(request: Request) {
             { status: 409 }
           );
         }
-        return NextResponse.json(
-          operatorPayload(
-            approveLiveGuestDraft(target, data.draftId, data.editedText)
-          )
-        );
+        const updated = approveLiveGuestDraft(target, data.draftId, data.editedText);
+        await persistLiveCase(target);
+        return NextResponse.json(operatorPayload(updated));
       }
-      case "dismiss_draft":
-        return NextResponse.json(
-          operatorPayload(dismissLiveGuestDraft(target, data.draftId))
-        );
-      case "guest_confirm":
-        return NextResponse.json(operatorPayload(confirmLiveGuestResolution(target)));
-      case "guest_not_yet":
-        return NextResponse.json(operatorPayload(reopenLiveGuestResolution(target)));
-      case "send_team_message":
-        return NextResponse.json(
-          operatorPayload(sendLiveTeamMessage(target, data.text))
-        );
-      case "edit_ticket":
-        return NextResponse.json(
-          operatorPayload(editLiveTicket(target, data.ticketId, data.patch))
-        );
-      case "delete_ticket":
-        return NextResponse.json(
-          operatorPayload(deleteLiveTicket(target, data.ticketId))
-        );
-      case "add_ticket":
-        return NextResponse.json(
-          operatorPayload(addLiveTicket(target, data.ticket))
-        );
-      case "replace_tickets":
-        return NextResponse.json(
-          operatorPayload(replaceLiveTickets(target, data.tickets))
-        );
-      case "update_ticket":
-        return NextResponse.json(
-          operatorPayload(
-            updateLiveTicketStatus(target, data.ticketId, data.status)
-          )
-        );
+      case "dismiss_draft": {
+        const updated = dismissLiveGuestDraft(target, data.draftId);
+        await persistLiveCase(target);
+        return NextResponse.json(operatorPayload(updated));
+      }
+      case "guest_confirm": {
+        const updated = confirmLiveGuestResolution(target);
+        await persistLiveCase(target);
+        return NextResponse.json(operatorPayload(updated));
+      }
+      case "guest_not_yet": {
+        const updated = reopenLiveGuestResolution(target);
+        await persistLiveCase(target);
+        return NextResponse.json(operatorPayload(updated));
+      }
+      case "send_team_message": {
+        const updated = sendLiveTeamMessage(target, data.text);
+        await persistLiveCase(target);
+        return NextResponse.json(operatorPayload(updated));
+      }
+      case "edit_ticket": {
+        const updated = editLiveTicket(target, data.ticketId, data.patch);
+        await persistLiveCase(target);
+        return NextResponse.json(operatorPayload(updated));
+      }
+      case "delete_ticket": {
+        const updated = deleteLiveTicket(target, data.ticketId);
+        await persistLiveCase(target);
+        return NextResponse.json(operatorPayload(updated));
+      }
+      case "add_ticket": {
+        const updated = addLiveTicket(target, data.ticket);
+        await persistLiveCase(target);
+        return NextResponse.json(operatorPayload(updated));
+      }
+      case "replace_tickets": {
+        const updated = replaceLiveTickets(target, data.tickets);
+        await persistLiveCase(target);
+        return NextResponse.json(operatorPayload(updated));
+      }
+      case "update_ticket": {
+        const updated = updateLiveTicketStatus(target, data.ticketId, data.status);
+        await persistLiveCase(target);
+        return NextResponse.json(operatorPayload(updated));
+      }
       case "apply_event": {
         const liveCase = getLiveCaseBySessionId(target);
         const event = liveCase ? findDataBackedEvent(liveCase, data.eventId) : undefined;
@@ -422,7 +465,9 @@ export async function POST(request: Request) {
             { status: 409 }
           );
         }
-        return NextResponse.json(operatorPayload(applyLiveOperationalEvent(liveCase.sessionId, event)));
+        const updated = applyLiveOperationalEvent(liveCase.sessionId, event);
+        await persistLiveCase(liveCase.sessionId);
+        return NextResponse.json(operatorPayload(updated));
       }
     }
   } catch {

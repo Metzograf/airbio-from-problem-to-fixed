@@ -45,6 +45,18 @@ import {
   learnFromTicketReplace,
   resolveUnitByHint,
 } from "@/lib/learning-memory";
+import {
+  clearAllCasesFromRemote,
+  deleteCaseFromRemote,
+  getLiveStorePersistenceMode,
+  loadAllFromRemote,
+  loadSessionFromRemote,
+  saveBindingToRemote,
+  saveCaseToRemote,
+  type LiveStorePersistenceMode,
+} from "@/lib/live-store-persistence";
+
+export { getLiveStorePersistenceMode, type LiveStorePersistenceMode };
 
 /*
  * Live demo store: one case per guest session, shared by /guest/[sessionId]
@@ -2177,3 +2189,138 @@ export function applyLiveOperationalEvent(
     updatedAt: new Date(nowMs).toISOString(),
   });
 }
+
+// ---------------------------------------------------------------------------
+// Cross-instance hydration & persistence (serverless / multi-worker safety)
+// ---------------------------------------------------------------------------
+
+function extractCaseNumber(caseId: string | undefined): number {
+  const m = /^CASE-(\d+)$/i.exec(caseId?.trim() ?? "");
+  return m ? Number(m[1]) : 0;
+}
+
+/**
+ * Loads the latest shared state from Redis/KV or ClickHouse into the local
+ * in-memory `StoreContainer`. No-op when running in `"memory"` mode (local dev
+ * or tests). On a transient remote error, local state is kept intact.
+ */
+export async function hydrateLiveStore(options?: {
+  sessionId?: string;
+  all?: boolean;
+}): Promise<void> {
+  if (getLiveStorePersistenceMode() === "memory") return;
+  const container = getStoreContainer();
+
+  if (options?.all) {
+    const snapshot = await loadAllFromRemote<LiveCaseState>();
+    if (!snapshot) return;
+
+    const sorted = [...snapshot.cases].sort((a, b) =>
+      a.updatedAt.localeCompare(b.updatedAt)
+    );
+    container.cases.clear();
+    let maxNum = 0;
+    for (const c of sorted) {
+      container.cases.set(c.sessionId, c);
+      const num = extractCaseNumber(c.id);
+      if (num > maxNum) maxNum = num;
+    }
+    if (maxNum >= container.counter) {
+      container.counter = maxNum + 1;
+    }
+
+    const units = sessionUnitMap();
+    const channels = sessionChannelMap();
+    for (const [sid, binding] of Object.entries(snapshot.bindings)) {
+      if (binding.unitId) units.set(sid, binding.unitId);
+      if (binding.intakeChannel) channels.set(sid, binding.intakeChannel);
+    }
+    return;
+  }
+
+  const sid = options?.sessionId?.trim();
+  if (!sid || CASE_ID_RE.test(sid)) return;
+
+  const snapshot = await loadSessionFromRemote<LiveCaseState>(sid);
+  if (!snapshot) return;
+
+  if (snapshot.liveCase) {
+    container.cases.delete(sid);
+    container.cases.set(sid, snapshot.liveCase);
+    const num = extractCaseNumber(snapshot.liveCase.id);
+    if (num >= container.counter) {
+      container.counter = num + 1;
+    }
+  } else {
+    container.cases.delete(sid);
+  }
+
+  if (snapshot.binding?.unitId) {
+    sessionUnitMap().set(sid, snapshot.binding.unitId);
+  }
+  if (snapshot.binding?.intakeChannel) {
+    sessionChannelMap().set(sid, snapshot.binding.intakeChannel);
+  }
+}
+
+/** Persists a single session's case (and its bindings) to the shared store. */
+export async function persistLiveCase(sessionId: string): Promise<void> {
+  if (getLiveStorePersistenceMode() === "memory") return;
+  const sid = sessionId.trim();
+  if (!sid || CASE_ID_RE.test(sid)) return;
+  const container = getStoreContainer();
+  const existing = container.cases.get(sid);
+  const unitId = existing?.unitId ?? container.sessionUnits?.get(sid);
+  const intakeChannel =
+    existing?.intakeChannel ?? container.sessionChannels?.get(sid);
+
+  const tasks: Promise<unknown>[] = [];
+  if (existing) {
+    tasks.push(saveCaseToRemote(existing));
+  }
+  if (unitId || intakeChannel) {
+    tasks.push(
+      saveBindingToRemote(sid, {
+        ...(unitId ? { unitId } : {}),
+        ...(intakeChannel ? { intakeChannel } : {}),
+      })
+    );
+  }
+  if (tasks.length > 0) {
+    await Promise.all(tasks);
+  }
+}
+
+/** Persists unit/channel bindings for a session before its first message. */
+export async function persistLiveSessionBinding(
+  sessionId: string
+): Promise<void> {
+  if (getLiveStorePersistenceMode() === "memory") return;
+  const sid = sessionId.trim();
+  if (!sid || CASE_ID_RE.test(sid)) return;
+  const container = getStoreContainer();
+  const unitId = container.sessionUnits?.get(sid);
+  const intakeChannel = container.sessionChannels?.get(sid);
+  if (!unitId && !intakeChannel) return;
+  await saveBindingToRemote(sid, {
+    ...(unitId ? { unitId } : {}),
+    ...(intakeChannel ? { intakeChannel } : {}),
+  });
+}
+
+/** Removes a reset session from the shared store. */
+export async function deletePersistedLiveCase(
+  sessionId: string
+): Promise<void> {
+  if (getLiveStorePersistenceMode() === "memory") return;
+  const sid = sessionId.trim();
+  if (!sid || CASE_ID_RE.test(sid)) return;
+  await deleteCaseFromRemote(sid);
+}
+
+/** Clears all sessions from the shared store (operator global reset). */
+export async function clearPersistedLiveCases(): Promise<void> {
+  if (getLiveStorePersistenceMode() === "memory") return;
+  await clearAllCasesFromRemote();
+}
+

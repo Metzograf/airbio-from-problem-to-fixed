@@ -31,6 +31,7 @@ import {
   getLiveCase,
   livePlanSignature,
   nowHHMM,
+  persistLiveCase,
   type LiveCaseState,
 } from "@/lib/live-demo-store";
 import { ownerForTeamAt, type ArbioTeam, type ParallelTicket } from "@/lib/playbooks";
@@ -191,6 +192,9 @@ export async function generateLivePlan(sessionId: string): Promise<LivePlanOutco
       citationIssues: issues.length,
       basedOnSignature,
     });
+    if (applied) {
+      await persistLiveCase(sessionId);
+    }
     if (!applied) {
       return { status: "skipped", reason: "The team changed the plan while the model was working." };
     }

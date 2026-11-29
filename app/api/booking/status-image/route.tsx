@@ -5,6 +5,7 @@ import { NextResponse } from "next/server";
 import { isGuestSessionId } from "@/components/demo/guest-session-id";
 import {
   getLiveCaseBySessionId,
+  hydrateLiveStore,
   toGuestSafeLiveCase,
 } from "@/lib/live-demo-store";
 import { toGuestStatusView } from "@/lib/guest-status-view";
@@ -59,6 +60,7 @@ export async function GET(request: Request) {
     );
   }
 
+  await hydrateLiveStore({ sessionId });
   const liveCase = getLiveCaseBySessionId(sessionId);
   const safeCase = toGuestSafeLiveCase(liveCase);
   if (!liveCase || !safeCase) {
