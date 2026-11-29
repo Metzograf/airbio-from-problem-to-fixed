@@ -355,14 +355,20 @@ test("Danger signals: 112 first and safety flag, also for 'I can smell some gas'
     const locked = await post("I am locked out");
     assert.ok(!locked.reply.includes("112"), locked.reply);
     assert.notEqual(locked.safety, true);
-    // Router password: the wifi handover, never the plain router location.
+    // Verified guest: router/wifi password and door code are returned directly as custom credential items.
     for (const message of ["What is the router password?", "Where is the router? and its password", "What is the wifi code?"]) {
       const data = await post(message);
-      assert.equal(data.handover, true, message);
-      assert.ok(data.reply.includes("I do not share passwords in this chat."), `${message}: ${data.reply}`);
-      assert.ok(data.reply.endsWith(HANDOVER_EN), `${message}: ${data.reply}`);
-      assert.ok(!/gallery, on the floor/.test(data.reply), `${message}: ${data.reply}`);
+      assert.equal(data.handover, false, message);
+      assert.ok(Array.isArray(data.credentials) && data.credentials.length >= 1, `${message}: expected credentials`);
+      assert.equal(data.credentials[0].kind, "wifi", message);
+      assert.equal(data.credentials[0].value, "Dachboden-3376", message);
+      assert.equal(data.credentials[0].subtitle, "Lindenhof-31", message);
     }
+    const doorCode = await post("What is my door code?");
+    assert.equal(doorCode.handover, false);
+    assert.ok(Array.isArray(doorCode.credentials) && doorCode.credentials.length >= 1);
+    assert.equal(doorCode.credentials[0].kind, "lock");
+    assert.equal(doorCode.credentials[0].value, "446749");
     // Smoke detector location: equipment answer, no safety flag; real smoke still 112.
     const where = await post("Where is the smoke detector?");
     assert.notEqual(where.safety, true);

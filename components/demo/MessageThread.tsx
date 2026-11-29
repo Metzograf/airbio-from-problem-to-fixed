@@ -21,6 +21,8 @@ import {
   type GuestViewCaseInput,
 } from "@/lib/guest-status-view";
 import type { GuestProgressState } from "@/lib/playbooks";
+import type { AccessCredentialItem } from "@/lib/guest-credentials";
+import { AccessCredentialList } from "@/components/ui";
 
 export interface DemoChatMessage {
   id: string;
@@ -28,6 +30,8 @@ export interface DemoChatMessage {
   role: "user" | "assistant" | "team";
   text: string;
   imageDataUrl?: string;
+  /** Structured verified-guest credentials (Wi-Fi password, lock codes). */
+  credentials?: AccessCredentialItem[];
   /** Raw source references from the API (kept for /company and debugging). */
   sources?: string[];
   /**
@@ -573,6 +577,15 @@ export function MessageThread({
 
                   {msg.text ? (
                     <p className="whitespace-pre-wrap break-words">{msg.text}</p>
+                  ) : null}
+
+                  {!isUser &&
+                  msg.credentials &&
+                  msg.credentials.length > 0 ? (
+                    <AccessCredentialList
+                      items={msg.credentials}
+                      className="mt-2.5"
+                    />
                   ) : null}
 
                   {!isUser &&

@@ -18,6 +18,10 @@ import {
   type Reservation,
 } from "@/lib/data";
 import { loadGuestDraftSecrets, redactGuestDraftSecrets } from "@/lib/data-signals";
+import {
+  loadUnitAccessCredentials,
+  type AccessCredentialItem,
+} from "@/lib/guest-credentials";
 
 /** Snapshot of the data pack: Saturday 28 November 2026, 10:00 Berlin. */
 const SNAPSHOT_DATE = "2026-11-28";
@@ -64,7 +68,10 @@ export interface StayDetail extends StaySummary {
   beds: string[];
   checkInSteps: Array<{ name: string; text: string }>;
   wifiNetwork: string | null;
+  wifiPassword: string | null;
   routerLocation: string | null;
+  wifiCredential: AccessCredentialItem | null;
+  lockCredentials: AccessCredentialItem[];
   equipment: Array<{ name: string; location: string | null; note: string | null }>;
   checkOutInstructions: Array<{ name: string; text: string }>;
   trash: string | null;
@@ -189,6 +196,7 @@ export function loadStay(unitId: string): StayDetail | null {
   const summary = summaryFor(unitId);
   const unit = loadUnitWithInheritance(unitId);
   const rsv = loadActiveReservationForUnit(unitId);
+  const credentials = loadUnitAccessCredentials(unit, rsv);
   const secrets = loadGuestDraftSecrets();
   const safe = (text: string) => redactGuestDraftSecrets(text, secrets).text;
 
@@ -234,7 +242,10 @@ export function loadStay(unitId: string): StayDetail | null {
     beds: (profile.beds ?? []).map((b) => [b.name, b.type].filter(Boolean).join(", ")),
     checkInSteps,
     wifiNetwork: unit.profile.wifiDetails?.ssid ?? null,
+    wifiPassword: unit.profile.wifiDetails?.password ?? null,
     routerLocation: unit.profile.wifiDetails?.routerLocation ?? null,
+    wifiCredential: credentials.wifi,
+    lockCredentials: credentials.locks,
     equipment,
     checkOutInstructions: items(rules?.checkOutInstructions),
     trash: items(rules?.garbageDisposal?.trashLocationInstructions)[0]?.text ?? null,

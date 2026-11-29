@@ -2,7 +2,13 @@ import Image from "next/image";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { loadStay, type StayDetail } from "@/lib/stays";
-import { Badge, ChannelBadge, buttonClasses } from "@/components/ui";
+import {
+  AccessCredentialCard,
+  AccessCredentialList,
+  Badge,
+  ChannelBadge,
+  buttonClasses,
+} from "@/components/ui";
 import { StayStatusBadge } from "@/components/stays/StayStatusBadge";
 
 export const dynamic = "force-dynamic";
@@ -120,35 +126,38 @@ export default async function StayPage({ params }: StayPageProps) {
         </div>
       </Section>
 
-      {stay.checkInSteps.length > 0 ? (
+      {stay.checkInSteps.length > 0 || stay.lockCredentials.length > 0 ? (
         <Section label="How to get in">
-          <ol className="flex flex-col gap-3">
-            {stay.checkInSteps.map((step, i) => (
-              <li key={`${step.name}-${i}`} className="flex gap-3">
-                <span className="mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-bg font-mono text-label-s text-fg tabular-nums">
-                  {i + 1}
-                </span>
-                <div className="flex min-w-0 flex-col gap-0.5">
-                  <span className="text-sm font-medium leading-[21px] text-fg">{step.name}</span>
-                  <span className="text-sm leading-[21px] text-fg-subtle">{step.text}</span>
-                </div>
-              </li>
-            ))}
-          </ol>
-          <p className="text-xs leading-4 text-fg-muted">
-            Your personal code is in your check-in message. For your safety it is not shown here
-            or in the chat.
-          </p>
+          {stay.lockCredentials.length > 0 ? (
+            <AccessCredentialList items={stay.lockCredentials} />
+          ) : null}
+          {stay.checkInSteps.length > 0 ? (
+            <ol className="flex flex-col gap-3">
+              {stay.checkInSteps.map((step, i) => (
+                <li key={`${step.name}-${i}`} className="flex gap-3">
+                  <span className="mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-bg font-mono text-label-s text-fg tabular-nums">
+                    {i + 1}
+                  </span>
+                  <div className="flex min-w-0 flex-col gap-0.5">
+                    <span className="text-sm font-medium leading-[21px] text-fg">{step.name}</span>
+                    <span className="text-sm leading-[21px] text-fg-subtle">{step.text}</span>
+                  </div>
+                </li>
+              ))}
+            </ol>
+          ) : null}
         </Section>
       ) : null}
 
       {stay.wifiNetwork ? (
         <Section label="Wifi">
+          {stay.wifiCredential ? (
+            <AccessCredentialCard item={stay.wifiCredential} />
+          ) : null}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <KeyFact label="Network" value={stay.wifiNetwork} />
             {stay.routerLocation ? <KeyFact label="Router" value={stay.routerLocation} /> : null}
           </div>
-          <p className="text-xs leading-4 text-fg-muted">The password is in your check-in message.</p>
         </Section>
       ) : null}
 

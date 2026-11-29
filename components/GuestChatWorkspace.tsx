@@ -8,6 +8,7 @@ import type {
   UpcomingGuestMessage,
 } from "@/lib/data";
 import type { AutoReplyObject, CaseInterpretation } from "@/lib/schemas";
+import type { AccessCredentialItem } from "@/lib/guest-credentials";
 import {
   activateParallelPlan,
   addMinutesToSimulatedIso,
@@ -38,6 +39,7 @@ import {
   type OperationalEvent,
 } from "@/lib/playbooks";
 import {
+  AccessCredentialList,
   Badge,
   Button,
   ChannelBadge,
@@ -53,6 +55,7 @@ type FeedItem =
       kind: "message";
       id: string;
       message: ConversationMessage;
+      credentials?: AccessCredentialItem[];
     }
   | {
       kind: "handover_divider";
@@ -255,6 +258,7 @@ function buildFeed(state: StoredCaseState, bundle: GuestCaseBundle): FeedItem[] 
       kind: "message",
       id: m.id,
       message: toConversationMessage(m, bundle),
+      credentials: m.credentials,
     });
   });
   pushMarkers(sim.length);
@@ -506,7 +510,9 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
         throw new Error(`Auto-reply failed with status ${res.status}`);
       }
 
-      const data = (await res.json()) as AutoReplyObject;
+      const data = (await res.json()) as AutoReplyObject & {
+        credentials?: AccessCredentialItem[];
+      };
 
       const elapsed = Date.now() - startedAt;
       if (elapsed < minDelayMs) {
@@ -525,6 +531,10 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
           body: data.reply.trim(),
           timeIso: replyTimeIso,
           source: "auto_reply",
+          credentials:
+            Array.isArray(data.credentials) && data.credentials.length > 0
+              ? data.credentials
+              : undefined,
         });
       }
 
@@ -822,6 +832,11 @@ export function GuestChatWorkspace({ bundle }: GuestChatWorkspaceProps) {
                       sender={sender}
                       time={parts.time}
                     />
+                    {item.credentials && item.credentials.length > 0 ? (
+                      <div className="max-w-[82%]">
+                        <AccessCredentialList items={item.credentials} />
+                      </div>
+                    ) : null}
                   </div>
                 );
               })

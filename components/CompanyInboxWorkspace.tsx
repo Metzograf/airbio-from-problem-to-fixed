@@ -1774,13 +1774,11 @@ export function CompanyInboxWorkspace({
         setUnlockError(
           res.status === 503
             ? "Operator access is not configured on this server."
-            : "Invalid operator token."
+            : res.status === 429
+              ? "Too many attempts. Please wait a moment and try again."
+              : "Invalid operator token."
         );
         return;
-      }
-      const data = (await res.json()) as { operatorToken?: string };
-      if (data.operatorToken) {
-        setOperatorToken(data.operatorToken);
       }
       setUnlockInput("");
       setLocked(false);

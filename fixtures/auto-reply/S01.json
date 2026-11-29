@@ -29,7 +29,7 @@
   {
     "match": ["wifi", "wi-fi", "password", "internet"],
     "response": {
-      "reply": "Hi Anna, the wifi network is Lindenhof-31 and the password is Dachboden-3376. The router is in the gallery, on the floor next to the stairs.",
+      "reply": "Hi Anna, here are the wifi details for Lindenhof Loft 31.",
       "handover": false,
       "handoverReason": null,
       "sources": ["unit.profile.wifiDetails"]
