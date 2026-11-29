@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ChannelBadge } from "@/components/ui";
 import { createGuestSessionId } from "@/components/demo/guest-session-id";
 import {
   toGuestStatusView,
@@ -372,63 +371,98 @@ export function BookingChatWorkspace({
     router.push(`/booking/${freshId}?unit=${encodeURIComponent(unitId)}`);
   };
 
+  const canSend = !sending && (input.trim().length > 0 || pendingPhoto !== null);
+
   return (
-    <div className="flex min-h-dvh flex-col bg-bg text-fg">
-      {/* Top Booking.com-style channel bar */}
-      <header className="sticky top-0 z-10 border-b border-divider bg-bg pt-[env(safe-area-inset-top)]">
-        <div className="mx-auto flex w-full max-w-2xl items-center justify-between gap-3 px-4 py-3">
-          <div className="min-w-0 flex flex-col gap-0.5">
-            <div className="flex items-center gap-2">
-              <ChannelBadge channel="bookingcom" />
-              {bookingRef ? (
-                <span className="truncate font-mono text-label-s uppercase text-fg-muted">
-                  REF {bookingRef}
-                </span>
-              ) : null}
-            </div>
-            <h1 className="truncate font-display text-h3 font-normal text-fg">
+    <div className="flex min-h-dvh flex-col bg-bg text-[var(--booking-text)]">
+      {/* Booking.com top navigation bar */}
+      <header className="sticky top-0 z-10 bg-[var(--booking-header-bg)] text-[var(--booking-header-fg)] pt-[env(safe-area-inset-top)]">
+        <div className="mx-auto grid h-14 w-full max-w-xl grid-cols-[44px_1fr_80px] items-center px-2">
+          <Link
+            href="/stays"
+            aria-label="Back to apartments"
+            className="inline-flex h-10 w-10 items-center justify-center rounded-full text-[var(--booking-header-fg)] transition-opacity hover:opacity-80"
+          >
+            <svg
+              width="22"
+              height="22"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.25"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M15 18l-6-6 6-6" />
+            </svg>
+          </Link>
+
+          <div className="min-w-0 text-center">
+            <h1 className="truncate text-[16px] font-semibold leading-5 tracking-[-0.01em] text-[var(--booking-header-fg)]">
               {unitName}
             </h1>
-            <p className="truncate text-xs leading-4 text-fg-subtle">
-              {cityName}
+            <p className="truncate text-[11px] leading-3.5 text-[var(--booking-header-fg)]/75">
+              Booking.com
+              {bookingRef ? ` · ${bookingRef}` : cityName ? ` · ${cityName}` : ""}
               {stayDates ? ` · ${stayDates}` : ""}
             </p>
           </div>
 
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex items-center justify-end gap-0.5">
             <Link
               href="/company"
-              className="inline-flex min-h-9 items-center rounded-[var(--radius-lg)] border border-divider bg-bg px-2.5 font-mono text-label-s uppercase text-fg-subtle transition-colors hover:bg-bg-tint hover:text-fg"
+              aria-label="Open team inbox"
+              title="Team inbox"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-full text-[var(--booking-header-fg)] transition-opacity hover:opacity-80"
             >
-              TEAM INBOX
+              <svg
+                width="20"
+                height="20"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+                <path d="M3 3v5h5" />
+                <path d="M12 7v5l3 2" />
+              </svg>
             </Link>
             <button
               type="button"
               onClick={handleNewChat}
-              className="inline-flex min-h-9 items-center rounded-[var(--radius-lg)] bg-bg-raised px-2.5 font-mono text-label-s uppercase text-fg transition-colors hover:bg-bg-soft cursor-pointer"
+              aria-label="Start new chat"
+              title="New chat"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-full text-[var(--booking-header-fg)] transition-opacity hover:opacity-80 cursor-pointer"
             >
-              NEW CHAT
+              <svg
+                width="22"
+                height="22"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M12 5v14" />
+                <path d="M5 12h14" />
+              </svg>
             </button>
-          </div>
-        </div>
-
-        {/* Channel limitation notice */}
-        <div className="border-t border-divider bg-bg-secondary">
-          <div className="mx-auto flex w-full max-w-2xl items-center justify-between gap-2 px-4 py-1.5">
-            <span className="font-mono text-label-s uppercase text-fg-muted">
-              TEXT AND IMAGES
-            </span>
-            <span className="text-xs leading-4 text-fg-subtle">
-              Status updates arrive as text and static PNG cards
-            </span>
           </div>
         </div>
       </header>
 
-      {/* Plain message thread */}
-      <main className="mx-auto flex w-full max-w-2xl flex-1 flex-col gap-3 px-4 py-5">
+      {/* Booking.com message thread */}
+      <main className="mx-auto flex w-full max-w-xl flex-1 flex-col gap-3 px-4 py-4">
         {messages.map((msg) => {
           const isGuest = msg.sender === "guest";
+          const showAuthor = !isGuest && msg.senderLabel !== "Arbio";
           return (
             <div
               key={msg.id}
@@ -436,21 +470,18 @@ export function BookingChatWorkspace({
                 isGuest ? "items-end" : "items-start"
               }`}
             >
-              <div className="flex items-center gap-2 px-1">
-                <span className="font-mono text-label-s uppercase text-fg-muted">
+              {showAuthor ? (
+                <span className="px-1 text-[11px] font-medium text-fg-muted">
                   {msg.senderLabel}
                 </span>
-                <span className="font-mono text-label-s uppercase tabular-nums text-fg-muted">
-                  {msg.timestamp}
-                </span>
-              </div>
+              ) : null}
 
               <div
                 className={[
-                  "flex max-w-[88%] flex-col gap-2.5 rounded-[var(--radius-xl)] px-3.5 py-2.5 text-sm leading-5 sm:max-w-[78%]",
+                  "flex max-w-[84%] flex-col gap-2.5 rounded-[18px] px-4 py-3 text-[15px] leading-[1.45] text-[var(--booking-text)]",
                   isGuest
-                    ? "bg-inverse text-fg-inverse"
-                    : "border border-divider bg-bg-raised text-fg",
+                    ? "bg-[var(--booking-bubble-out)]"
+                    : "bg-[var(--booking-bubble-in)]",
                 ].join(" ")}
               >
                 <p className="whitespace-pre-line">{msg.text}</p>
@@ -460,21 +491,17 @@ export function BookingChatWorkspace({
                     <button
                       type="button"
                       onClick={() => setLightboxUrl(msg.imageUrl ?? null)}
-                      className="overflow-hidden rounded-[var(--radius-lg)] border border-divider bg-bg text-left cursor-pointer"
+                      className="overflow-hidden rounded-[12px] border border-divider bg-bg text-left cursor-pointer"
                     >
                       {/* eslint-disable-next-line @next/next/no-img-element */}
                       <img
                         src={msg.imageUrl}
                         alt={msg.imageAlt ?? "Chat image"}
-                        className="block h-auto w-full max-w-[360px]"
+                        className="block h-auto w-full max-w-[340px]"
                       />
                     </button>
                     {msg.imageCaption ? (
-                      <span
-                        className={`font-mono text-label-s uppercase ${
-                          isGuest ? "text-fg-inverse/70" : "text-fg-muted"
-                        }`}
-                      >
+                      <span className="text-[11px] font-medium text-fg-subtle">
                         {msg.imageCaption}
                       </span>
                     ) : null}
@@ -486,50 +513,66 @@ export function BookingChatWorkspace({
         })}
 
         {sending ? (
-          <div className="flex items-center gap-2 px-1 font-mono text-label-s uppercase text-fg-muted">
-            REPLYING...
+          <div className="flex items-start">
+            <div
+              aria-label="Typing"
+              className="inline-flex items-center gap-1.5 rounded-full bg-[var(--booking-bubble-in)] px-4 py-3.5"
+            >
+              <span
+                className="booking-dot h-2 w-2 rounded-full bg-[var(--booking-dot)]"
+                style={{ animationDelay: "0ms" }}
+              />
+              <span
+                className="booking-dot h-2 w-2 rounded-full bg-[var(--booking-dot)]"
+                style={{ animationDelay: "180ms" }}
+              />
+              <span
+                className="booking-dot h-2 w-2 rounded-full bg-[var(--booking-dot)]"
+                style={{ animationDelay: "360ms" }}
+              />
+            </div>
           </div>
         ) : null}
 
         <div ref={threadEndRef} />
       </main>
 
-      {/* Plain Booking.com composer: text + optional photo only */}
-      <footer className="sticky bottom-0 border-t border-divider bg-bg pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+      {/* Booking.com pill composer */}
+      <footer className="sticky bottom-0 bg-bg pb-[max(1rem,env(safe-area-inset-bottom))] pt-2">
         <form
           onSubmit={handleSend}
-          className="mx-auto flex w-full max-w-2xl flex-col gap-2 px-4 pt-3"
+          className="mx-auto flex w-full max-w-xl flex-col gap-2 px-4"
         >
           {errorText ? (
-            <p className="text-xs leading-4 text-[var(--status-urgent-fg)]">
+            <p className="px-2 text-xs leading-4 text-[var(--status-urgent-fg)]">
               {errorText}
             </p>
           ) : null}
 
           {pendingPhoto ? (
-            <div className="flex items-center justify-between gap-3 rounded-[var(--radius-lg)] border border-divider bg-bg-raised px-3 py-2">
+            <div className="flex items-center justify-between gap-3 rounded-[16px] bg-[var(--booking-bubble-in)] px-3 py-2">
               <div className="flex min-w-0 items-center gap-2.5">
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
                   src={pendingPhoto.dataUrl}
                   alt={pendingPhoto.name}
-                  className="h-9 w-9 rounded-[var(--radius-md)] object-cover"
+                  className="h-9 w-9 rounded-[10px] object-cover"
                 />
-                <span className="truncate text-xs leading-4 text-fg">
+                <span className="truncate text-xs leading-4 text-[var(--booking-text)]">
                   {pendingPhoto.name}
                 </span>
               </div>
               <button
                 type="button"
                 onClick={() => setPendingPhoto(null)}
-                className="font-mono text-label-s uppercase text-fg-muted hover:text-fg cursor-pointer"
+                className="text-xs font-medium text-fg-subtle hover:text-fg cursor-pointer"
               >
-                REMOVE
+                Remove
               </button>
             </div>
           ) : null}
 
-          <div className="flex items-end gap-2">
+          <div className="flex items-center gap-2 rounded-full border border-[var(--booking-input-border)] bg-bg py-1.5 pl-2.5 pr-1.5 transition-colors focus-within:border-[var(--booking-accent)]">
             <input
               ref={fileInputRef}
               type="file"
@@ -542,26 +585,60 @@ export function BookingChatWorkspace({
               onClick={() => fileInputRef.current?.click()}
               disabled={sending}
               aria-label="Attach photo"
-              className="inline-flex h-11 shrink-0 items-center justify-center rounded-[var(--radius-lg)] border border-divider bg-bg px-3 font-mono text-label-s uppercase text-fg transition-colors hover:bg-bg-tint disabled:opacity-50 cursor-pointer"
+              title="Attach photo"
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[var(--booking-placeholder)] transition-colors hover:bg-[var(--booking-bubble-in)] hover:text-[var(--booking-text)] disabled:opacity-40 cursor-pointer"
             >
-              PHOTO
+              <svg
+                width="19"
+                height="19"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="3" y="5" width="18" height="14" rx="2" />
+                <circle cx="8.5" cy="10.5" r="1.5" />
+                <path d="M21 15l-5-5L5 21" />
+              </svg>
             </button>
 
             <input
               type="text"
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder="Write a message on Booking.com..."
+              placeholder="Ask anything..."
               disabled={sending}
-              className="h-11 min-w-0 flex-1 rounded-[var(--radius-lg)] border border-divider bg-bg px-3.5 text-sm leading-5 text-fg placeholder:text-fg-muted focus:border-[var(--divider-strong)] focus:outline-none"
+              className="h-9 min-w-0 flex-1 bg-transparent text-[15px] leading-5 text-[var(--booking-text)] placeholder:text-[var(--booking-placeholder)] focus:outline-none"
             />
 
             <button
               type="submit"
-              disabled={sending || (!input.trim() && !pendingPhoto)}
-              className="inline-flex h-11 shrink-0 items-center justify-center rounded-[var(--radius-lg)] bg-inverse px-4 font-mono text-label-m uppercase text-fg-inverse transition-colors hover:bg-[var(--color-dark-80)] disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+              disabled={!canSend}
+              aria-label="Send message"
+              className={[
+                "inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors",
+                canSend
+                  ? "bg-[var(--booking-accent)] text-[var(--booking-header-fg)] hover:bg-[var(--booking-header-bg)] cursor-pointer"
+                  : "bg-[var(--booking-send-idle-bg)] text-[var(--booking-send-idle-fg)] cursor-not-allowed",
+              ].join(" ")}
             >
-              SEND
+              <svg
+                width="18"
+                height="18"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M12 19V5" />
+                <path d="M5 12l7-7 7 7" />
+              </svg>
             </button>
           </div>
         </form>
@@ -578,25 +655,25 @@ export function BookingChatWorkspace({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="flex max-w-2xl flex-col gap-3 rounded-card border border-divider bg-bg-raised p-4"
+            className="flex max-w-2xl flex-col gap-3 rounded-[18px] border border-divider bg-bg p-4"
           >
             <div className="flex items-center justify-between gap-3">
-              <span className="font-mono text-label-s uppercase text-fg-muted">
-                STATUS IMAGE
+              <span className="text-xs font-medium text-fg-subtle">
+                Status image
               </span>
               <button
                 type="button"
                 onClick={() => setLightboxUrl(null)}
-                className="font-mono text-label-s uppercase text-fg hover:text-fg-subtle cursor-pointer"
+                className="text-xs font-medium text-[var(--booking-accent)] hover:underline cursor-pointer"
               >
-                CLOSE
+                Close
               </button>
             </div>
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
               src={lightboxUrl}
               alt="Full size status image"
-              className="max-h-[75vh] w-auto rounded-[var(--radius-lg)] border border-divider bg-bg"
+              className="max-h-[75vh] w-auto rounded-[12px] border border-divider bg-bg"
             />
           </div>
         </div>
