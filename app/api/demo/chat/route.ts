@@ -31,6 +31,11 @@ import {
   resolveGeminiModel,
 } from "@/lib/gemini-model";
 import {
+  loadUnitAccessCredentials,
+  type AccessCredentialItem,
+} from "@/lib/guest-credentials";
+import { checkRateLimit, rateLimitResponse } from "@/lib/rate-limit";
+import {
   getLiveCase,
   liveSessionUnitId,
   recordLiveSafetyCheck,
@@ -687,9 +692,9 @@ function runGroundedFallback(
  *   building management) in the reply or a source → plain handover.
  */
 function guardReply(
-  result: { reply: string; sources: string[]; handover: boolean },
+  result: GuardedReply,
   language: WizardLanguage
-): { reply: string; sources: string[]; handover: boolean } {
+): GuardedReply {
   const checked = [result.reply, ...result.sources];
   if (checked.some((text) => containsAccessSecret(text))) {
     return safeAccessHandover(language);
@@ -839,7 +844,12 @@ function scopeSourcesToUnit(sources: string[], unit: ResolvedUnit): string[] {
   });
 }
 
-type GuardedReply = { reply: string; sources: string[]; handover: boolean };
+type GuardedReply = {
+  reply: string;
+  sources: string[];
+  handover: boolean;
+  credentials?: AccessCredentialItem[];
+};
 
 /** The photo to keep in the live store, or undefined when it is too large. */
 function storableImage(hasImage: boolean, imageDataUrl: string | undefined): string | undefined {
@@ -956,8 +966,60 @@ function directGuestReply(
       handover: false,
     };
   }
-  if (isAccessCodeRequestOnly(message)) {
-    return accessCodeRequestReply(language);
+  // Verified guest credential requests: always answered directly for the
+  // selected property, independent of the case, rendered as custom elements.
+  const lower = message.toLowerCase();
+  const unitCreds = loadUnitAccessCredentials(unit);
+  const asksWifiPassword =
+    /(wifi|wi-fi|wlan|internet|router)/i.test(lower) &&
+    /(password|passwort|kennwort|login|zugangsdaten|credentials|\bcode\b|\bpin\b)/i.test(lower) &&
+    !/(down|slow|not working|does not work|doesn'?t work|no internet|kein internet|funktioniert nicht|geht nicht)/i.test(lower);
+  const asksDoorCode =
+    (isAccessCodeRequestOnly(message) ||
+      (/\b(code|pin|passcode|zugangscode|türcode|tuercode|lock code|door code|access code)\b/i.test(lower) &&
+        /(door|tür|tuer|gate|tor\b|hoftor|lock|schloss|entrance|eingang|building|haus|apartment|wohnung|check-?in)/i.test(lower))) &&
+    !/(locked out|ausgesperrt|can'?t get in|cannot get in|komme nicht rein|kommen nicht rein|won'?t open|doesn'?t open|does not open|geht nicht auf|broken|defekt|kaputt)/i.test(lower);
+
+  if (asksWifiPassword || asksDoorCode) {
+    const items: AccessCredentialItem[] = [];
+    const sources: string[] = [];
+    if (asksWifiPassword && unitCreds.wifi) {
+      items.push(unitCreds.wifi);
+      sources.push(`${unit.profile.name} unit data: wifiDetails`);
+    }
+    if (asksDoorCode && unitCreds.locks.length > 0) {
+      items.push(...unitCreds.locks);
+      sources.push(`${unit.profile.name} access info: smartLock`);
+    }
+    if (items.length > 0) {
+      const reply =
+        asksWifiPassword && asksDoorCode
+          ? de
+            ? `Hier sind das WLAN-Passwort und dein Zugangscode für ${unit.profile.name}.`
+            : `Here are the wifi password and your door code for ${unit.profile.name}.`
+          : asksWifiPassword
+            ? de
+              ? `Hier sind die WLAN-Zugangsdaten für ${unit.profile.name}.`
+              : `Here are the wifi details for ${unit.profile.name}.`
+            : de
+              ? `Hier ist dein Zugangscode für ${unit.profile.name}.`
+              : `Here is your door code for ${unit.profile.name}.`;
+      return {
+        reply,
+        sources,
+        handover: false,
+        credentials: items,
+      };
+    }
+    if (asksDoorCode && unitCreds.locks.length === 0) {
+      return {
+        reply: de
+          ? `Für ${unit.profile.name} ist kein Smart-Lock-Code hinterlegt. ${ARBIO_HANDOVER_DE}`
+          : `There is no smart lock code stored for ${unit.profile.name}. ${ARBIO_HANDOVER_EN}`,
+        sources: ["HOW_WE_WORK 6.1", SRC_AUTO_REPLY],
+        handover: true,
+      };
+    }
   }
   const equipment = answerEquipmentForUnit(message, language, unit);
   if (equipment) return equipment;
@@ -1017,6 +1079,15 @@ function activeCaseFollowUpReply(
 }
 
 export async function POST(request: Request) {
+  const rl = checkRateLimit(request, {
+    key: "demo-chat",
+    limit: 60,
+    windowMs: 60 * 1000,
+  });
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   try {
     const contentLength = Number(request.headers.get("content-length") ?? "0");
     if (Number.isFinite(contentLength) && contentLength > MAX_REQUEST_BODY_BYTES) {
@@ -1096,13 +1167,22 @@ export async function POST(request: Request) {
         imageDataUrl,
         result: guarded,
       });
+      const wizardCredentials =
+        wizardAnswer.wizardId === "wifi_internet" &&
+        wizardAnswer.optionId === "need_credentials"
+          ? (() => {
+              const wifi = loadUnitAccessCredentials(sampleUnit).wifi;
+              return wifi ? [wifi] : undefined;
+            })()
+          : undefined;
       return NextResponse.json({
         reply: guarded.reply,
         language: wizardAnswer.language,
         sources: guarded.sources,
         guestSources: toGuestSourceLabels(guarded.sources),
         ...safetyField(guarded.sources, trimmedMessage),
-        handover: guarded.handover,
+        handover: wizardCredentials ? false : guarded.handover,
+        credentials: wizardCredentials,
         dispatchApproved: recorded.dispatchApproved,
         liveCase: recorded.liveCase,
         wizard: guarded === scopedResult ? result.wizard : null,
@@ -1123,15 +1203,25 @@ export async function POST(request: Request) {
     const detectedLang = detectLanguage(fullMessage);
     /** guardReply plus the split-off code note (team takes over access, HOW_WE_WORK 6.1). */
     const guardTurn = (
-      result: { reply: string; sources: string[]; handover: boolean },
+      result: GuardedReply,
       language: WizardLanguage
-    ) => {
+    ): GuardedReply => {
       const guarded = guardReply(
         { ...result, sources: scopeSourcesToUnit(result.sources, sampleUnit) },
         language
       );
-      if (!codeSplit.applies || /\bcodes?\b/i.test(guarded.reply)) return guarded;
+      if (!codeSplit.applies) return guarded;
+      const locks = loadUnitAccessCredentials(sampleUnit).locks;
+      if (locks.length > 0) {
+        const merged = [...(guarded.credentials ?? []), ...locks];
+        return {
+          ...guarded,
+          credentials: merged,
+        };
+      }
+      if (/\bcodes?\b/i.test(guarded.reply)) return guarded;
       return {
+        ...guarded,
         reply: `${guarded.reply} ${accessCodeRequestNote(language)}`.trim(),
         sources: guarded.sources.includes("HOW_WE_WORK 6.1")
           ? guarded.sources
@@ -1239,6 +1329,7 @@ export async function POST(request: Request) {
           guestSources: toGuestSourceLabels(guarded.sources),
           ...safetyField(guarded.sources, trimmedMessage),
           handover: guarded.handover,
+          credentials: guarded.credentials,
           dispatchApproved: recorded.dispatchApproved,
           liveCase: recorded.liveCase,
           wizard: null,

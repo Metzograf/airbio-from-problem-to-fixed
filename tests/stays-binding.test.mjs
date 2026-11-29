@@ -56,14 +56,20 @@ test("Stays: every unit is listed with its current or next booking", () => {
   for (const s of list) assert.ok(s.photo === null || s.photo === `/units/${s.unitId}.jpg`);
 });
 
-test("Stays: the stay view never carries an access code or wifi password", () => {
-  const secrets = signals.loadGuestDraftSecrets();
+test("Stays: verified stay view provides structured wifi and lock credentials per unit", () => {
   for (const id of stays.listUnitIds()) {
     const stay = stays.loadStay(id);
     assert.ok(stay, id);
-    const text = JSON.stringify(stay);
-    assert.equal(signals.redactGuestDraftSecrets(text, secrets).redacted, 0, `${id} has no secret`);
+    assert.ok(stay.wifiCredential, `${id} has wifiCredential`);
+    assert.equal(stay.wifiCredential.kind, "wifi");
+    assert.equal(stay.wifiCredential.label, "WIFI PASSWORD");
+    assert.ok(stay.wifiCredential.value.length > 0);
+    assert.ok(Array.isArray(stay.lockCredentials), `${id} has lockCredentials array`);
   }
+  const loft31 = stays.loadStay("unt-a80ad179fd0b");
+  assert.equal(loft31.wifiCredential.value, "Dachboden-3376");
+  assert.equal(loft31.lockCredentials[0].kind, "lock");
+  assert.equal(loft31.lockCredentials[0].value, "446749");
   assert.equal(stays.loadStay("unt-000000000000"), null);
   assert.equal(stays.loadStay("../data/units"), null);
 });
