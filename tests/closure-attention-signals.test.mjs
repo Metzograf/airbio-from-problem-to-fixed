@@ -278,3 +278,21 @@ test("Citations: a knowledge entry may be cited with its label and id", async ()
   assert.equal(r.valid, true);
   assert.equal(r.normalized, "HOW_WE_WORK 11.4; Lindenhof: heating and hot water");
 });
+
+test("Guest card: relief done is not fixed; the guest confirms once the repair is done", async () => {
+  const playbooks = await load("lib/playbooks.ts");
+  const bp = playbooks.createPatternBlueprint("S01", "", "", "Anna", "Lindenhof Loft 31");
+  let tickets = bp.initialTickets.map((t) => ({ ...t, status: "in_progress" }));
+  let progress = { ...bp.initialProgress, reportedTime: "08:00", lastUpdatedAt: "08:00" };
+  for (const t of tickets.filter((x) => x.track === "bridge" && !playbooks.isInternalTicket(x))) {
+    tickets = tickets.map((x) => (x.id === t.id ? { ...x, status: "done" } : x));
+    progress = playbooks.syncGuestProgressFromTicketUpdate({ ...t, status: "done" }, tickets, progress, "10:00");
+  }
+  assert.equal(progress.awaitingGuestConfirmation, false, "bridge done, repair open");
+  for (const t of tickets.filter((x) => x.track === "repair" && !playbooks.isInternalTicket(x) && !x.isPlanB)) {
+    tickets = tickets.map((x) => (x.id === t.id ? { ...x, status: "done" } : x));
+    progress = playbooks.syncGuestProgressFromTicketUpdate({ ...t, status: "done" }, tickets, progress, "11:00");
+  }
+  assert.equal(progress.awaitingGuestConfirmation, true, "repair done");
+  assert.equal(progress.currentStep, 3);
+});

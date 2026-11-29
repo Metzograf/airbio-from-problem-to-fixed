@@ -2179,9 +2179,13 @@ export function syncGuestProgressFromTicketUpdate(
     lastUpdatedAt: timeShort,
   };
 
-  const allBridgeDone = allTickets
-    .filter((t) => t.track === "bridge" && !isInternalTicket(t))
-    .every((t) => t.status === "done");
+  // Same rule as lib/case-closure.ts fixTickets: the fix is the guest-visible
+  // repair work (bridge work only when a case has no repair track). Relief
+  // alone (a heater, a backup key) does not make the problem fixed.
+  const visible = allTickets.filter((t) => !isInternalTicket(t) && !t.isPlanB);
+  const repairWork = visible.filter((t) => t.track === "repair");
+  const fixWork = repairWork.length > 0 ? repairWork : visible.filter((t) => t.track === "bridge");
+  const allBridgeDone = fixWork.length > 0 && fixWork.every((t) => t.status === "done");
 
   if (updatedTicket.status === "done") {
     next.currentStep = Math.max(next.currentStep, allBridgeDone ? 3 : 2);
