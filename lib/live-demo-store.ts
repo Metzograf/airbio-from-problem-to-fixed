@@ -99,6 +99,8 @@ export interface LiveChatMessage {
   timestamp: string;
   handover?: boolean;
   sources?: string[];
+  /** Person who wrote a team message. Unset for guest and AI messages. */
+  author?: string;
 }
 
 export interface LivePendingGuestDraft {
@@ -567,7 +569,7 @@ export interface GuestSafeLiveCase {
   dispatchApproved: boolean;
   resolved: boolean;
   progress: GuestProgressState | null;
-  approvedTeamMessages: Array<{ id: string; text: string; timestamp: string }>;
+  approvedTeamMessages: Array<{ id: string; text: string; timestamp: string; author?: string }>;
   /** Machine timestamp only, so the guest's own reset can send `ifUpdatedAt`. */
   updatedAt: string;
 }
@@ -636,6 +638,7 @@ export function toGuestSafeLiveCase(liveCase: LiveCaseState | null): GuestSafeLi
       id: m.id,
       text: m.text,
       timestamp: m.timestamp,
+      author: m.author,
     })),
     updatedAt: liveCase.updatedAt,
   };
@@ -1375,6 +1378,7 @@ export function approveLiveGuestDraft(
     text: finalText,
     timestamp: time,
     sources: [],
+    author: guestCommunicationOnShift(time),
   };
 
   const prevWindow = existing.progress.helpOnTheWayTime;
@@ -1515,6 +1519,7 @@ export function confirmLiveGuestResolution(caseKey: string): LiveCaseState | nul
     role: "team",
     text: "Thank you for confirming. Enjoy the rest of your stay.",
     timestamp: time,
+    author: guestCommunicationOnShift(time),
   };
 
   return saveCase({
@@ -1616,6 +1621,7 @@ export function sendLiveTeamMessage(caseKey: string, rawText: string): LiveCaseS
     text,
     timestamp: time,
     sources: [],
+    author: guestCommunicationOnShift(time),
   };
 
   return saveCase({
