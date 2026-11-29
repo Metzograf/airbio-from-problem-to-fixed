@@ -1363,11 +1363,11 @@ export function CompanyCaseWorkspace({
 
         <div className="flex flex-col gap-1.5 border-t border-divider pt-4">
           <Link
-            href="/guest"
+            href="/stays"
             className="flex items-center justify-between rounded-[var(--radius-xl)] border border-divider bg-bg px-3 py-2 font-mono text-label-s uppercase text-fg hover:bg-bg-tint"
           >
             <span>LIVE GUEST</span>
-            <span>/GUEST</span>
+            <span>/STAYS</span>
           </Link>
           <Link
             href="/company"

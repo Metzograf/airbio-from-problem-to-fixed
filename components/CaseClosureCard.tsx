@@ -16,7 +16,7 @@ export function CaseClosureCard({
   return (
     <section
       aria-label="Case closure"
-      className="flex flex-col gap-3 rounded-[var(--radius-card)] border border-[var(--divider-subtle)] bg-bg-default p-4"
+      className="flex flex-col gap-3 rounded-[var(--radius-card)] border border-[var(--divider-subtle)] bg-bg p-4"
     >
       {attention.length > 0 ? (
         <div className="flex flex-col gap-2">

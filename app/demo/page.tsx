@@ -16,7 +16,7 @@ interface DemoRedirectProps {
 /**
  * `/demo` was the single-session mobile chat. It now forwards to the
  * session-based guest chat. Old links keep working:
- * - `/demo` -> `/guest` (new live session)
+ * - `/demo` -> `/guest` (apartment list, then a live session from Support)
  * - `/demo?demo` or `?pre` or `?debug=true` -> live session with the scripted
  *   guest message panel
  * - `/demo?case=Sxx` -> live session with the panel preset to that case.

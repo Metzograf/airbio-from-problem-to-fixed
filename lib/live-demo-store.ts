@@ -183,6 +183,11 @@ const GLOBAL_KEY = "__arbioLiveMultiCaseStore__";
 interface StoreContainer {
   cases: Map<string, LiveCaseState>;
   counter: number;
+  /**
+   * Unit a guest session was started for (apartment list -> stay view ->
+   * Support). Set once, before the first message; never changed afterwards.
+   */
+  sessionUnits?: Map<string, string>;
 }
 
 // ---------------------------------------------------------------------------
@@ -647,6 +652,32 @@ export function toGuestSafeLiveCase(liveCase: LiveCaseState | null): GuestSafeLi
 // ---------------------------------------------------------------------------
 
 /** Unconditional reset: one session, or every session when no id is given. */
+function sessionUnitMap(): Map<string, string> {
+  const container = getStoreContainer();
+  if (!container.sessionUnits) container.sessionUnits = new Map();
+  return container.sessionUnits;
+}
+
+/**
+ * Binds a guest session to the unit it was started for. A session that is
+ * already bound, or already has a case, keeps its unit: the binding is made
+ * once when the guest opens Support from the stay view.
+ */
+export function bindLiveSessionUnit(sessionId: string, unitId: string): string {
+  const map = sessionUnitMap();
+  const existingCase = getStoreContainer().cases.get(sessionId);
+  const current = existingCase?.unitId ?? map.get(sessionId);
+  if (current) return current;
+  map.set(sessionId, unitId);
+  return unitId;
+}
+
+/** Unit of a guest session: its case, else the binding, else null. */
+export function liveSessionUnitId(sessionId: string): string | null {
+  const existingCase = getStoreContainer().cases.get(sessionId);
+  return existingCase?.unitId ?? sessionUnitMap().get(sessionId) ?? null;
+}
+
 export function resetLiveCases(sessionId?: string): void {
   const container = getStoreContainer();
   if (sessionId) {
@@ -854,7 +885,7 @@ export function recordDemoChatTurn(params: {
   // route passes, never from the guest's message text: a guest writing
   // "Studio 11" must not switch the case to another flat.
   const resolvedHierarchy = resolveUnitByHint({
-    unitId: existing?.unitId,
+    unitId: existing?.unitId ?? (params.sessionId ? sessionUnitMap().get(params.sessionId) : undefined),
     unitName: existing?.unitName || params.unitName || DEFAULT_LIVE_UNIT_NAME,
   });
   const resolvedUnitName = resolvedHierarchy.unit.profile.name;

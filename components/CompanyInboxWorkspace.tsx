@@ -2088,13 +2088,13 @@ export function CompanyInboxWorkspace({
             href={
               activeCase
                 ? `/guest/${encodeURIComponent(activeCase.sessionId)}`
-                : "/guest"
+                : "/stays"
             }
             className="flex items-center justify-between rounded-[var(--radius-lg)] border border-divider bg-bg px-3 py-2 font-mono text-label-s uppercase text-fg-subtle hover:bg-bg-tint hover:text-fg"
           >
             <span>GUEST CHAT</span>
             <span className="truncate max-w-[110px]">
-              {activeCase ? activeCase.sessionId : "/GUEST"}
+              {activeCase ? activeCase.sessionId : "/STAYS"}
             </span>
           </Link>
         </div>
@@ -2175,9 +2175,9 @@ export function CompanyInboxWorkspace({
                 land in New Cases sorted by priority.
               </p>
               <div className="flex items-center gap-2 pt-2">
-                <Link href="/guest">
+                <Link href="/stays">
                   <Button variant="highlight" size="sm">
-                    Open /guest
+                    Open apartments
                   </Button>
                 </Link>
                 <Link href="/guest?debug=true">

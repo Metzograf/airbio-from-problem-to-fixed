@@ -619,6 +619,31 @@ export function getWizardOptionLabel(
   return option ? t(option.label, language) : null;
 }
 
+/** The unit the step-by-step guides were written for (Lindenhof Loft 31). */
+export const WIZARD_UNIT_ID = "unt-a80ad179fd0b";
+
+/**
+ * Heating, door, wifi and stay-request guides quote Loft 31 and Lindenhof
+ * facts (boiler reset, courtyard gate, router place, street parking). Only the
+ * safety triage is generic (HOW_WE_WORK 11), so another unit gets only that.
+ */
+export function wizardAllowedForUnit(wizardId: string, unitId: string): boolean {
+  return unitId === WIZARD_UNIT_ID || wizardId === "building_emergency";
+}
+
+/** Handover reply used instead of a guide that does not fit the unit. */
+export function wizardHandoverResult(lang: WizardLanguage): {
+  reply: string;
+  sources: string[];
+  handover: boolean;
+} {
+  return {
+    reply: lang === "de" ? WIZARD_HANDOVER_DE : WIZARD_HANDOVER_EN,
+    sources: [SRC_AUTO_REPLY],
+    handover: true,
+  };
+}
+
 export function matchWizardForMessage(
   message: string,
   language?: WizardLanguage

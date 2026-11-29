@@ -12,7 +12,9 @@ Two modes: **predefined** (one of the 14 situations from `data/`, no API key nee
 |---|---|
 | `/guest?case=S01` | Predefined guest chat simulator for any of the 14 situations. Auto-reply (`/api/auto-reply`), handover, operational event replay, Guest Roadmap. |
 | `/company?case=S01` (or `?pre=1`) | Predefined team inbox for that case: tickets per team, owners and due times, the Gemini case interpretation with sources, and a guest draft that is only sent after an agent approves it. |
-| `/guest` | Starts a new live session and redirects to `/guest/<sessionId>`. |
+| `/stays` | Apartment list: the 10 apartments from `data/` with photo, the current or next booking and its status (staying now, arrives today, leaves today, upcoming). |
+| `/stays/<unitId>` | Stay view as the guest who has the apartment booked on the snapshot day: booking, apartment, how to get in, wifi network, equipment, check-out and emergency info. No access code or wifi password. **Support** starts a live chat bound to this apartment. |
+| `/guest` | Opens the apartment list. `/guest?unit=<unitId>` starts a new live session bound to that apartment and redirects to `/guest/<sessionId>`. |
 | `/guest/<sessionId>` | Mobile guest chat for one live session: voice input (Gradium STT, live stream with one-shot fallback), photo upload, guided self-help steps and the guest status card. The chat is unverified, so it never shares access codes or wifi passwords and hands those requests to the team. |
 | `/company` | Live inbox for all sessions (polling `/api/live-cases`), behind operator access. |
 | `/company/<sessionId>` | The same live inbox, opened on one session. |
@@ -134,7 +136,9 @@ Flash models run with thinking off (`lib/gemini-model.ts`); with thinking on, 3.
 - Learned memory is a local JSON file (see above), not a shared database.
 - Only S01, S04 and S09 have event timelines; events are replayed by clicking. An event that answers a scripted guest message waits until that message was sent (predefined mode), and an event that depends on an earlier one waits for it (both modes). The data has no "technician came" step, so the conditional 16:45 event is gated on the 11:40 offer only.
 - Event drafts carry the scenario's clock times; a time that is already past on the case clock is removed from guest drafts and shown as "CONFIRMING TIME".
-- Live sessions use the Loft 31 unit data.
+- A live session is bound to the apartment it was started for (Support on a stay view) and to that apartment's current or next reservation. The binding is made once, server-side; the client cannot switch it. Sessions without a binding (old links, `?debug=true`) use Lindenhof Loft 31.
+- The step-by-step guides in the live chat (boiler reset, doors, wifi, stay requests) are written for Loft 31 and only run there. Other apartments get the safety triage guide; everything else is answered from their own unit data and knowledge entries (Gemini, or the rule-based fallback), or handed to the team.
+- Apartment photos in `public/units/` are illustrations generated from each listing description, not photos from `data/`.
 - A guest message with a code question next to another concern is split by sentence: the other concern is answered, and the reply adds one sentence that codes are not shared in chat (live chat only; the predefined auto-reply hands such messages over).
 - Operator access is a single shared token, not per-user accounts.
 
