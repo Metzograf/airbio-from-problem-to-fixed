@@ -95,6 +95,7 @@ const MAX_TOTAL_IMAGE_CHARS = 24 * 1024 * 1024;
 const CASE_ID_RE = /^CASE-\d+$/i;
 
 export type CaseSeverity = "urgent" | "high" | "medium" | "low" | "unclear";
+export type IntakeChannel = "arbio_guest" | "bookingcom";
 
 export interface LiveSafetyCheck {
   at: string;
@@ -164,6 +165,8 @@ export interface LiveCaseState {
   partySizeLabel: string;
   nightlyRateEur?: number;
   channelName: string;
+  /** Where the guest actually messaged from: Arbio /guest or Booking.com (/booking). */
+  intakeChannel?: IntakeChannel;
   patternId: ProblemPatternId;
   patternLabel: string;
   severity: CaseSeverity;
@@ -219,6 +222,11 @@ interface StoreContainer {
    * Support). Set once, before the first message; never changed afterwards.
    */
   sessionUnits?: Map<string, string>;
+  /**
+   * Intake surface where the guest opened chat (/guest vs /booking). Set once
+   * per session so /company can show where the inquiry came from.
+   */
+  sessionChannels?: Map<string, IntakeChannel>;
 }
 
 // ---------------------------------------------------------------------------
@@ -710,6 +718,34 @@ export function liveSessionUnitId(sessionId: string): string | null {
   return existingCase?.unitId ?? sessionUnitMap().get(sessionId) ?? null;
 }
 
+function sessionChannelMap(): Map<string, IntakeChannel> {
+  const container = getStoreContainer();
+  if (!container.sessionChannels) container.sessionChannels = new Map();
+  return container.sessionChannels;
+}
+
+/**
+ * Binds a guest session to the intake surface it was started from
+ * (`arbio_guest` for /guest, `bookingcom` for /booking). Set once per session.
+ */
+export function bindLiveSessionChannel(
+  sessionId: string,
+  channel: IntakeChannel
+): IntakeChannel {
+  const map = sessionChannelMap();
+  const existingCase = getStoreContainer().cases.get(sessionId);
+  const current = existingCase?.intakeChannel ?? map.get(sessionId);
+  if (current) return current;
+  map.set(sessionId, channel);
+  return channel;
+}
+
+/** Intake channel of a guest session: its case, else the binding, else null. */
+export function liveSessionChannel(sessionId: string): IntakeChannel | null {
+  const existingCase = getStoreContainer().cases.get(sessionId);
+  return existingCase?.intakeChannel ?? sessionChannelMap().get(sessionId) ?? null;
+}
+
 /** Keeps the safety check of the latest guest message on the case (team view only). */
 export function recordLiveSafetyCheck(sessionId: string, check: Omit<LiveSafetyCheck, "at">): void {
   const existing = getStoreContainer().cases.get(sessionId);
@@ -920,6 +956,7 @@ export function prepareBaseTicketsForCase(
 export function recordDemoChatTurn(params: {
   sessionId?: string;
   unitName?: string;
+  intakeChannel?: IntakeChannel;
   userText: string;
   hasImage?: boolean;
   imageDataUrl?: string;
@@ -986,6 +1023,11 @@ export function recordDemoChatTurn(params: {
     (activeRsv ? formatReservationPartySize(activeRsv) : "Active stay");
   const nightlyRateEur = existing?.nightlyRateEur ?? activeRsv?.pricing.nightlyRate;
   const channelName = existing?.channelName ?? activeRsv?.channelName ?? "direct";
+  const intakeChannel: IntakeChannel =
+    existing?.intakeChannel ??
+    params.intakeChannel ??
+    sessionChannelMap().get(sid) ??
+    "arbio_guest";
 
   const blueprint = blueprintFor(
     {
@@ -1069,6 +1111,7 @@ export function recordDemoChatTurn(params: {
     partySizeLabel,
     nightlyRateEur,
     channelName,
+    intakeChannel,
     patternId,
     patternLabel,
     // Severity never drops within a session.

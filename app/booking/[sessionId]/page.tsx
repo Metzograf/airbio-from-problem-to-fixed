@@ -6,7 +6,11 @@ import {
   loadActiveReservationForUnit,
   loadUnitWithInheritance,
 } from "@/lib/data";
-import { bindLiveSessionUnit, liveSessionUnitId } from "@/lib/live-demo-store";
+import {
+  bindLiveSessionChannel,
+  bindLiveSessionUnit,
+  liveSessionUnitId,
+} from "@/lib/live-demo-store";
 import { isKnownUnitId } from "@/lib/stays";
 import { BookingChatWorkspace } from "@/components/booking/BookingChatWorkspace";
 
@@ -28,6 +32,7 @@ export default async function BookingSessionPage({
     redirect("/booking");
   }
 
+  bindLiveSessionChannel(sessionId, "bookingcom");
   const requestedUnit = query.unit?.trim() ?? "";
   if (isKnownUnitId(requestedUnit)) {
     bindLiveSessionUnit(sessionId, requestedUnit);

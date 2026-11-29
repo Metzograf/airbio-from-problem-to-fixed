@@ -40,27 +40,18 @@ import {
   TrackLabel,
   type StatusTone,
 } from "@/components/ui";
-
-type RoleView =
-  | "Guest Communication"
-  | "Property Management"
-  | "Central Ops"
-  | "Guest Experience"
-  | "All Roles";
-
-// Subtitles follow data/people.json. Guest Experience works Mon–Fri only, so
-// it is marked as such rather than shown as reachable on the weekend.
-const ROLES: Array<{ id: RoleView; initials: string; subtitle: string }> = [
-  {
-    id: "Guest Communication",
-    initials: "GC",
-    subtitle: "Lena Hartmann 07–15 · Tomás Ribeiro 15–23",
-  },
-  { id: "Property Management", initials: "PM", subtitle: "Sophie Wendt" },
-  { id: "Central Ops", initials: "CO", subtitle: "Felix Brandt" },
-  { id: "Guest Experience", initials: "GE", subtitle: "Priya Menon · Mon–Fri" },
-  { id: "All Roles", initials: "OP", subtitle: "Full operations" },
-];
+import { FullTicketModal } from "@/components/FullTicketModal";
+import {
+  ALL_TEAMS,
+  ROLES,
+  categorizeCasesForRole,
+  departmentHasTask,
+  formatBookingChannel,
+  formatIntakeSource,
+  isSpecialistRole,
+  topPriorityCaseForRole,
+  type RoleView,
+} from "@/lib/role-views";
 
 const SEVERITY_RANK: Record<CaseSeverity, number> = {
   urgent: 0,
@@ -139,44 +130,8 @@ function s01PresetsFor(team: ArbioTeam, appliedEventIds: string[]): string[] {
     .map((p) => p.text);
 }
 
-/** Unknown or missing severity sorts with "unclear", never above a known one. */
-function severityRank(severity: CaseSeverity | undefined): number {
-  return severity && severity in SEVERITY_RANK
-    ? SEVERITY_RANK[severity]
-    : SEVERITY_RANK.unclear;
-}
-
 function safeSeverity(severity: CaseSeverity | undefined): CaseSeverity {
   return severity && severity in SEVERITY_RANK ? severity : "unclear";
-}
-
-/**
- * Severity first (urgent, high, medium, low, unclear), then first come,
- * first served inside the same severity: the guest who has waited longest
- * is on top, so an older case is never pushed down by newer ones.
- */
-function sortByPriorityThenFCFS(list: LiveCaseState[]): LiveCaseState[] {
-  return [...list].sort((a, b) => {
-    const rankDiff = severityRank(a.severity) - severityRank(b.severity);
-    if (rankDiff !== 0) return rankDiff;
-    return a.createdAt - b.createdAt;
-  });
-}
-
-function categorizeCases(list: LiveCaseState[]) {
-  const aiHandled = sortByPriorityThenFCFS(
-    list.filter((c) => !c.handover && !c.planActivated && !c.resolved)
-  );
-  const newCases = sortByPriorityThenFCFS(
-    list.filter(
-      (c) => (c.handover || c.planActivated) && !c.dispatchApproved && !c.resolved
-    )
-  );
-  const inProgress = sortByPriorityThenFCFS(
-    list.filter((c) => c.dispatchApproved && !c.resolved)
-  );
-  const resolved = sortByPriorityThenFCFS(list.filter((c) => c.resolved));
-  return { newCases, inProgress, aiHandled, resolved };
 }
 
 /**
@@ -300,14 +255,6 @@ function berlinTimeOf(ms: number): string {
   } catch {
     return "";
   }
-}
-
-/** The case an operator would pick first: top of New, then In Progress, ... */
-function topPriorityCase(list: LiveCaseState[]): LiveCaseState | null {
-  const c = categorizeCases(list);
-  return (
-    c.newCases[0] ?? c.inProgress[0] ?? c.aiHandled[0] ?? c.resolved[0] ?? null
-  );
 }
 
 /**
@@ -513,6 +460,9 @@ function CollapsibleCategory({
                     <p className="mt-0.5 truncate text-xs text-fg-subtle">
                       {item.guestName} · {latestGuestMsg}
                     </p>
+                    <span className="mt-1 block font-mono text-[10px] uppercase text-fg-muted">
+                      {formatIntakeSource(item.intakeChannel).badge}
+                    </span>
                   </div>
                 </button>
               );
@@ -546,18 +496,12 @@ function shiftOwnerFor(team: ArbioTeam, city: string | undefined): string {
   return ownerForTeamAt(team, city ?? null, berlinHHMM()).owner;
 }
 
-const ALL_TEAMS: ArbioTeam[] = [
-  "Guest Communication",
-  "Property Management",
-  "Central Ops",
-  "Guest Experience",
-];
-
 function CollapsibleSubTicket({
   ticket,
   cityName,
   dispatchApproved,
   presets,
+  defaultExpanded = false,
   onSetStatus,
   onSubmitReply,
   onEditTicket,
@@ -568,6 +512,7 @@ function CollapsibleSubTicket({
   cityName?: string;
   dispatchApproved: boolean;
   presets: string[];
+  defaultExpanded?: boolean;
   onSetStatus: (status: TicketStatus) => void;
   onSubmitReply: (replyText: string) => void;
   onEditTicket: (patch: {
@@ -580,7 +525,7 @@ function CollapsibleSubTicket({
   }) => void;
   onDeleteTicket: () => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(defaultExpanded);
   const [editing, setEditing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [editTitle, setEditTitle] = useState(ticket.title);
@@ -1040,7 +985,10 @@ export function CompanyInboxWorkspace({
     initialSessionId ?? null
   );
   const [roleView, setRoleView] = useState<RoleView>("Guest Communication");
+  const roleViewRef = useRef<RoleView>("Guest Communication");
+  roleViewRef.current = roleView;
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [fullTicketOpen, setFullTicketOpen] = useState(false);
 
   // Restore saved role & persisted chat collapse preferences from localStorage on reload.
   // Chat history starts collapsed by default so the main case plan has full width.
@@ -1102,7 +1050,9 @@ export function CompanyInboxWorkspace({
 
   const handleRoleChange = (nextRole: RoleView) => {
     setRoleView(nextRole);
+    roleViewRef.current = nextRole;
     setAccountMenuOpen(false);
+    setFullTicketOpen(false);
     if (rolePopoverRef.current?.matches(":popover-open")) {
       rolePopoverRef.current.hidePopover();
     }
@@ -1110,6 +1060,31 @@ export function CompanyInboxWorkspace({
       window.localStorage.setItem("arbio:company:role", nextRole);
     } catch {
       // ignore storage errors
+    }
+
+    // If the currently open case has no task for the newly selected department,
+    // switch to that department's top order or clear selection so the sidebar
+    // and main view always stay in sync.
+    const current = selectedSessionIdRef.current
+      ? allCases.find(
+          (c) =>
+            c.sessionId === selectedSessionIdRef.current ||
+            c.id === selectedSessionIdRef.current
+        )
+      : null;
+    if (current && !departmentHasTask(current, nextRole)) {
+      const next = topPriorityCaseForRole(allCases, nextRole);
+      if (next) {
+        selectedSessionIdRef.current = next.sessionId;
+        setSelectedSessionId(next.sessionId);
+        router.replace(`/company/${encodeURIComponent(next.sessionId)}`, {
+          scroll: false,
+        });
+      } else {
+        selectedSessionIdRef.current = null;
+        setSelectedSessionId(null);
+        router.replace("/company", { scroll: false });
+      }
     }
   };
 
@@ -1340,7 +1315,7 @@ export function CompanyInboxWorkspace({
         !readResetMarker()
       ) {
         autoSelectAllowedRef.current = false;
-        const top = topPriorityCase(list);
+        const top = topPriorityCaseForRole(list, roleViewRef.current);
         if (top) {
           selectedSessionIdRef.current = top.sessionId;
           setSelectedSessionId(top.sessionId);
@@ -1507,23 +1482,30 @@ export function CompanyInboxWorkspace({
     });
   }, [allCases, searchQuery]);
 
-  // Categorize & sort: severity (urgent first), then first come, first served
+  // Categorize & sort by role: specialist departments only see cases where
+  // they actually have a dispatched/resolved task.
   const categorized = useMemo(
-    () => categorizeCases(filteredCases),
-    [filteredCases]
+    () => categorizeCasesForRole(filteredCases, roleView),
+    [filteredCases, roleView]
   );
 
-  // Only the case the operator selected. No fallback to another case: if the
-  // selected session was reset or cleared, the inbox shows the list and an
-  // empty state instead of a case of another guest.
-  const activeCase =
+  const isSpecialist = isSpecialistRole(roleView);
+
+  // Only the case the operator selected, and only if it belongs to the active
+  // department's queue. No fallback to another case: if the selected session
+  // was reset or cleared, the inbox shows the list and an empty state.
+  const rawActiveCase =
     (selectedSessionId
       ? allCases.find(
           (c) => c.sessionId === selectedSessionId || c.id === selectedSessionId
         )
       : undefined) ?? null;
+  const activeCase =
+    rawActiveCase && departmentHasTask(rawActiveCase, roleView)
+      ? rawActiveCase
+      : null;
   const selectedCaseMissing =
-    casesLoaded && Boolean(selectedSessionId) && !activeCase;
+    casesLoaded && Boolean(selectedSessionId) && !rawActiveCase;
 
   const availableEvents: CaseEventOption[] =
     activeCase && eventsForCase?.sessionId === activeCase.sessionId
@@ -1967,42 +1949,65 @@ export function CompanyInboxWorkspace({
             />
           </div>
 
-          {/* Collapsible Categories: AI Handled quietly on top, Inbox as primary queue */}
+          {/* Collapsible Categories: specialist departments see only their orders */}
           <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto pr-0.5">
-            <div className="border-b border-divider pb-2">
-              <CollapsibleCategory
-                label="AI Handled"
-                items={categorized.aiHandled}
-                selectedId={activeCase?.sessionId ?? null}
-                defaultOpen={false}
-                onSelect={handleSelectCase}
-              />
-            </div>
+            {isSpecialist ? (
+              <>
+                <CollapsibleCategory
+                  label="Open orders"
+                  items={categorized.assigned}
+                  selectedId={activeCase?.sessionId ?? null}
+                  defaultOpen
+                  highlightCount
+                  onSelect={handleSelectCase}
+                />
 
-            <CollapsibleCategory
-              label="Inbox"
-              items={categorized.newCases}
-              selectedId={activeCase?.sessionId ?? null}
-              defaultOpen
-              highlightCount
-              onSelect={handleSelectCase}
-            />
+                <CollapsibleCategory
+                  label="Completed"
+                  items={categorized.completed}
+                  selectedId={activeCase?.sessionId ?? null}
+                  defaultOpen={false}
+                  onSelect={handleSelectCase}
+                />
+              </>
+            ) : (
+              <>
+                <div className="border-b border-divider pb-2">
+                  <CollapsibleCategory
+                    label="AI Handled"
+                    items={categorized.aiHandled}
+                    selectedId={activeCase?.sessionId ?? null}
+                    defaultOpen={false}
+                    onSelect={handleSelectCase}
+                  />
+                </div>
 
-            <CollapsibleCategory
-              label="In Progress"
-              items={categorized.inProgress}
-              selectedId={activeCase?.sessionId ?? null}
-              defaultOpen
-              onSelect={handleSelectCase}
-            />
+                <CollapsibleCategory
+                  label="Inbox"
+                  items={categorized.newCases}
+                  selectedId={activeCase?.sessionId ?? null}
+                  defaultOpen
+                  highlightCount
+                  onSelect={handleSelectCase}
+                />
 
-            <CollapsibleCategory
-              label="Resolved"
-              items={categorized.resolved}
-              selectedId={activeCase?.sessionId ?? null}
-              defaultOpen={false}
-              onSelect={handleSelectCase}
-            />
+                <CollapsibleCategory
+                  label="In Progress"
+                  items={categorized.inProgress}
+                  selectedId={activeCase?.sessionId ?? null}
+                  defaultOpen
+                  onSelect={handleSelectCase}
+                />
+
+                <CollapsibleCategory
+                  label="Resolved"
+                  items={categorized.resolved}
+                  selectedId={activeCase?.sessionId ?? null}
+                  defaultOpen={false}
+                  onSelect={handleSelectCase}
+                />
+              </>
+            )}
           </div>
         </div>
 
@@ -2210,7 +2215,28 @@ export function CompanyInboxWorkspace({
               </button>
             </div>
           ) : null}
-          {allCases.length > 0 || selectedCaseMissing ? (
+          {isSpecialist &&
+          categorized.assigned.length === 0 &&
+          categorized.completed.length === 0 ? (
+            <Card
+              surface="secondary"
+              density="default"
+              className="flex max-w-lg flex-col items-center gap-3 py-12 text-center"
+            >
+              <span className="font-mono text-label-s uppercase text-fg-muted">
+                {activeRoleMeta.id} · {activeRoleMeta.focusLabel}
+              </span>
+              <h1 className="font-display text-h2 font-normal text-fg">
+                {activeRoleMeta.emptyTitle}
+              </h1>
+              <p className="text-sm leading-[21px] text-fg-subtle">
+                {activeRoleMeta.emptyBody}
+              </p>
+              <span className="font-mono text-label-s uppercase text-fg-muted pt-1">
+                {activeRoleMeta.subtitle}
+              </span>
+            </Card>
+          ) : allCases.length > 0 || selectedCaseMissing ? (
             <Card
               surface="secondary"
               density="default"
@@ -2222,12 +2248,12 @@ export function CompanyInboxWorkspace({
               <h1 className="font-display text-h2 font-normal text-fg">
                 {selectedCaseMissing
                   ? "This case is no longer in the inbox"
-                  : "Pick a case from the list"}
+                  : activeRoleMeta.emptyTitle}
               </h1>
               <p className="text-sm leading-[21px] text-fg-subtle">
                 {selectedCaseMissing
                   ? `Session ${selectedSessionId} was reset or cleared. No other case was opened in its place. Pick the next case from the list.`
-                  : "Cases are sorted by severity, urgent first. Within the same severity, the guest who has waited longest is on top."}
+                  : activeRoleMeta.emptyBody}
               </p>
             </Card>
           ) : (
@@ -2530,6 +2556,366 @@ export function CompanyInboxWorkspace({
             </div>
           )}
         </main>
+      ) : activeCase && isSpecialist ? (
+        /* SPECIALIST DEPARTMENT VIEW: MINIMAL, ROLE-TAILORED ORDER SURFACE */
+        <main className="min-w-0 flex-1 p-6 lg:px-10 lg:py-8 xl:h-full xl:overflow-y-auto">
+          <div
+            key={`${activeCase.id}-${roleView}`}
+            className="case-enter mx-auto flex w-full max-w-[760px] flex-col gap-6"
+          >
+            {feedback ? (
+              <div
+                role="status"
+                aria-live="polite"
+                className={[
+                  "flex items-center justify-between gap-2 rounded-[var(--radius-xl)] px-3.5 py-2 text-xs",
+                  feedback.tone === "warning"
+                    ? "bg-[var(--status-high-bg)] text-[var(--status-high-fg)]"
+                    : "border border-divider bg-bg-secondary text-fg",
+                ].join(" ")}
+              >
+                <span>{feedback.message}</span>
+                <button
+                  type="button"
+                  onClick={() => setFeedback(null)}
+                  className="font-mono text-label-s uppercase opacity-80 hover:opacity-100 cursor-pointer"
+                >
+                  DISMISS
+                </button>
+              </div>
+            ) : null}
+
+            {/* ROLE HEADER: CASE ID, ROLE FOCUS, SEVERITY, SOURCE, FULL TICKET MODAL */}
+            {(() => {
+              const intake = formatIntakeSource(activeCase.intakeChannel);
+              const bookingChannel = formatBookingChannel(activeCase.channelName);
+              const openCount = visibleTickets.filter(
+                (t) => t.status !== "done"
+              ).length;
+              return (
+                <header className="flex flex-col gap-3">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-mono text-label-s uppercase text-fg-muted">
+                        {activeCase.id} · {activeRoleMeta.focusLabel}
+                      </span>
+                      {isEmergencyCase(activeCase) ? (
+                        <Badge variant="status" status="urgent">
+                          EMERGENCY
+                        </Badge>
+                      ) : safeSeverity(activeCase.severity) === "urgent" ||
+                        safeSeverity(activeCase.severity) === "high" ? (
+                        <Badge
+                          variant="status"
+                          status={
+                            safeSeverity(activeCase.severity) as
+                              | "urgent"
+                              | "high"
+                          }
+                        >
+                          {safeSeverity(activeCase.severity)}
+                        </Badge>
+                      ) : null}
+                      <Badge variant="neutral">{intake.badge}</Badge>
+                      {openCount === 0 ? (
+                        <Badge variant="status" status="done">
+                          DONE
+                        </Badge>
+                      ) : null}
+                    </div>
+                    <Button
+                      variant="tertiary"
+                      size="sm"
+                      onClick={() => setFullTicketOpen(true)}
+                    >
+                      Full ticket
+                    </Button>
+                  </div>
+
+                  <h1 className="max-w-[42ch] font-display text-h1 font-normal tracking-[-0.015em] leading-[1.2] text-fg">
+                    {operatorProblemSentence(activeCase)}
+                  </h1>
+
+                  {/* MINIMAL ROLE-SPECIFIC CONTEXT STRIP */}
+                  {roleView === "Property Management" ? (
+                    <dl className="grid grid-cols-1 gap-x-6 gap-y-3 border-y border-divider py-3.5 sm:grid-cols-3">
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <dt className="font-mono text-label-s uppercase text-fg-muted">
+                          APARTMENT
+                        </dt>
+                        <dd className="truncate text-sm font-medium text-fg">
+                          {activeCase.unitName}
+                        </dd>
+                        <dd className="truncate text-xs text-fg-subtle">
+                          {activeCase.unitAddress || activeCase.cityName}
+                        </dd>
+                      </div>
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <dt className="font-mono text-label-s uppercase text-fg-muted">
+                          STAY & OCCUPANCY
+                        </dt>
+                        <dd className="truncate text-sm text-fg">
+                          {activeCase.stayDatesLabel}
+                        </dd>
+                        <dd className="truncate text-xs text-fg-subtle">
+                          {activeCase.partySizeLabel}
+                        </dd>
+                      </div>
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <dt className="font-mono text-label-s uppercase text-fg-muted">
+                          SOURCE
+                        </dt>
+                        <dd className="truncate text-sm text-fg">
+                          {intake.label}
+                        </dd>
+                        <dd className="truncate text-xs text-fg-subtle">
+                          Booked: {bookingChannel}
+                        </dd>
+                      </div>
+                    </dl>
+                  ) : roleView === "Central Ops" ? (
+                    <dl className="grid grid-cols-1 gap-x-6 gap-y-3 border-y border-divider py-3.5 sm:grid-cols-2 lg:grid-cols-4">
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <dt className="font-mono text-label-s uppercase text-fg-muted">
+                          APARTMENT
+                        </dt>
+                        <dd className="truncate text-sm font-medium text-fg">
+                          {activeCase.unitName}
+                        </dd>
+                        <dd className="truncate text-xs text-fg-subtle">
+                          {activeCase.cityName}
+                        </dd>
+                      </div>
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <dt className="font-mono text-label-s uppercase text-fg-muted">
+                          STAY DATES
+                        </dt>
+                        <dd className="truncate text-sm text-fg">
+                          {activeCase.stayDatesLabel}
+                        </dd>
+                      </div>
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <dt className="font-mono text-label-s uppercase text-fg-muted">
+                          PARTY SIZE
+                        </dt>
+                        <dd className="truncate text-sm text-fg">
+                          {activeCase.partySizeLabel}
+                        </dd>
+                      </div>
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <dt className="font-mono text-label-s uppercase text-fg-muted">
+                          BOOKING & SOURCE
+                        </dt>
+                        <dd className="truncate text-sm text-fg">
+                          {intake.label} · {bookingChannel}
+                        </dd>
+                        <dd className="truncate font-mono text-label-s text-fg-muted">
+                          {activeCase.reservationId}
+                        </dd>
+                      </div>
+                    </dl>
+                  ) : (
+                    /* Guest Experience: Compensation, Refunds & Escalation */
+                    <dl className="grid grid-cols-1 gap-x-6 gap-y-3 border-y border-divider py-3.5 sm:grid-cols-2 lg:grid-cols-4">
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <dt className="font-mono text-label-s uppercase text-fg-muted">
+                          GUEST
+                        </dt>
+                        <dd className="truncate text-sm font-medium text-fg">
+                          {activeCase.guestName}
+                        </dd>
+                        <dd className="truncate text-xs text-fg-subtle">
+                          {activeCase.partySizeLabel}
+                        </dd>
+                      </div>
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <dt className="font-mono text-label-s uppercase text-fg-muted">
+                          STAY & RATE
+                        </dt>
+                        <dd className="truncate text-sm text-fg">
+                          {activeCase.stayDatesLabel}
+                        </dd>
+                        <dd className="truncate font-mono text-label-s text-fg-muted">
+                          {activeCase.nightlyRateEur
+                            ? `EUR ${activeCase.nightlyRateEur} / NIGHT`
+                            : activeCase.reservationId}
+                        </dd>
+                      </div>
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <dt className="font-mono text-label-s uppercase text-fg-muted">
+                          APARTMENT
+                        </dt>
+                        <dd className="truncate text-sm text-fg">
+                          {activeCase.unitName}
+                        </dd>
+                        <dd className="truncate text-xs text-fg-subtle">
+                          {activeCase.cityName}
+                        </dd>
+                      </div>
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <dt className="font-mono text-label-s uppercase text-fg-muted">
+                          SOURCE
+                        </dt>
+                        <dd className="truncate text-sm text-fg">
+                          {intake.label}
+                        </dd>
+                        <dd className="truncate text-xs text-fg-subtle">
+                          Booked: {bookingChannel}
+                        </dd>
+                      </div>
+                    </dl>
+                  )}
+                </header>
+              );
+            })()}
+
+            {/* SAFETY ALERT (if present) */}
+            {activeCase.safetyChecks && activeCase.safetyChecks.length > 0
+              ? (() => {
+                  const check =
+                    activeCase.safetyChecks[activeCase.safetyChecks.length - 1];
+                  if (check.verdict === "clear") return null;
+                  const pct =
+                    check.probability === null
+                      ? null
+                      : Math.round(check.probability * 100);
+                  return (
+                    <div
+                      role="status"
+                      className="flex flex-col gap-1 rounded-[var(--radius-xl)] bg-[var(--status-urgent-bg)] px-4 py-3 text-[var(--status-urgent-fg)]"
+                    >
+                      <span className="font-mono text-label-s uppercase">
+                        {`SAFETY ALERT · ${check.verdict.toUpperCase()}${pct === null ? "" : ` · ${pct}%`}`}
+                      </span>
+                      <span className="text-xs leading-5">
+                        {check.summary ??
+                          (check.matches.length > 0
+                            ? `Matched: ${check.matches.slice(0, 4).join(", ")}`
+                            : "Potential safety risk detected.")}
+                      </span>
+                    </div>
+                  );
+                })()
+              : null}
+
+            {/* LEARNED MEMORY BANNER FOR PM & GE */}
+            {(roleView === "Property Management" ||
+              roleView === "Guest Experience") &&
+            activeCase.appliedLearnings &&
+            activeCase.appliedLearnings.length > 0 ? (
+              <div className="flex items-center justify-between gap-2 rounded-[var(--radius-xl)] border border-divider bg-bg-secondary px-3.5 py-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Badge variant="brand">MEMORY</Badge>
+                  <span className="truncate text-xs text-fg">
+                    {activeCase.appliedLearnings[0]}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMemoryDrawerOpen(true)}
+                  className="shrink-0 font-mono text-label-s uppercase text-fg-subtle underline hover:text-fg cursor-pointer"
+                >
+                  VIEW NOTES
+                </button>
+              </div>
+            ) : null}
+
+            {/* DEPARTMENT'S OWN TASKS (EXPANDED BY DEFAULT FOR FAST EXECUTION) */}
+            <section className="flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <h2 className="font-display text-h3 font-normal text-fg">
+                  Your tasks ({visibleTickets.length})
+                </h2>
+                <span className="font-mono text-label-s uppercase text-fg-muted tabular-nums">
+                  {visibleTickets.filter((t) => t.status === "done").length}/
+                  {visibleTickets.length} DONE · {activeCase.tickets.length}{" "}
+                  TOTAL IN CASE
+                </span>
+              </div>
+
+              <div className="divide-y divide-divider overflow-hidden rounded-[var(--radius-card)] border border-divider bg-bg">
+                {visibleTickets.map((ticket) => (
+                  <CollapsibleSubTicket
+                    key={ticket.id}
+                    ticket={ticket}
+                    cityName={activeCase.cityName}
+                    dispatchApproved={activeCase.dispatchApproved}
+                    defaultExpanded
+                    presets={
+                      activeCase.unitName === S01_UNIT_NAME
+                        ? s01PresetsFor(
+                            ticket.team,
+                            activeCase.appliedEventIds ?? []
+                          )
+                        : []
+                    }
+                    onSetStatus={(status) =>
+                      void postAction({
+                        action: "update_ticket",
+                        caseKey: activeCase.sessionId,
+                        ticketId: ticket.id,
+                        status,
+                      })
+                    }
+                    onSubmitReply={(internalReply) =>
+                      void postAction(
+                        {
+                          action: "department_reply",
+                          caseKey: activeCase.sessionId,
+                          ticketId: ticket.id,
+                          internalReply,
+                        },
+                        "Update sent to Guest Communication for review."
+                      )
+                    }
+                    onEditTicket={(patch) =>
+                      void postAction(
+                        {
+                          action: "edit_ticket",
+                          caseKey: activeCase.sessionId,
+                          ticketId: ticket.id,
+                          patch,
+                        },
+                        "Sub-ticket updated. The change is saved as a proposed memory note for review."
+                      )
+                    }
+                    onDeleteTicket={() =>
+                      void postAction(
+                        {
+                          action: "delete_ticket",
+                          caseKey: activeCase.sessionId,
+                          ticketId: ticket.id,
+                        },
+                        "Sub-ticket deleted."
+                      )
+                    }
+                  />
+                ))}
+              </div>
+            </section>
+
+            {/* QUIET FOOTER LINK TO FULL TICKET MODAL */}
+            <div className="flex items-center justify-between gap-3 rounded-[var(--radius-xl)] border border-divider bg-bg-secondary/60 px-4 py-3 flex-wrap">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-fg">
+                  Need context from other teams or missing details?
+                </p>
+                <p className="text-xs text-fg-muted">
+                  Inspect all {activeCase.tickets.length} steps across every
+                  department, read the guest chat, or send a note to Guest
+                  Communication.
+                </p>
+              </div>
+              <Button
+                variant="tertiary"
+                size="sm"
+                onClick={() => setFullTicketOpen(true)}
+              >
+                Open full ticket
+              </Button>
+            </div>
+          </div>
+        </main>
       ) : activeCase ? (
         <div
           className={[
@@ -2632,29 +3018,41 @@ export function CompanyInboxWorkspace({
                       UPDATE OVERDUE
                     </Badge>
                   ) : null}
+                  <Badge variant="neutral">
+                    {formatIntakeSource(activeCase.intakeChannel).badge}
+                  </Badge>
                 </div>
-                {activeCase.pendingGuestUpdates.length > 0 && !chatOpen ? (
-                  <button
-                    type="button"
-                    onClick={handleToggleChatOpen}
-                    className="inline-flex items-center gap-1.5 rounded-[var(--radius-pill)] bg-brand px-2.5 py-1 font-mono text-label-s uppercase text-[var(--text-on-brand)] cursor-pointer"
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="tertiary"
+                    size="sm"
+                    onClick={() => setFullTicketOpen(true)}
                   >
-                    <span>
-                      {activeCase.pendingGuestUpdates.length} GUEST{" "}
-                      {activeCase.pendingGuestUpdates.length === 1
-                        ? "DRAFT"
-                        : "DRAFTS"}
-                    </span>
-                  </button>
-                ) : null}
+                    Full ticket
+                  </Button>
+                  {activeCase.pendingGuestUpdates.length > 0 && !chatOpen ? (
+                    <button
+                      type="button"
+                      onClick={handleToggleChatOpen}
+                      className="inline-flex items-center gap-1.5 rounded-[var(--radius-pill)] bg-brand px-2.5 py-1 font-mono text-label-s uppercase text-[var(--text-on-brand)] cursor-pointer"
+                    >
+                      <span>
+                        {activeCase.pendingGuestUpdates.length} GUEST{" "}
+                        {activeCase.pendingGuestUpdates.length === 1
+                          ? "DRAFT"
+                          : "DRAFTS"}
+                      </span>
+                    </button>
+                  ) : null}
+                </div>
               </div>
 
               <h1 className="max-w-[42ch] font-display text-h1 font-normal tracking-[-0.015em] leading-[1.2] text-fg">
                 {operatorProblemSentence(activeCase)}
               </h1>
 
-              {/* Architectural Hairline 4-field Context Strip: Apartment, Address, Guest, Stay */}
-              <dl className="grid grid-cols-1 gap-x-6 gap-y-3 border-y border-divider py-3.5 sm:grid-cols-2 lg:grid-cols-4">
+              {/* Architectural Hairline 5-field Context Strip: Apartment, Address, Guest, Stay, Source */}
+              <dl className="grid grid-cols-1 gap-x-6 gap-y-3 border-y border-divider py-3.5 sm:grid-cols-2 lg:grid-cols-5">
                 <div className="flex flex-col gap-0.5 min-w-0">
                   <dt className="font-mono text-label-s uppercase text-fg-muted">
                     APARTMENT
@@ -2691,6 +3089,17 @@ export function CompanyInboxWorkspace({
                   </dd>
                   <dd className="truncate font-mono text-label-s text-fg-muted">
                     {activeCase.reservationId}
+                  </dd>
+                </div>
+                <div className="flex flex-col gap-0.5 min-w-0">
+                  <dt className="font-mono text-label-s uppercase text-fg-muted">
+                    SOURCE
+                  </dt>
+                  <dd className="truncate text-sm font-medium text-fg">
+                    {formatIntakeSource(activeCase.intakeChannel).label}
+                  </dd>
+                  <dd className="truncate text-xs text-fg-subtle">
+                    Booked: {formatBookingChannel(activeCase.channelName)}
                   </dd>
                 </div>
               </dl>
@@ -3889,6 +4298,60 @@ export function CompanyInboxWorkspace({
           )}
         </div>
       ) : null}
+
+      {activeCase
+        ? (() => {
+            const modalView = liveClosureAndAttention(
+              activeCase,
+              activeDataSignals,
+              nowMs
+            );
+            return (
+              <FullTicketModal
+                open={fullTicketOpen}
+                onClose={() => setFullTicketOpen(false)}
+                liveCase={activeCase}
+                problemHeadline={operatorProblemSentence(activeCase)}
+                chatMessages={activeChatMessages}
+                roleView={roleView}
+                canSendToGuest={canSendToGuest}
+                closure={modalView.closure}
+                attention={modalView.attention}
+                busy={busy}
+                onSubmitDepartmentReply={(ticketId, internalReply) =>
+                  postAction(
+                    {
+                      action: "department_reply",
+                      caseKey: activeCase.sessionId,
+                      ticketId,
+                      internalReply,
+                    },
+                    "Update sent to Guest Communication for review."
+                  )
+                }
+                onSendDirectGuestMessage={(text) =>
+                  postAction(
+                    {
+                      action: "send_team_message",
+                      caseKey: activeCase.sessionId,
+                      text,
+                    },
+                    "Message sent to guest."
+                  )
+                }
+                onSetTicketStatus={(ticketId, status) =>
+                  void postAction({
+                    action: "update_ticket",
+                    caseKey: activeCase.sessionId,
+                    ticketId,
+                    status,
+                  })
+                }
+                onOpenPhoto={(dataUrl) => setLightboxImage(dataUrl)}
+              />
+            );
+          })()
+        : null}
 
       {lightboxImage ? (
         <div

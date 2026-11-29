@@ -9,7 +9,8 @@
     "build": "npm run tokens && next build",
     "start": "next start",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "clickhouse:init": "node scripts/init-clickhouse.mjs"
   },
   "dependencies": {
     "@ai-sdk/google": "^4.0.128",

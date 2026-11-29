@@ -1,7 +1,9 @@
 import { assessGuestSafety, unitSafetyFacts } from "@/lib/safety-assessor";
 import fs from "node:fs";
 import path from "node:path";
-import { NextResponse } from "next/server";
+import { NextResponse, after } from "next/server";
+import { recordServerChatEvent } from "@/lib/chat-analytics";
+import { isClickHouseConfigured } from "@/lib/clickhouse";
 import { generateObject } from "ai";
 import { google } from "@ai-sdk/google";
 import { z } from "zod";
@@ -380,6 +382,7 @@ function runFixtureOrRuleFallback(
  * Otherwise 200 with an AutoReplyObject.
  */
 export async function POST(request: Request) {
+  const startedAt = Date.now();
   const rl = checkRateLimit(request, {
     key: "auto-reply",
     limit: 60,
@@ -429,6 +432,39 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: `Case could not be loaded: ${caseId}` }, { status: 404 });
   }
   const firstName = bundle.reservation.guest.firstName;
+  const turnIndex = messages.filter((m) => m.isIncoming).length;
+
+  const respondAutoReply = (
+    payload: AutoReplyObject & { credentials?: AccessCredentialItem[] },
+    provider: string
+  ) => {
+    if (isClickHouseConfigured()) {
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      after(async () => {
+        await recordServerChatEvent({
+          eventName: "chat_turn_processed",
+          sessionId: caseId,
+          channel: "guest_simulator",
+          unitId: bundle.unit.resourceId,
+          language: "en",
+          inputMethod: "text",
+          provider,
+          turnIndex,
+          latencyMs,
+          messageChars: newMessage.length,
+          replyChars: payload.reply.length,
+          handover: payload.handover,
+          safety: payload.handoverReason === "safety",
+          hasCredentials: Array.isArray(payload.credentials) && payload.credentials.length > 0,
+          statusCode: 200,
+          metadata: payload.handoverReason
+            ? { handover_reason: payload.handoverReason }
+            : undefined,
+        });
+      });
+    }
+    return NextResponse.json(payload);
+  };
 
   // Safety first (lib/safety-assessor.ts): unambiguous danger words decide
   // at once; unclear ones are weighed by the model with fixed thresholds;
@@ -441,17 +477,20 @@ export async function POST(request: Request) {
   });
   if (safety.verdict === "danger") {
     // HOW_WE_WORK 11.1: anyone in danger calls the emergency services first.
-    return NextResponse.json({
-      ...handover("safety", firstName),
-      reply: `If anyone is in danger, please call 112 now. ${HANDOVER_SENTENCE}`,
-    });
+    return respondAutoReply(
+      {
+        ...handover("safety", firstName),
+        reply: `If anyone is in danger, please call 112 now. ${HANDOVER_SENTENCE}`,
+      },
+      "safety-guard"
+    );
   }
   if (safety.verdict !== "clear") {
-    return NextResponse.json(handover("safety", firstName));
+    return respondAutoReply(handover("safety", firstName), "safety-guard");
   }
   const guard = classifyNonSafetyGuard(newMessage);
   if (guard) {
-    return NextResponse.json(handover(guard, firstName));
+    return respondAutoReply(handover(guard, firstName), "rule-guard");
   }
 
   // Verified guest credential requests: always answered directly for the
@@ -506,13 +545,16 @@ export async function POST(request: Request) {
           : asksWifi
             ? `Hi ${firstName}, here are the wifi details for ${bundle.unit.profile.name}.`
             : `Hi ${firstName}, here is your door code for ${bundle.unit.profile.name}.`;
-      return NextResponse.json({
-        reply,
-        handover: false,
-        handoverReason: null,
-        sources,
-        credentials: items,
-      });
+      return respondAutoReply(
+        {
+          reply,
+          handover: false,
+          handoverReason: null,
+          sources,
+          credentials: items,
+        },
+        "credentials"
+      );
     }
   }
 
@@ -528,7 +570,7 @@ export async function POST(request: Request) {
         `[auto-reply] GOOGLE_GENERATIVE_AI_API_KEY missing; using fixture fallback for ${caseId}.`
       );
     }
-    return NextResponse.json(runFixtureOrRuleFallback(bundle, messages, newMessage));
+    return respondAutoReply(runFixtureOrRuleFallback(bundle, messages, newMessage), "fixture");
   }
 
   try {
@@ -546,7 +588,7 @@ export async function POST(request: Request) {
         abortSignal: controller.signal,
       });
 
-      return NextResponse.json(guardModelReply(object, bundle, messages));
+      return respondAutoReply(guardModelReply(object, bundle, messages), "gemini");
     } finally {
       clearTimeout(timeoutId);
     }
@@ -555,6 +597,6 @@ export async function POST(request: Request) {
       `[auto-reply] Gemini call failed or timed out for ${caseId}; falling back to fixture:`,
       err instanceof Error ? err.message : err
     );
-    return NextResponse.json(runFixtureOrRuleFallback(bundle, messages, newMessage));
+    return respondAutoReply(runFixtureOrRuleFallback(bundle, messages, newMessage), "fixture-fallback");
   }
 }
