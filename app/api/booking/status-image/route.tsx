@@ -70,7 +70,6 @@ export async function GET(request: Request) {
 
   const t = loadGeneratedTokens();
   const cBg = t["--bg-default"];
-  const cRaised = t["--bg-raised"];
   const cText = t["--text-default"];
   const cMuted = t["--text-muted"];
   const cDivider = t["--divider-subtle"];
@@ -112,7 +111,7 @@ export async function GET(request: Request) {
     !isDone &&
     view.rightNow?.trim().toLowerCase() !== view.headline.trim().toLowerCase();
 
-  const height = isDone ? 280 : showRightNow ? 520 : 430;
+  const height = isDone ? 220 : showRightNow ? 470 : 375;
 
   const response = new ImageResponse(
     (
@@ -122,31 +121,20 @@ export async function GET(request: Request) {
           height: "100%",
           display: "flex",
           flexDirection: "column",
+          justifyContent: "space-between",
           backgroundColor: cBg,
-          padding: "20px",
+          padding: "24px 28px",
           fontFamily: "sans-serif",
           color: cText,
         }}
       >
         <div
           style={{
-            flex: 1,
             display: "flex",
             flexDirection: "column",
-            justifyContent: "space-between",
-            backgroundColor: cRaised,
-            borderRadius: "20px",
-            border: `1px solid ${cDivider}`,
-            padding: "24px 28px",
+            gap: "14px",
           }}
         >
-          <div
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              gap: "14px",
-            }}
-          >
             {/* Status pill + next update */}
             <div
               style={{
@@ -359,11 +347,10 @@ export async function GET(request: Request) {
             </span>
             <span>{liveCase.unitName}</span>
           </div>
-        </div>
       </div>
     ),
     {
-      width: 720,
+      width: 640,
       height,
     }
   );
