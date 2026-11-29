@@ -296,3 +296,59 @@ test("Guest card: relief done is not fixed; the guest confirms once the repair i
   assert.equal(progress.awaitingGuestConfirmation, true, "repair done");
   assert.equal(progress.currentStep, 3);
 });
+
+// ---------------------------------------------------------------------------
+// Safety: deterministic tiers, thresholds and per-message verdicts
+// ---------------------------------------------------------------------------
+
+test("Safety tiers: unambiguous danger, access, unclear words and harmless questions", async () => {
+  const km = await load("lib/keyword-match.ts");
+  const tier = (t) => km.classifySafetyTier(t).tier;
+  for (const t of [
+    "I smell gas in the kitchen", "The kitchen is on fire", "There is smoke coming from the oven",
+    "The CO alarm is going off", "Water is pouring from the ceiling", "The bathroom is flooded",
+    "Sparks came out of the socket", "My child is unconscious", "My husband is bleeding a lot",
+    "Mein Kind hat Atemnot", "I think I am having a heart attack", "My baby is locked inside the apartment",
+    "Someone is trying to break in", "A man is threatening us at the door", "Einbrecher in der Wohnung",
+    "The ceiling collapsed", "Ich rieche Gas", "Es brennt in der Küche",
+  ]) assert.equal(tier(t), "danger", t);
+  assert.equal(tier("We are locked out"), "access");
+  for (const t of ["Die Steckdose brennt", "My son hurt his hand", "Can we call the police about the noise?", "There was some smoke earlier"]) {
+    assert.equal(tier(t), "possible", t);
+  }
+  for (const t of [
+    "Where is the fire extinguisher?", "Can I smoke on the balcony?", "Is there a police station nearby?",
+    "The smoke detector is beeping", "Is the gas stove easy to use?", "What is the emergency number?",
+    "Im Flur brennt noch Licht, wie mache ich es aus?",
+  ]) assert.equal(tier(t), null, t);
+});
+
+test("Safety thresholds: danger is final, unclear words need the model, no model fails closed", async () => {
+  const sa = await load("lib/safety-assessor.ts");
+  assert.equal(sa.decideSafety("danger", 0.01), "danger", "the model cannot lower a danger keyword");
+  assert.equal(sa.decideSafety("possible", null), "danger", "no model: fail closed");
+  assert.equal(sa.decideSafety("possible", 0.7), "danger");
+  assert.equal(sa.decideSafety("possible", 0.3), "urgent");
+  assert.equal(sa.decideSafety("possible", 0.05), "clear");
+  assert.equal(sa.decideSafety(null, 0.6), "urgent");
+  assert.equal(sa.decideSafety(null, 0.9), "danger");
+  assert.equal(sa.decideSafety(null, null), "clear");
+  assert.equal(sa.decideSafety("access", 0.2), "access");
+  assert.equal(sa.decideSafety("access", 0.8), "danger");
+});
+
+test("Safety verdicts: a cleared message never starts the emergency plan later, an escalated one always does", async () => {
+  const sv = await load("lib/safety-verdicts.ts");
+  const pb = await load("lib/playbooks.ts");
+  sv.clearSafetyVerdicts();
+  const fire = "My son burned his finger on the stove a bit";
+  assert.equal(pb.detectSafetySignal(fire), "danger", "keywords alone fail closed");
+  sv.registerSafetyVerdict(fire, "clear");
+  assert.equal(pb.detectSafetySignal(fire), null);
+  assert.equal(pb.detectSafetySignal(`Hello. ${fire}. Thanks`), null, "inside joined guest text too");
+  const medical = "My father suddenly cannot move his left arm and speaks strangely";
+  assert.equal(pb.detectSafetySignal(medical), null, "no keyword");
+  sv.registerSafetyVerdict(medical, "danger");
+  assert.equal(pb.detectSafetySignal(medical), "danger");
+  sv.clearSafetyVerdicts();
+});

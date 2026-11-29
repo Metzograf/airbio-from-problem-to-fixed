@@ -17,111 +17,6 @@
 
 export type GuardReason = "safety" | "compensation" | "guest_asks_for_human";
 
-/** Safety first: any match hands the chat over, before fixtures or the model. */
-export const SAFETY_KEYWORDS: readonly string[] = [
-  // Gas (EN)
-  "gas smell*",
-  "smell* gas",
-  "smell* of gas",
-  "smell* like gas",
-  "gas leak*",
-  "carbon monoxide",
-  // Smoke, fire, electricity (EN). "spark", "sparks", "sparking" are listed
-  // one by one because "spark*" would also match "sparkling".
-  "smoke",
-  "smoky",
-  "fire",
-  "fires",
-  "on fire",
-  "burn*",
-  "spark",
-  "sparks",
-  "sparking",
-  "electric shock",
-  // Water (EN)
-  "leak*",
-  "flood*",
-  "water damage",
-  // Access (EN)
-  "locked out",
-  "cannot get in",
-  "can't get in",
-  "can not get in",
-  "door does not open",
-  "door doesn't open",
-  // People (EN)
-  "injur*",
-  "hurt",
-  "ambulance",
-  "emergency",
-  "police",
-  // German
-  "gasgeruch",
-  "riecht nach gas",
-  "riecht es nach gas",
-  "gas riecht",
-  "rauch",
-  "raucht",
-  "feuer",
-  "brennt",
-  "funken",
-  "stromschlag",
-  "wasserschaden",
-  "undicht",
-  "leck",
-  "überschwemm*",
-  "ausgesperrt",
-  "komme nicht rein",
-  "kommen nicht rein",
-  "verletzt*",
-  "notfall",
-  "notarzt",
-  "krankenwagen",
-  "polizei",
-  "tropft von der decke",
-  "wasser von der decke",
-  "rohrbruch",
-  "kohlenmonoxid",
-  "eingesperrt",
-  // English additions
-  "dripping from the ceiling",
-  "water from the ceiling",
-  // French
-  "odeur de gaz",
-  "fuite de gaz",
-  "fumée",
-  "incendie",
-  "au feu",
-  "fuite d'eau",
-  "inondation",
-  "inondé*",
-  "blessé*",
-  "urgence",
-  "monoxyde de carbone",
-  // Spanish
-  "olor a gas",
-  "huele a gas",
-  "fuga de gas",
-  "humo",
-  "fuego",
-  "incendio",
-  "fuga de agua",
-  "inundación",
-  "inundado",
-  "herido*",
-  "emergencia",
-  // Italian
-  "odore di gas",
-  "puzza di gas",
-  "fuga di gas",
-  "fumo",
-  "fuoco",
-  "perdita d'acqua",
-  "perdita di gas",
-  "allagat*",
-  "ferit*",
-  "emergenza",
-];
 
 /**
  * Gas co-occurrence: the word "gas" (or "gaz") together with a smell or leak
@@ -266,14 +161,136 @@ export function containsAnyKeyword(text: string, keywords: readonly string[]): b
  * The deterministic guard that runs before fixtures and before the model:
  * safety first, then compensation, then a request for a human.
  */
+// ---------------------------------------------------------------------------
+// Safety tiers (deterministic). See lib/safety-assessor.ts for how they are
+// combined with the model's risk estimate.
+// ---------------------------------------------------------------------------
+
+/**
+ * Unambiguous danger: someone may be hurt now or serious damage is happening
+ * now. A match is final: 112 first and the HOW_WE_WORK 11 emergency plan,
+ * whatever the model says.
+ */
+export const DANGER_KEYWORDS: readonly string[] = [
+  // Gas and carbon monoxide
+  "gas smell*", "smell* gas", "smell* of gas", "smell* like gas", "gas leak*",
+  "carbon monoxide", "co alarm",
+  "gasgeruch", "riecht nach gas", "riecht es nach gas", "gas riecht", "kohlenmonoxid",
+  "odeur de gaz", "fuite de gaz", "monoxyde de carbone",
+  "olor a gas", "huele a gas", "fuga de gas", "odore di gas", "puzza di gas", "fuga di gas", "perdita di gas",
+  // Fire and smoke
+  "on fire", "there is a fire", "a fire in", "fire in the", "fire broke out", "flames",
+  "smoke coming", "smoke in the", "smoke everywhere", "full of smoke", "there is smoke",
+  "burning smell", "smells burnt", "smell of burning",
+  "feuer in", "es brennt in", "brennt in der", "brennt im", "flammen", "rauch kommt", "rauch aus", "voller rauch",
+  "au feu", "incendie", "il y a de la fumée", "incendio", "sale humo", "esce fumo", "c'è fumo",
+  // Electricity
+  "spark", "sparks", "sparking", "electric shock", "funken", "stromschlag",
+  // Water from above, flooding, burst pipes
+  "flooded", "flooding", "burst pipe", "pipe burst", "water from the ceiling", "dripping from the ceiling",
+  "pouring from the ceiling", "water is pouring", "water coming through the ceiling",
+  "überschwemm*", "rohrbruch", "wasser von der decke", "tropft von der decke",
+  "inondation", "inondé*", "inundación", "inundado", "allagat*",
+  // Medical
+  "unconscious", "not breathing", "can't breathe", "cannot breathe", "can not breathe", "heart attack",
+  "seizure", "overdose", "bleeding heavily", "bleeding a lot", "lots of blood", "passed out",
+  "bewusstlos", "ohnmächtig", "atmet nicht", "atemnot", "herzinfarkt", "krampfanfall", "blutet stark",
+  "inconscient*", "inconsciente", "svenut*", "no respira", "non respira",
+  // Violence and crime
+  "break in", "breaking in", "broke in", "burglar*", "intruder*", "someone is in the apartment",
+  "threatening us", "threatened us", "attacked", "assault*",
+  "einbrecher", "einbruch", "eingebrochen", "bedroht", "überfallen", "angegriffen",
+  // Structure
+  "ceiling collapsed", "ceiling fell", "ceiling came down", "decke eingestürzt", "eingestürzt",
+  // Someone locked in (a child, a person who cannot get out)
+  "locked inside", "locked in the", "trapped", "stuck in the lift", "stuck in the elevator",
+  "eingesperrt", "im aufzug stecken*", "aufzug steckt",
+  // Explicit
+  "immediate danger", "in danger", "akute gefahr", "in gefahr", "call 112", "called 112",
+];
+
+/** Cannot get in (HOW_WE_WORK 6): urgent handover, not the emergency plan. */
+export const ACCESS_KEYWORDS: readonly string[] = [
+  "locked out", "cannot get in", "can't get in", "can not get in",
+  "door does not open", "door doesn't open", "ausgesperrt", "komme nicht rein", "kommen nicht rein",
+];
+
+/**
+ * Words that often mean danger but also appear in harmless messages ("Where
+ * is the fire extinguisher?", "Can I smoke on the balcony?", "The light is
+ * still on" = "Licht brennt"). Without the model they count as danger
+ * (fail closed); with the model they are weighed in context.
+ */
+export const POSSIBLE_DANGER_KEYWORDS: readonly string[] = [
+  "smoke", "smoky", "fire", "fires", "burn*", "leak*", "water damage", "injur*", "hurt", "ambulance",
+  "emergency", "police", "danger*", "unsafe", "alarm", "bleeding", "fell", "collapsed", "fainted", "dizzy", "doctor",
+  "rauch", "raucht", "feuer", "brennt", "wasserschaden", "undicht", "leck", "verletzt*", "notfall", "notarzt",
+  "krankenwagen", "polizei", "gefahr", "gestürzt", "blutet",
+  "fumée", "blessé*", "urgence", "fuite d'eau",
+  "humo", "fuego", "herido*", "emergencia", "fuga de agua",
+  "fumo", "fuoco", "ferit*", "emergenza", "perdita d'acqua",
+];
+
+/**
+ * Harmless phrases that contain a safety word: safety equipment, a smoking
+ * question, a police station, "no danger". Removed before matching.
+ */
+const SAFETY_NOISE_PATTERNS: readonly RegExp[] = [
+  /\b(smoke|fire)[\s-]+(detectors?|alarms?|extinguishers?|safety|blankets?|exits?|brigade|escape)\b/giu,
+  /\brauchmelder\w*|\bfeuerlöscher\w*|\bnotausgang\w*|\bfeuerwehrzufahrt\w*/giu,
+  /\b(police|polizei)[\s-]*(station|wache|revier)\b/giu,
+  /\b(can|may) (i|we) smoke\b|\bsmoking\b|\bnon[\s-]?smoking\b|\brauchen\b/giu,
+  /\bno (immediate )?danger\b|\bnobody is in danger\b|\bkeine (akute )?gefahr\b|\bniemand ist in gefahr\b/giu,
+  /\bemergency (number|numbers|contact|contacts|exit|exits)\b|\bnotfall(nummer|kontakt)\w*/giu,
+  /\b(es )?brennt (noch |immer noch )?(das )?licht\b|\blicht brennt\b|\bthe light is (still )?on\b/giu,
+];
+
+export type SafetyTier = "danger" | "access" | "possible";
+
+export interface SafetyTierResult {
+  tier: SafetyTier | null;
+  /** Keywords that matched, for the team view. */
+  matches: string[];
+}
+
+function removeSafetyNoise(text: string): string {
+  let out = normalizeForMatch(text);
+  for (const re of SAFETY_NOISE_PATTERNS) out = out.replace(re, " ");
+  return out;
+}
+
+/** Deterministic safety tier of one guest message. */
+export function classifySafetyTier(text: string): SafetyTierResult {
+  if (!text || !text.trim()) return { tier: null, matches: [] };
+  const cleaned = removeSafetyNoise(text);
+  const hits = (list: readonly string[]) => list.filter((kw) => containsKeyword(cleaned, kw));
+  const gas =
+    (containsAnyKeyword(cleaned, GAS_WORDS) && containsAnyKeyword(cleaned, GAS_SMELL_WORDS)) ||
+    (containsAnyKeyword(cleaned, ["gaz"]) && containsAnyKeyword(cleaned, GAZ_ONLY_SMELL_WORDS));
+  const danger = hits(DANGER_KEYWORDS);
+  if (gas) danger.push("gas + smell");
+  if (danger.length > 0) return { tier: "danger", matches: danger };
+  const access = hits(ACCESS_KEYWORDS);
+  if (access.length > 0) return { tier: "access", matches: access };
+  const possible = hits(POSSIBLE_DANGER_KEYWORDS);
+  if (possible.length > 0) return { tier: "possible", matches: possible };
+  return { tier: null, matches: [] };
+}
+
+/** Compensation or a request for a person, without the safety check. */
+export function classifyNonSafetyGuard(text: string): GuardReason | null {
+  if (containsAnyKeyword(text, COMPENSATION_KEYWORDS)) return "compensation";
+  if (containsAnyKeyword(text, HUMAN_KEYWORDS)) return "guest_asks_for_human";
+  return null;
+}
+
+/**
+ * Keyword-only guard (no model): any safety tier hands the chat over (fail
+ * closed). The chat routes use lib/safety-assessor.ts, which weighs the
+ * "possible" tier with the model before deciding.
+ */
 export function classifyGuardReason(text: string): GuardReason | null {
-  if (containsAnyKeyword(text, SAFETY_KEYWORDS)) return "safety";
-  if (containsAnyKeyword(text, GAS_WORDS) && containsAnyKeyword(text, GAS_SMELL_WORDS)) {
-    return "safety";
-  }
-  if (containsAnyKeyword(text, ["gaz"]) && containsAnyKeyword(text, GAZ_ONLY_SMELL_WORDS)) {
-    return "safety";
-  }
+  if (classifySafetyTier(text).tier) return "safety";
   if (containsAnyKeyword(text, COMPENSATION_KEYWORDS)) return "compensation";
   if (containsAnyKeyword(text, HUMAN_KEYWORDS)) return "guest_asks_for_human";
   return null;

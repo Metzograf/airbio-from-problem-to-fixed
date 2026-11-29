@@ -2631,6 +2631,32 @@ export function CompanyInboxWorkspace({
                 </div>
               ) : null}
 
+              {activeCase.safetyChecks && activeCase.safetyChecks.length > 0 ? (
+                (() => {
+                  const check = activeCase.safetyChecks[activeCase.safetyChecks.length - 1];
+                  const pct = check.probability === null ? null : Math.round(check.probability * 100);
+                  return (
+                    <div className="flex flex-col gap-1 rounded-[var(--radius-lg)] bg-[var(--color-dark-60)] px-3 py-2">
+                      <span className="font-mono text-label-s uppercase opacity-75">
+                        {`SAFETY CHECK · ${check.verdict.toUpperCase()}${pct === null ? "" : ` · ${pct}%`} · ${
+                          check.source === "rules"
+                            ? "KEYWORDS"
+                            : check.source === "model"
+                              ? "MODEL"
+                              : "NO MODEL, FAIL CLOSED"
+                        }`}
+                      </span>
+                      <span className="text-xs leading-4 opacity-85">
+                        {check.summary ??
+                          (check.matches.length > 0
+                            ? `Matched: ${check.matches.slice(0, 4).join(", ")}`
+                            : "No safety words in the message.")}
+                      </span>
+                    </div>
+                  );
+                })()
+              ) : null}
+
               {activeCase.planUpdatedReason ? (
                 <div className="rounded-[var(--radius-lg)] bg-brand px-3 py-2 text-xs leading-4 text-[var(--text-on-brand)]">
                   <span className="font-mono text-label-s uppercase">
