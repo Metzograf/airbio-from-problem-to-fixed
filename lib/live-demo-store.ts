@@ -103,8 +103,15 @@ export interface LiveChatMessage {
 export interface LivePendingGuestDraft {
   id: string;
   ticketId: string;
+  /** Team of the ticket the draft belongs to. */
   department: ArbioTeam;
   author: string;
+  /**
+   * Team of `author`, which can differ from `department` (a replanner or
+   * event draft on a Property Management ticket is written by Guest
+   * Communication).
+   */
+  authorTeam?: ArbioTeam;
   internalReply: string;
   guestMessageDraft: string;
   targetStep: number;
@@ -386,7 +393,7 @@ function classifySeverity(text: string): CaseSeverity {
   if (detectSafetySignal(text)) return "urgent";
   const lower = text.toLowerCase();
   if (
-    /(\bf\.?\s?2[89]\b|no heating|keine heizung|gas smell|gasgeruch|\bsmoke\b|\bfire\b|\bfeuer\b|water leak|wasserleck|locked out|ausgesperrt|bed ?bugs?|bettwanze|asthma|mould|mold|schimmel|\bchild\b|\bkind\b|\bson\b|\bsohn\b|\bbaby\b|15 degrees|15 grad)/i.test(
+    /(\bf\.?\s?2[89]\b|no heating|keine heizung|bed ?bugs?|bettwanze|asthma|mould|mold|schimmel|\bchild\b|\bkind\b|\bson\b|\bsohn\b|\bbaby\b|15 degrees|15 grad)/i.test(
       lower
     )
   ) {
@@ -1090,6 +1097,7 @@ export function recordReplannedChatTurn(params: {
             normalizedTickets.find((t) => t.id === params.replan.guestDraft?.ticketId)?.team ??
             "Guest Communication",
           author: guestCommunicationOnShift(time),
+          authorTeam: "Guest Communication",
           internalReply: `${params.replan.guestDraft.internalReply}${guarded.hint}`.trim(),
           guestMessageDraft: guarded.draft,
           targetStep: params.replan.guestDraft.targetStep,
@@ -1298,6 +1306,7 @@ export function submitLiveDepartmentReply(
     ticketId,
     department: ticket.team,
     author: ticket.owner,
+    authorTeam: ticket.team,
     internalReply: `${internalReply}${timeGuard.hint}`,
     guestMessageDraft: draft,
     targetStep,
@@ -1888,6 +1897,7 @@ export function applyLiveOperationalEvent(
             ticketId: draftTicket.id,
             department: "Guest Communication",
             author: guestCommunicationOnShift(time),
+            authorTeam: "Guest Communication",
             // Operator hint: the timeline is the SITUATIONS.md scenario day,
             // while the live clock and chat times are real Berlin time.
             internalReply: `Scenario event ${event.timeShort} (SITUATIONS.md, Sat 28.11.); times in this draft are scenario times, the live clock is real Berlin time (now ${time}). Check before approving. ${event.description}${guarded.hint}`,

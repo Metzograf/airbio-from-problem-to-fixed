@@ -244,15 +244,22 @@ export function replanTicketsForFollowUp(params: {
     case "safety_danger": {
       // The store switches the case to the emergency plan (HOW_WE_WORK 11);
       // the old plan's tickets are paused there, not replanned here.
+      const wasUrgent = severity === "urgent";
       severity = "urgent";
       escalateToSafety = existingCase.patternId !== "safety_emergency";
       reopen = existingCase.resolved;
       sources = ["HOW_WE_WORK 11.1", "HOW_WE_WORK 11.3"];
-      planUpdatedReason = `Guest reports a possible danger at ${time} (${quoted}); severity urgent${escalateToSafety ? ", plan switched to the emergency plan" : ""} (HOW_WE_WORK 11.1).`;
+      const changes = [
+        wasUrgent ? "" : "severity raised to urgent",
+        escalateToSafety ? "plan switched to the emergency plan" : "",
+      ].filter(Boolean);
+      planUpdatedReason = `Guest reports a possible danger at ${time} (${quoted})${changes.length ? `; ${changes.join(", ")}` : "; already on the emergency plan"} (HOW_WE_WORK 11.1).`;
       break;
     }
 
     case "health_concern": {
+      const wasUrgent = severity === "urgent";
+      const relocationWasAtOnce = relocation?.dueLabel === "AT ONCE";
       severity = "urgent";
       sources = ["HOW_WE_WORK 10.2", "HOW_WE_WORK 10.3", "HOW_WE_WORK 10.4", "HOW_WE_WORK 10.5"];
       if (relocation) {
@@ -264,11 +271,19 @@ export function replanTicketsForFollowUp(params: {
         comms.adaptedReason = `Guest reports a health concern at ${time} (${quoted}). Urgent: answer at once (Rules that hold for most cases, How fast).`;
         guestDraft = draftFor(comms, "");
       }
-      planUpdatedReason = `Guest reported a health concern at ${time}; severity raised to urgent${relocation ? " and the replacement check moved to AT ONCE" : ""}.`;
+      // Only name what actually changed in this turn.
+      const changes = [
+        wasUrgent ? "" : "severity raised to urgent",
+        relocation && !relocationWasAtOnce ? "the replacement check moved to AT ONCE" : "",
+      ].filter(Boolean);
+      planUpdatedReason = `Guest reported a health concern at ${time}${changes.length ? `; ${changes.join(" and ")}` : "; no plan change (already urgent)"}.`;
       break;
     }
 
     case "move_or_refund": {
+      const severityBefore = severity;
+      const relocationWasAtOnce = relocation?.dueLabel === "AT ONCE";
+      const compensationWasQueued = compensation?.status === "queued";
       severity = raise(severity, "high");
       sources = ["HOW_WE_WORK 10.3", "HOW_WE_WORK 10.4", "HOW_WE_WORK 10.5", COMPENSATION_RULE];
       if (relocation) {
@@ -285,7 +300,12 @@ export function replanTicketsForFollowUp(params: {
         comms.adaptedReason = `Guest asks to move or get money back at ${time} (${quoted}). No replacement check in this plan: Guest Communication decides the next step.`;
         guestDraft = draftFor(comms, "");
       }
-      planUpdatedReason = `Guest asked to move or get money back at ${time}${relocation ? "; replacement check moved to AT ONCE" : ""}${compensation ? "; compensation review opened (decided after the fix)" : ""}.`;
+      const changes = [
+        severity !== severityBefore ? `severity raised to ${severity}` : "",
+        relocation && !relocationWasAtOnce ? "replacement check moved to AT ONCE" : "",
+        compensation && compensationWasQueued ? "compensation review opened (decided after the fix)" : "",
+      ].filter(Boolean);
+      planUpdatedReason = `Guest asked to move or get money back at ${time}${changes.length ? `; ${changes.join("; ")}` : "; no plan change"}.`;
       break;
     }
 

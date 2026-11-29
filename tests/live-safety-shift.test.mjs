@@ -255,7 +255,8 @@ test("Status card: cause found only when the guest report or an approved event e
     const legacy = view.fromLegacyProgressState(store.getLiveCase("s-triage").progress, now);
     const causeRow = legacy.timeline.find((r) => r.label === "Cause found");
     assert.equal(causeRow.right, "BEING CHECKED");
-    assert.notEqual(triage.progress?.causeFoundTime, undefined === 1);
+    assert.equal(triage.causeFoundAt, undefined);
+    assert.equal(store.getLiveCase("s-triage").progress.causeFoundTime, undefined);
   });
 });
 

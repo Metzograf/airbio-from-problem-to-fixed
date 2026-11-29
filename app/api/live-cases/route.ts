@@ -330,12 +330,26 @@ export async function POST(request: Request) {
             submitLiveDepartmentReply(target, data.ticketId, data.internalReply)
           )
         );
-      case "approve_draft":
+      case "approve_draft": {
+        // Dispatch before send: the guest hears about a step only once the
+        // plan is approved. A first message without the plan (HOW_WE_WORK
+        // 11.3) goes through send_team_message.
+        const current = getLiveCaseBySessionId(target);
+        if (current && !current.dispatchApproved) {
+          return NextResponse.json(
+            {
+              error: "Approve and dispatch the plan before sending a draft to the guest.",
+              ...operatorPayload(current),
+            },
+            { status: 409 }
+          );
+        }
         return NextResponse.json(
           operatorPayload(
             approveLiveGuestDraft(target, data.draftId, data.editedText)
           )
         );
+      }
       case "dismiss_draft":
         return NextResponse.json(
           operatorPayload(dismissLiveGuestDraft(target, data.draftId))

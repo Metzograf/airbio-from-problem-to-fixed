@@ -521,7 +521,7 @@ export interface PastTimeCheck {
 }
 
 const GREETING_RE = /^((?:hi|hallo|hello|hey|liebe|lieber|dear)\s+[^,.!?]{1,40},\s*)/i;
-const GERMAN_HINT_RE = /\b(du|dir|dich|wir|und|ist|nicht|bitte|sobald)\b/i;
+const GERMAN_HINT_RE = /\b(du|dir|dich|dein\w*|wir|und|ist|nicht|bitte|sobald|heute|morgen|kommt|ein|eine|der|das|uhr)\b/i;
 
 /**
  * Replaces each sentence of a guest draft that holds a past clock time with
